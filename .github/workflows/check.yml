@@ -1,0 +1,31 @@
+name: checks
+on: [push, pull_request]
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked -- --include-ignored
+      - run: cargo build --release --locked
+      - if: runner.os == 'Windows'
+        run: python tools/crash_check.py target/release/anvil-vault.exe
+      - if: runner.os != 'Windows'
+        run: python3 tools/crash_check.py target/release/anvil-vault
+      - if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64 && otool -L target/release/anvil-vault
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          exe=target/x86_64-unknown-linux-musl/release/anvil-vault
+          ! readelf -l "$exe" | grep -q INTERP
+          "$exe" --help

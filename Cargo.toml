@@ -1,0 +1,25 @@
+[package]
+name = "anvil-vault"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+libz-sys = { version = "1", features = ["static"] }
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "encoder"] }
+rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
+zstd = "0.13"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[target.'cfg(any(target_os = "linux",target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }

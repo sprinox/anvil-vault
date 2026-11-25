@@ -1,0 +1,42 @@
+[
+  {
+    "snapshot": "00",
+    "backup_s": 9.027,
+    "restore_s": 1.194,
+    "repo_bytes": 1404947,
+    "prime_bytes": 2268491,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "01",
+    "backup_s": 0.082,
+    "restore_s": 1.252,
+    "repo_bytes": 1404947,
+    "prime_bytes": 2268491,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "02",
+    "backup_s": 0.424,
+    "restore_s": 1.206,
+    "repo_bytes": 1429523,
+    "prime_bytes": 3467953,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "03",
+    "backup_s": 1.489,
+    "restore_s": 1.278,
+    "repo_bytes": 1581075,
+    "prime_bytes": 8215148,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "04",
+    "backup_s": 1.274,
+    "restore_s": 1.318,
+    "repo_bytes": 2416659,
+    "prime_bytes": 10233047,
+    "sha256_verified": true
+  }
+]

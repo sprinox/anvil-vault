@@ -1,0 +1,29 @@
+{
+  "concurrency": 3,
+  "backup": {
+    "targets": [
+      "*"
+    ],
+    "ignore_patterns": [],
+    "reuse_stat_unchanged_file": false,
+    "chunking_enabled": true,
+    "chunking_rules": [
+      {
+        "algorithm": "fixed_auto",
+        "file_size_threshold": 262144,
+        "patterns": [
+          "*.mca"
+        ]
+      },
+      {
+        "algorithm": "fixed_128k",
+        "file_size_threshold": 10485760,
+        "patterns": [
+          "*.log"
+        ]
+      }
+    ],
+    "compress_method": "zstd",
+    "hash_method": "blake3"
+  }
+}

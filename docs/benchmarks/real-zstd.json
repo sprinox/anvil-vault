@@ -1,0 +1,106 @@
+[
+  {
+    "snapshot": "3826",
+    "backup_s": 61.221,
+    "restore_s": 124.559,
+    "repo_bytes": 920281106,
+    "prime_bytes": 998092566,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3827",
+    "backup_s": 10.936,
+    "restore_s": null,
+    "repo_bytes": 945029138,
+    "prime_bytes": 1063474800,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3828",
+    "backup_s": 8.264,
+    "restore_s": null,
+    "repo_bytes": 958410770,
+    "prime_bytes": 1084861542,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3829",
+    "backup_s": 11.648,
+    "restore_s": null,
+    "repo_bytes": 991223826,
+    "prime_bytes": 1134192099,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3830",
+    "backup_s": 13.304,
+    "restore_s": null,
+    "repo_bytes": 1025769490,
+    "prime_bytes": 1167597961,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3831",
+    "backup_s": 21.985,
+    "restore_s": null,
+    "repo_bytes": 1101459474,
+    "prime_bytes": 1278289761,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3832",
+    "backup_s": 12.211,
+    "restore_s": null,
+    "repo_bytes": 1179099154,
+    "prime_bytes": 1368497113,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3833",
+    "backup_s": 19.795,
+    "restore_s": null,
+    "repo_bytes": 1227165714,
+    "prime_bytes": 1433223335,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3834",
+    "backup_s": 14.65,
+    "restore_s": null,
+    "repo_bytes": 1275277330,
+    "prime_bytes": 1497627896,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3835",
+    "backup_s": 15.049,
+    "restore_s": null,
+    "repo_bytes": 1313677330,
+    "prime_bytes": 1541242716,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3836",
+    "backup_s": 3.093,
+    "restore_s": null,
+    "repo_bytes": 1318006802,
+    "prime_bytes": 1546887430,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3837",
+    "backup_s": 5.761,
+    "restore_s": null,
+    "repo_bytes": 1328308242,
+    "prime_bytes": 1560778099,
+    "sha256_verified": false
+  },
+  {
+    "snapshot": "3838",
+    "backup_s": 7.023,
+    "restore_s": 122.255,
+    "repo_bytes": 1342840850,
+    "prime_bytes": 1578498167,
+    "sha256_verified": true
+  }
+]

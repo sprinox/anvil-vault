@@ -1,0 +1,93 @@
+[
+  {
+    "snapshot": "3826",
+    "seconds": 34.424,
+    "peak_working_set": 24821760,
+    "peak_commit": 20623360,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3827",
+    "seconds": 34.036,
+    "peak_working_set": 24592384,
+    "peak_commit": 20389888,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3828",
+    "seconds": 34.096,
+    "peak_working_set": 24330240,
+    "peak_commit": 20094976,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3829",
+    "seconds": 33.494,
+    "peak_working_set": 24444928,
+    "peak_commit": 20230144,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3830",
+    "seconds": 33.957,
+    "peak_working_set": 24850432,
+    "peak_commit": 20590592,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3831",
+    "seconds": 35.494,
+    "peak_working_set": 25112576,
+    "peak_commit": 20856832,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3832",
+    "seconds": 37.904,
+    "peak_working_set": 25165824,
+    "peak_commit": 20987904,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3833",
+    "seconds": 37.848,
+    "peak_working_set": 25620480,
+    "peak_commit": 21422080,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3834",
+    "seconds": 38.74,
+    "peak_working_set": 25313280,
+    "peak_commit": 21032960,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3835",
+    "seconds": 39.02,
+    "peak_working_set": 25493504,
+    "peak_commit": 21164032,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3836",
+    "seconds": 44.062,
+    "peak_working_set": 25194496,
+    "peak_commit": 20860928,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3837",
+    "seconds": 38.843,
+    "peak_working_set": 25485312,
+    "peak_commit": 21192704,
+    "sha256_verified": true
+  },
+  {
+    "snapshot": "3838",
+    "seconds": 39.399,
+    "peak_working_set": 25366528,
+    "peak_commit": 21102592,
+    "sha256_verified": true
+  }
+]
