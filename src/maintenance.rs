@@ -109,11 +109,11 @@ pub fn delete_request(
     Ok(count)
 }
 pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
-    verify_with_resources(db, crate::resources::ImportResources::new(None, None)?)
+    verify_with_resources(db, crate::resources::WorkerBudget::new(None, None)?)
 }
 pub fn verify_with_resources(
     db: &mut Connection,
-    resources: crate::resources::ImportResources,
+    resources: crate::resources::WorkerBudget,
 ) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
     let result = audit(&tx, Some(resources))?;
@@ -304,7 +304,7 @@ fn flush_verify(tx: &Connection, lanes: &mut [VerifyLane]) -> Result<()> {
 
 fn verify_lanes(
     tx: &Connection,
-    resources: crate::resources::ImportResources,
+    resources: crate::resources::WorkerBudget,
 ) -> Result<Vec<VerifyLane>> {
     let Some(path) = tx.path().filter(|p| !p.is_empty()) else {
         return Ok(Vec::new());
@@ -346,10 +346,7 @@ fn verify_lanes(
     Ok(workers)
 }
 
-fn audit(
-    tx: &Connection,
-    resources: Option<crate::resources::ImportResources>,
-) -> Result<(u64, u64)> {
+fn audit(tx: &Connection, resources: Option<crate::resources::WorkerBudget>) -> Result<(u64, u64)> {
     let payloads = resources.is_some();
     let cache_bytes = resources.map_or(0, |r| r.verify_cache());
     let progress = payloads && std::env::var_os("ANVIL_VERIFY_PROGRESS").is_some();

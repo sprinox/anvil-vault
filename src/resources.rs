@@ -1,15 +1,15 @@
-//! Resource estimates for Prime imports and their final verification.
+//! CPU and memory planning shared by native backups, Prime imports and verification.
 use crate::codec::Options;
 use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Copy)]
-pub struct ImportResources {
+pub struct WorkerBudget {
     pub cores: usize,
     pub cache_bytes: usize,
     pub memory_mib: Option<usize>,
 }
 
-impl ImportResources {
+impl WorkerBudget {
     pub fn new(memory_mib: Option<usize>, cache_mib: Option<usize>) -> Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let cache_mib = cache_mib.unwrap_or_else(|| memory_mib.unwrap_or(0) / 4);
@@ -32,6 +32,25 @@ impl ImportResources {
         })
     }
 
+    pub fn for_backup(cfg: Options, bytes: u64, persistent_regions: bool) -> Self {
+        let default_mib = (bytes.saturating_mul(2).min(4 << 30) >> 20) as usize;
+        let memory_mib = cfg.memory_mib.unwrap_or(default_mib);
+        let cache_mib = if persistent_regions {
+            cfg.mca_cache_mib
+                .unwrap_or(memory_mib / 4)
+                .min(memory_mib.saturating_sub(256))
+        } else {
+            0
+        };
+        Self {
+            cores: std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(cfg.workers),
+            cache_bytes: cache_mib * (1 << 20),
+            memory_mib: Some(memory_mib),
+        }
+    }
+
     fn workers(&self, per_worker_mib: usize) -> usize {
         self.memory_mib.map_or(self.cores, |mib| {
             let work = mib - (self.cache_bytes >> 20);
@@ -40,8 +59,7 @@ impl ImportResources {
         })
     }
 
-    pub fn import_options(&self, cfg: Options, bytes: u64) -> Options {
-        let mut fitted = cfg.fit(bytes);
+    pub fn encoding_options(&self, mut fitted: Options) -> Options {
         // fit also selects the on-disk representation for small worlds. Only change scheduling.
         fitted.workers = self.workers(32);
         if fitted.region_workers > 0 {
@@ -66,21 +84,42 @@ impl ImportResources {
 mod tests {
     use super::*;
     #[test]
+    fn backup_worker_and_cache_limits_follow_the_repository_and_mode() -> Result<()> {
+        let cfg = Options::parse("workers=1\nmemory_mib=512\nmca_cache_mib=512")?;
+        let daemon = WorkerBudget::for_backup(cfg, 423 << 20, true);
+        assert_eq!(daemon.cache_bytes, 256 << 20);
+        assert_eq!(daemon.encoding_options(cfg.fit(423 << 20)).workers, 1);
+        let cli = WorkerBudget::for_backup(cfg, 423 << 20, false);
+        assert_eq!(cli.cache_bytes, 0);
+        assert_eq!(cli.memory_mib, Some(512));
+        let auto = Options::parse("workers=auto")?;
+        let default = WorkerBudget::for_backup(auto, 423 << 20, true);
+        assert_eq!(
+            default.cores,
+            std::thread::available_parallelism().map_or(1, usize::from)
+        );
+        assert_eq!(default.cache_bytes, 211 << 20);
+        assert_eq!(WorkerBudget::for_backup(auto, 0, true).cache_bytes, 0);
+        assert!(Options::parse("memory_mib=12").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn changing_worker_budget_preserves_encoding_policy() -> Result<()> {
-        let mut plan = ImportResources::new(Some(4096), None)?;
+        let mut plan = WorkerBudget::new(Some(4096), None)?;
         plan.cores = 24;
         assert_eq!(plan.cache_bytes, 1024 << 20);
         let cfg = Options::default();
         for size in [0, 20 << 20, 423 << 20, 2 << 30] {
             let native = cfg.fit(size);
-            let parallel = plan.import_options(cfg, size);
+            let parallel = plan.encoding_options(cfg.fit(size));
             assert_eq!(native.region_workers == 0, parallel.region_workers == 0);
             assert!(native.mode == parallel.mode && native.mca == parallel.mca);
         }
-        assert_eq!(plan.import_options(cfg, 423 << 20).region_workers, 11);
-        assert!(ImportResources::new(Some(256), Some(255)).is_err());
-        assert!(ImportResources::new(Some(0), None).is_err());
-        assert!(ImportResources::new(None, Some(usize::MAX)).is_err());
+        assert_eq!(plan.encoding_options(cfg.fit(423 << 20)).region_workers, 11);
+        assert!(WorkerBudget::new(Some(256), Some(255)).is_err());
+        assert!(WorkerBudget::new(Some(0), None).is_err());
+        assert!(WorkerBudget::new(None, Some(usize::MAX)).is_err());
         Ok(())
     }
 }

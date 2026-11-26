@@ -225,7 +225,8 @@ pub(crate) fn flush_regions(
     db: &Connection,
     jobs: &mut Vec<RegionJob>,
     cfg: Options,
-    parents: Option<(&store::ImportParents, &dyn store::ParentSource)>,
+    parents: Option<&store::RegionParents>,
+    source: Option<&dyn store::ParentSource>,
 ) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut pending = Vec::new();
@@ -237,7 +238,7 @@ pub(crate) fn flush_regions(
                 key,
                 n,
                 scope.spawn(move || -> Result<Frame> {
-                    if let Some((cache, source)) = parents {
+                    if let Some(cache) = parents {
                         return cache.encode_region(key, raw, base, cfg, source);
                     }
                     let base = base
@@ -293,11 +294,15 @@ fn try_region(
     Ok(key)
 }
 
-pub(crate) fn region_eligible(version: i32, path: &Path, size: u64, cfg: Options) -> bool {
+fn whole_regions_enabled(version: i32, cfg: Options) -> bool {
     version == 2
         && cfg.region_workers > 0
         && cfg.mca
         && cfg.mode != crate::codec::CompressionMode::Store
+}
+
+pub(crate) fn region_eligible(version: i32, path: &Path, size: u64, cfg: Options) -> bool {
+    whole_regions_enabled(version, cfg)
         && (8192..=crate::region::MAX_REGION as u64).contains(&size)
         && path
             .extension()
@@ -352,6 +357,7 @@ pub struct PrimeImport<'a> {
 
 #[derive(Default)]
 pub struct Tracking<'a> {
+    pub parents: Option<&'a mut store::RegionParents>,
     pub tracker: Option<&'a mut crate::tracking::Tracker>,
     pub request: Option<&'a str>,
     pub live_world: bool,
@@ -398,11 +404,7 @@ pub fn import_prime_backup(
         repo,
         src,
         cfg,
-        Tracking {
-            tracker: None,
-            request: None,
-            live_world: false,
-        },
+        Tracking::default(),
         Publication {
             created: Some(imported.source_created),
             metadata: store::SnapshotMetadata::new(
@@ -424,6 +426,7 @@ fn tracked_inner(
 ) -> Result<i64> {
     let Tracking {
         mut tracker,
+        mut parents,
         request,
         live_world,
     } = tracking;
@@ -454,8 +457,15 @@ fn tracked_inner(
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
         scan(&tx, &src, Path::new(""), 0, 0, live_world)?
     };
-    let cfg = cfg.fit(bytes);
+    let fitted = cfg.fit(bytes);
     let version: i32 = tx.query_one("PRAGMA user_version", [], |r| r.get(0))?;
+    let persistent_regions = parents.is_some() && whole_regions_enabled(version, fitted);
+    let budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
+    if let Some(cache) = parents.as_deref_mut() {
+        cache.resize(budget.cache_bytes);
+    }
+    let cfg = budget.encoding_options(fitted);
+    let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
     {
         let mut pending = Vec::new();
         let mut files = tx.prepare("SELECT id,rel,size,mtime FROM scan WHERE dir=0 ORDER BY id")?;
@@ -491,12 +501,12 @@ fn tracked_inner(
                 t.remember(rel, proof, key, eligible);
             }
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                flush_regions(&tx, &mut pending, cfg, None)?;
+                flush_regions(&tx, &mut pending, cfg, parents, None)?;
             }
             tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
                 .execute(params![key, r.get::<_, i64>(0)?])?;
         }
-        flush_regions(&tx, &mut pending, cfg, None)?;
+        flush_regions(&tx, &mut pending, cfg, parents, None)?;
     }
     {
         let mut dirs = tx.prepare("SELECT id,rel,mtime FROM scan WHERE dir=1 ORDER BY id DESC")?;

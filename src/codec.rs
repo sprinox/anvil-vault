@@ -26,6 +26,8 @@ pub struct Options {
     pub region_workers: usize,
     pub recipe_workers: usize,
     pub strict: bool,
+    pub memory_mib: Option<usize>,
+    pub mca_cache_mib: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnixTracking {
@@ -44,6 +46,8 @@ impl Default for Options {
             region_workers: 0,
             recipe_workers: 1,
             strict: false,
+            memory_mib: None,
+            mca_cache_mib: None,
         }
     }
 }
@@ -65,6 +69,16 @@ impl Options {
                 ("compression", "store") => cfg.mode = CompressionMode::Store,
                 ("preprocess", "exact-zlib") => cfg.mca = true,
                 ("preprocess", "off") => cfg.mca = false,
+                ("workers", "auto") => {
+                    cfg.workers = std::thread::available_parallelism().map_or(1, usize::from)
+                }
+                ("memory_mib", n) => cfg.memory_mib = Some(Self::memory_limit(n)?),
+                ("mca_cache_mib", n) => {
+                    let size = n.parse::<usize>()?;
+                    size.checked_mul(1 << 20)
+                        .context("MCA cache size too large")?;
+                    cfg.mca_cache_mib = Some(size);
+                }
                 ("workers", n) => {
                     cfg.workers = n.parse()?;
                     ensure!((1..=16).contains(&cfg.workers), "workers must be 1..16");
@@ -73,6 +87,13 @@ impl Options {
             }
         }
         Ok(cfg)
+    }
+    pub fn memory_limit(text: &str) -> Result<usize> {
+        let mib: usize = text.parse().context("invalid memory budget in MiB")?;
+        ensure!(mib >= 256, "memory budget must be at least 256 MiB");
+        mib.checked_mul(1 << 20)
+            .context("memory budget too large")?;
+        Ok(mib)
     }
     pub fn fit(mut self, bytes: u64) -> Self {
         let budget = bytes.saturating_mul(2).min(4 << 30);

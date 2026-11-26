@@ -9,7 +9,7 @@ use std::{collections::VecDeque, fs, path::Path, time::Duration};
 pub type Key = [u8; 32];
 const APP_ID: i32 = 0x41564c54;
 const DB: &str = "vault.db";
-pub const DEFAULT_CONFIG: &str = "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=4\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
+pub const DEFAULT_CONFIG: &str = "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
 const MAX_PARENT_BYTES: usize = 32 << 20;
 const SCHEMA:&str="
@@ -386,10 +386,11 @@ pub trait ParentSource: Sync {
     fn read(&self, key: &Key, size: usize) -> Result<Vec<u8>>;
 }
 
-/// Prime import revisits the same region across transactions. A reusable prefix must
+/// Successive snapshots can revisit the same region across transactions. A reusable prefix must
 /// match every freshly authenticated frame seal, from its anchor to its tip.
 #[derive(Default)]
-pub struct ImportParents {
+pub struct RegionParents {
+    resident_only: bool,
     resident_budget: usize,
     resident: std::sync::Mutex<ResidentRegions>,
     entries: std::sync::Mutex<ParentEntries>,
@@ -398,17 +399,24 @@ pub struct ImportParents {
 // frame and every ancestor must still carry the same verified seals.
 #[derive(Default)]
 struct ResidentRegions {
+    hits: u64,
     entries: std::collections::HashMap<Key, (Vec<Key>, std::sync::Arc<Vec<u8>>)>,
     order: VecDeque<Key>,
     used: usize,
     peak: usize,
+}
+impl ResidentRegions {
+    fn evict_oldest(&mut self) {
+        let key = self.order.pop_front().unwrap();
+        self.used -= self.entries.remove(&key).unwrap().1.capacity();
+    }
 }
 #[derive(Default)]
 struct ParentEntries {
     used: usize,
     entries: VecDeque<(Vec<Key>, std::sync::Arc<Vec<u8>>)>,
 }
-impl ImportParents {
+impl RegionParents {
     const BUDGET: usize = 64 << 20;
 
     pub fn with_region_budget(bytes: usize) -> Self {
@@ -416,6 +424,26 @@ impl ImportParents {
             resident_budget: bytes,
             ..Self::default()
         }
+    }
+
+    pub fn for_service() -> Self {
+        Self {
+            resident_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn resize(&mut self, budget: usize) {
+        self.resident_budget = budget;
+        let raw = self.resident.get_mut().unwrap();
+        while raw.used > budget {
+            raw.evict_oldest();
+        }
+    }
+
+    pub fn resident_stats(&self) -> (usize, u64) {
+        let raw = self.resident.lock().unwrap();
+        (raw.used, raw.hits)
     }
 
     pub fn resident_peak(&self) -> usize {
@@ -428,7 +456,7 @@ impl ImportParents {
         raw: Vec<u8>,
         base: Option<(Key, DecodeJob)>,
         cfg: Options,
-        source: &dyn ParentSource,
+        source: Option<&dyn ParentSource>,
     ) -> Result<Frame> {
         let keep = raw.capacity() <= self.resident_budget;
         let mut ancestors = Vec::new();
@@ -438,7 +466,7 @@ impl ImportParents {
                 if keep {
                     ancestors.extend(job.layers.iter().map(|l| l.seal));
                 }
-                Some((k, self.decode(job, Some(source))?))
+                Some((k, self.decode(job, source)?))
             }
             None => None,
         };
@@ -452,8 +480,7 @@ impl ImportParents {
             if !cache.entries.contains_key(&key) {
                 let cost = raw.capacity();
                 while cost > self.resident_budget - cache.used {
-                    let oldest = cache.order.pop_front().unwrap();
-                    cache.used -= cache.entries.remove(&oldest).unwrap().1.capacity();
+                    cache.evict_oldest();
                 }
                 cache.used += cost;
                 cache.peak = cache.peak.max(cache.used);
@@ -475,14 +502,19 @@ impl ImportParents {
         // Deepest first, so a cached ancestor is a suffix.
         let seals: Vec<_> = job.layers.iter().map(|l| l.seal).collect();
         if self.resident_budget > 0 {
-            let cache = self.resident.lock().unwrap();
+            let mut cache = self.resident.lock().unwrap();
             if let Some((expected, raw)) = cache.entries.get(&job.layers[0].key)
                 && expected == &seals
             {
                 crate::metrics::add(&crate::metrics::PARENT_RAM_HITS, 1);
                 crate::metrics::add(&crate::metrics::PARENT_CACHED_LAYERS, seals.len() as u64);
-                return Ok(raw.clone());
+                let raw = raw.clone();
+                cache.hits += 1;
+                return Ok(raw);
             }
+        }
+        if self.resident_only {
+            return Ok(Arc::new(job.decode()?.1));
         }
         let receipt = source.and_then(|src| src.receipt(&job.layers[0].key));
         if let Some(source) = source
@@ -946,29 +978,20 @@ pub fn snapshot(db: &Connection, id: i64) -> Result<Key> {
 }
 
 #[cfg(test)]
-mod import_parent_tests {
+mod region_parent_tests {
     use super::*;
 
     #[test]
     fn resident_raw_is_bounded_and_bound_to_the_entire_stored_chain() -> Result<()> {
-        struct NoSource;
-        impl ParentSource for NoSource {
-            fn receipt(&self, _: &Key) -> Option<&std::sync::OnceLock<Key>> {
-                None
-            }
-            fn read(&self, _: &Key, _: usize) -> Result<Vec<u8>> {
-                unreachable!()
-            }
-        }
         let temp = tempfile::tempdir()?;
         let repo = temp.path().join("vault");
         init(&repo)?;
         let db = open(&repo)?;
         let raw = vec![0; 8192];
-        let cache = ImportParents::with_region_budget(raw.len());
+        let mut cache = RegionParents::for_service();
+        cache.resize(raw.len());
         let anchor = digest(tree::DATA, &raw);
-        let frame =
-            cache.encode_region(anchor, raw.clone(), None, Options::default(), &NoSource)?;
+        let frame = cache.encode_region(anchor, raw.clone(), None, Options::default(), None)?;
         insert(&db, anchor, tree::DATA, raw.len(), frame)?;
         let parent = DecodeJob::read_for_extension(&db, anchor)?.unwrap();
         let mut updated = raw.clone();
@@ -979,7 +1002,7 @@ mod import_parent_tests {
             updated.clone(),
             Some((anchor, parent)),
             Options::default(),
-            &NoSource,
+            None,
         )?;
         assert_eq!(frame.base()?, Some(anchor));
         insert(&db, tip, tree::DATA, updated.len(), frame)?;
@@ -1005,6 +1028,9 @@ mod import_parent_tests {
                 .to_string()
                 .contains("object checksum mismatch")
         );
+        assert_eq!(cache.resident_stats(), (raw.len(), 2));
+        cache.resize(0);
+        assert_eq!(cache.resident_stats(), (0, 2));
         Ok(())
     }
 
@@ -1028,7 +1054,7 @@ mod import_parent_tests {
         let delta = Frame::region(&new, Options::default(), Some((anchor, &old)))?;
         assert_eq!(delta.base()?, Some(anchor));
         insert(&db, tip, tree::DATA, new.len(), delta)?;
-        let cache = ImportParents::default();
+        let cache = RegionParents::default();
         let load = |key| cache.decode(DecodeJob::read_for_extension(&db, key)?.unwrap(), None);
         assert_eq!(load(anchor)?.as_slice(), old);
         let first = load(tip)?;

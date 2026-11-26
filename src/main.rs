@@ -12,7 +12,7 @@ mod tracking;
 mod tree;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -132,7 +132,7 @@ fn main() -> Result<()> {
                         .parse::<usize>()?,
                 );
             }
-            let resources = resources::ImportResources::new(memory, cache)?;
+            let resources = resources::WorkerBudget::new(memory, cache)?;
             let source = Path::new(&args[2]).canonicalize()?;
             let source = if source.is_file() {
                 source
@@ -168,6 +168,14 @@ fn main() -> Result<()> {
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
                     Some("--strict") => cfg.strict = true,
+                    Some("--memory-mib") => {
+                        cfg.memory_mib = Some(codec::Options::memory_limit(
+                            flags
+                                .next()
+                                .and_then(|v| v.to_str())
+                                .context("expected backup memory budget")?,
+                        )?)
+                    }
                     Some("--note") => {
                         note = flags
                             .next()
@@ -226,7 +234,7 @@ fn main() -> Result<()> {
             };
             let (s, o) = maintenance::verify_with_resources(
                 &mut db,
-                resources::ImportResources::new(memory, None)?,
+                resources::WorkerBudget::new(memory, None)?,
             )?;
             println!("verified {s} snapshots, {o} objects");
         }

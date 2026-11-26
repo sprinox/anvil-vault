@@ -82,6 +82,7 @@ struct Service {
     instance: String,
     allow_rollback: bool,
     tracker: Tracker,
+    parents: store::RegionParents,
 }
 impl Service {
     fn output(&self, tag: &str, id: &str) -> PathBuf {
@@ -92,8 +93,9 @@ impl Service {
         let args: Vec<_> = command.split(' ').collect();
         let op = args[0];
         if op == "watch" {
+            let (cache_bytes, cache_hits) = self.parents.resident_stats();
             return Ok(format!(
-                "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={}",
+                "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={} mca_cache_bytes={cache_bytes} mca_cache_hits={cache_hits}",
                 self.tracker.mode(),
                 self.tracker.listening(),
                 self.tracker.batches,
@@ -138,6 +140,7 @@ impl Service {
                 cfg,
                 backup::Tracking {
                     tracker: Some(&mut self.tracker),
+                    parents: Some(&mut self.parents),
                     request: Some(&request),
                     live_world: true,
                 },
@@ -145,10 +148,23 @@ impl Service {
             ) {
                 Ok(n) => Ok(n.to_string()),
                 Err(e) => {
+                    self.parents = store::RegionParents::for_service();
                     self.tracker.reset();
                     Err(e)
                 }
             };
+        }
+        if matches!(
+            op,
+            "verify"
+                | "restore"
+                | "restore-durable"
+                | "rollback"
+                | "compact"
+                | "delete"
+                | "delete-range"
+        ) {
+            self.parents = store::RegionParents::for_service();
         }
         match args.as_slice() {
             ["list", cursor] => {
@@ -425,6 +441,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     q.execute("INSERT OR REPLACE INTO settings VALUES('accepting',CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE op='stop' AND state='queued') THEN '0' ELSE '1' END)",[])?;
     let mut s = Service {
         tracker: Tracker::open(&world),
+        parents: store::RegionParents::for_service(),
         repo,
         world,
         instance,

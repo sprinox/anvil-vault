@@ -578,7 +578,7 @@ struct ImportWriter<'a, 'source> {
     prime: PrimeSource<'a>,
     version: i32,
     chunks: &'a mut ChunkCache,
-    parents: &'a store::ImportParents,
+    parents: &'a store::RegionParents,
     loose: &'a mut LooseParents<'source>,
 }
 
@@ -856,12 +856,24 @@ fn build_tree(
                 .with_context(|| format!("Prime file {path:?}"))?;
             stats.region_batch_peak = stats.region_batch_peak.max(pending.len());
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                backup::flush_regions(db, &mut pending, cfg, Some((writer.parents, writer.loose)))?;
+                backup::flush_regions(
+                    db,
+                    &mut pending,
+                    cfg,
+                    Some(writer.parents),
+                    Some(writer.loose),
+                )?;
             }
             file_nodes.insert(path.clone(), node);
         }
     }
-    backup::flush_regions(db, &mut pending, cfg, Some((writer.parents, writer.loose)))?;
+    backup::flush_regions(
+        db,
+        &mut pending,
+        cfg,
+        Some(writer.parents),
+        Some(writer.loose),
+    )?;
     // Advance bases only once the entire version is encoded; deletion and rollback are atomic.
     db.execute("DELETE FROM hints", [])?;
     for (path, node) in &file_nodes {
@@ -971,7 +983,7 @@ pub fn run<F>(
     source_root: &Path,
     fingerprint: Key,
     cfg: Options,
-    resources: crate::resources::ImportResources,
+    resources: crate::resources::WorkerBudget,
     mut emit: F,
 ) -> Result<()>
 where
@@ -996,7 +1008,7 @@ where
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     let mut chunks = ChunkCache::default();
-    let parents = store::ImportParents::with_region_budget(resources.cache_bytes);
+    let parents = store::RegionParents::with_region_budget(resources.cache_bytes);
     let mut loose = LooseParents::new(&source_root, &hash_method);
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
@@ -1051,7 +1063,7 @@ where
             .with_context(|| format!("Prime Backup #{source_id} fileset metadata"))?;
         let before = crate::metrics::import_counters();
         crate::metrics::RECIPE_LANES_PEAK.store(0, Ordering::Relaxed);
-        let fitted = resources.import_options(cfg, expected_size);
+        let fitted = resources.encoding_options(cfg.fit(expected_size));
         let mut stats = ReadStats::default();
         let (root, file_count, directory_count, logical_bytes) = build_tree(
             &tx,
@@ -1197,7 +1209,7 @@ mod tests {
         )?;
         let mut source = LooseParents::new(tmp.path(), "blake3");
         source.register(key, &blob);
-        let cache = store::ImportParents::default();
+        let cache = store::RegionParents::default();
         let load = |source: &LooseParents<'_>| {
             cache.decode(
                 store::DecodeJob::read_for_extension(&db, key)?.unwrap(),
@@ -1482,7 +1494,7 @@ mod tests {
                 strict: true,
                 ..Options::default()
             },
-            crate::resources::ImportResources::new(None, None)?,
+            crate::resources::WorkerBudget::new(None, None)?,
             |event| {
                 events.push((
                     event.source_id,
@@ -1521,7 +1533,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
-            crate::resources::ImportResources::new(None, None)?,
+            crate::resources::WorkerBudget::new(None, None)?,
             |event| {
                 resumed.push(event.status);
                 Ok(())
@@ -1544,7 +1556,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
-            crate::resources::ImportResources::new(None, None)?,
+            crate::resources::WorkerBudget::new(None, None)?,
             |_| Ok(()),
         );
         assert!(result.is_err());
