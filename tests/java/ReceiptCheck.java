@@ -45,6 +45,7 @@ public final class ReceiptCheck implements VaultPeer.World {
         rejected(() -> p.backup("job", "backup"));
         check(w.events.equals(List.of("off", "flush", "submit")));
         check(p.step(0) == null);
+        w.state = "waiting"; check(p.step(0) == null);
         w.state = "done"; w.field = "1"; w.replyId = "different-job";
         rejected(() -> p.step(0));
         w.replyId = "job"; w.replyOp = "rollback 1"; rejected(() -> p.step(0));
@@ -53,6 +54,10 @@ public final class ReceiptCheck implements VaultPeer.World {
         w.field = "1"; rejected(() -> p.step(0));
         check(p.step(0).snapshot() == 1);
         check(w.events.equals(List.of("off", "flush", "submit", "submit", "on", "release", "release")));
+        var recovery = new ReceiptCheck(); recovery.state = "failed";
+        var operator = new VaultPeer(INST, recovery, recovery::call);
+        rejected(() -> operator.releaseHandledWorldJob("job", "rollback 1"));
+        check(recovery.events.isEmpty());
         var broken = new ReceiptCheck(); broken.failFlush = true;
         var held = new VaultPeer(INST, broken, broken::call);
         rejected(() -> held.backup("job", "backup")); rejected(() -> held.step(0));

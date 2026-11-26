@@ -502,3 +502,39 @@ fn unchanged_size_and_timestamp_do_not_mask_changed_bytes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn old_snapshot_metadata_migrates_atomically_and_verify_detects_damage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (repo, world) = (temp.path().join("repo"), temp.path().join("world"));
+    fs::create_dir(&world)?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    for _ in 0..3 {
+        backup::run(&mut db, &repo, &world, Options::default())?;
+    }
+    store::receipt(&db, "instance:job:protection", "2")?;
+    store::record_prime_import(&db, "source", &[7; 32], 20, 12345, 3)?;
+    let seal: store::Key =
+        db.query_one("SELECT seal FROM snapshots WHERE id=3", [], |r| r.get(0))?;
+    db.execute_batch("DROP TRIGGER require_snapshot_metadata; ALTER TABLE snapshots DROP COLUMN metadata_seal; ALTER TABLE snapshots DROP COLUMN note; ALTER TABLE snapshots DROP COLUMN kind; UPDATE snapshots SET seal=zeroblob(32) WHERE id=3")?;
+    drop(db);
+    assert!(store::open(&repo).is_err());
+    let db = rusqlite::Connection::open(repo.join("vault.db"))?;
+    assert!(
+        !db.prepare("SELECT 1 FROM pragma_table_info('snapshots') WHERE name='kind'")?
+            .exists([])?
+    );
+    db.execute("UPDATE snapshots SET seal=? WHERE id=3", [seal])?;
+    drop(db);
+    let mut db = store::open(&repo)?;
+    for (id, kind) in [(1, "legacy"), (2, "rollback-protection"), (3, "imported")] {
+        assert_eq!(store::snapshot_info(&db, id)?.metadata.kind.as_str(), kind);
+    }
+    assert_eq!(maintenance::verify(&mut db)?.0, 3);
+    let fresh = backup::run(&mut db, &repo, &world, Options::default())?;
+    db.execute("UPDATE snapshots SET note='changed' WHERE id=?", [fresh])?;
+    assert!(store::snapshot_info(&db, fresh).is_err());
+    assert!(maintenance::verify(&mut db).is_err());
+    Ok(())
+}

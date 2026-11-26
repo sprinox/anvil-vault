@@ -297,8 +297,16 @@ fn try_region(
     Ok(key)
 }
 
+#[cfg(test)]
 pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result<i64> {
-    tracked(db, repo, src, cfg, None, None, false)
+    tracked(
+        db,
+        repo,
+        src,
+        cfg,
+        Tracking::default(),
+        store::SnapshotMetadata::manual(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -309,15 +317,17 @@ pub struct PrimeImport<'a> {
     pub source_created: i64,
 }
 
-struct Tracking<'a> {
-    tracker: Option<&'a mut crate::tracking::Tracker>,
-    request: Option<&'a str>,
-    live_world: bool,
+#[derive(Default)]
+pub struct Tracking<'a> {
+    pub tracker: Option<&'a mut crate::tracking::Tracker>,
+    pub request: Option<&'a str>,
+    pub live_world: bool,
 }
 
 struct Publication<'a> {
     created: Option<i64>,
     prime_import: Option<PrimeImport<'a>>,
+    metadata: store::SnapshotMetadata,
 }
 
 pub fn tracked(
@@ -325,23 +335,19 @@ pub fn tracked(
     repo: &Path,
     src: &Path,
     cfg: Options,
-    tracker: Option<&mut crate::tracking::Tracker>,
-    request: Option<&str>,
-    live_world: bool,
+    tracking: Tracking<'_>,
+    metadata: store::SnapshotMetadata,
 ) -> Result<i64> {
     tracked_inner(
         db,
         repo,
         src,
         cfg,
-        Tracking {
-            tracker,
-            request,
-            live_world,
-        },
+        tracking,
         Publication {
             created: None,
             prime_import: None,
+            metadata,
         },
     )
 }
@@ -366,6 +372,10 @@ pub fn import_prime_backup(
         },
         Publication {
             created: Some(imported.source_created),
+            metadata: store::SnapshotMetadata::new(
+                store::SnapshotKind::Imported,
+                format!("Imported from Prime Backup #{}", imported.source_id),
+            )?,
             prime_import: Some(imported),
         },
     )
@@ -493,10 +503,13 @@ fn tracked_inner(
     if let Some(t) = tracker.as_deref_mut() {
         t.validate(&src)?;
     }
-    let id = match publication.created {
-        Some(timestamp) => store::publish_at(&tx, root, timestamp)?,
-        None => store::publish(&tx, root)?,
+    let created = match publication.created {
+        Some(timestamp) => timestamp,
+        None => std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs() as i64,
     };
+    let id = store::publish_at_with_metadata(&tx, root, created, &publication.metadata)?;
     if let Some(imported) = publication.prime_import {
         store::record_prime_import(
             &tx,

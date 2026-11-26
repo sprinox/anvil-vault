@@ -166,6 +166,20 @@ def check(exe, tmp, region):
         submit('post-restart-watch', 'watch')
         assert 'last_reused_bytes=0 ' in done('post-restart-watch')
 
+        java('annotated metadata', 'paused:saved')
+        annotated = done('metadata')
+        note_hex = ('\u5b9a\u65f6\t%0A\r\n' + 'X' * 4000).encode().hex()
+        assert ctl('world-submit', inst, 'metadata', 'saved', 'backup', 'automatic', note_hex)[5] == annotated
+        ctl('world-submit', inst, 'metadata', 'saved', 'backup', 'manual', note_hex, ok=False)
+        ctl('world-submit', inst, 'metadata', 'saved', 'backup', 'automatic', 'ff', ok=False)
+        ctl('world-submit', inst, 'metadata', 'saved', 'backup', 'automatic', '41', ok=False)
+        ctl('world-admin-wait', inst, 'metadata', '0', ok=False)
+        java('poll 1000', f'done {annotated} 0')
+        ctl('world-submit', inst, 'forged', 'saved', 'backup', 'rollback-protection', '-', ok=False)
+        java(f'metadata-check {annotated}', 'metadata-ok')
+        ctl('world-snapshot', inst, '9223372036854775807', ok=False)
+        ctl('world-list', inst, '0', '257', ok=False)
+
         java('dirty newer', 'writing:newer')
         java(f'rollback back {n1}', 'stopped')
         target, guard = (x.split('=')[1] for x in done('back').split())
@@ -174,6 +188,7 @@ def check(exe, tmp, region):
         java('state', 'stopped')  # Launcher has not consumed the committed switch receipt.
         assert ctl('world-submit', inst, 'back', 'stopped', 'rollback', n1)[5] == f'target={target} protection={guard}'
         java('poll 1000', f'done {target} {guard}'); java('state', 'writing:saved')
+        assert run('snapshot-info', guard).split('\t')[2] == 'rollback-protection'
         protect = tmp/'from-protection'; run('restore', guard, protect)
         assert (protect/'level.dat').read_bytes() == b'newer'
         assert (protect/'session.lock').read_bytes() == b'not a save'

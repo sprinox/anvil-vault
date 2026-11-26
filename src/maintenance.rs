@@ -12,16 +12,39 @@ pub fn snapshots(
     mut visit: impl FnMut(i64, i64, Key) -> Result<()>,
 ) -> Result<()> {
     let mut s = db.prepare(
-        "SELECT id,created,root,seal FROM snapshots WHERE id BETWEEN ? AND ? ORDER BY id",
+        "SELECT id,created,root,seal,kind,note,metadata_seal FROM snapshots WHERE id BETWEEN ? AND ? ORDER BY id",
     )?;
     let mut rows = s.query([lo, hi])?;
     while let Some(r) = rows.next()? {
-        let id = r.get(0)?;
-        let ts = r.get(1)?;
-        let root = store::checked_snapshot(id, ts, r.get(2)?, r.get(3)?)?;
-        visit(id, ts, root)?;
+        let info = store::checked_snapshot(r)?;
+        visit(info.id, info.created, info.root)?;
     }
     Ok(())
+}
+
+pub fn page(
+    db: &Connection,
+    after: i64,
+    limit: usize,
+    mut visit: impl FnMut(&store::SnapshotInfo) -> Result<()>,
+) -> Result<bool> {
+    ensure!(
+        after >= 0 && (1..=256).contains(&limit),
+        "invalid snapshot page"
+    );
+    let mut s = db.prepare(
+        "SELECT id,created,root,seal,kind,note,metadata_seal FROM snapshots WHERE id>? ORDER BY id LIMIT ?",
+    )?;
+    let mut rows = s.query(params![after, limit as i64 + 1])?;
+    let mut seen = 0usize;
+    while let Some(r) = rows.next()? {
+        if seen == limit {
+            return Ok(true);
+        }
+        visit(&store::checked_snapshot(r)?)?;
+        seen += 1;
+    }
+    Ok(false)
 }
 pub fn delete(db: &mut Connection, lo: i64, hi: i64) -> Result<usize> {
     delete_request(db, lo, hi, None)

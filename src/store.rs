@@ -4,12 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::{
-    collections::VecDeque,
-    fs,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::VecDeque, fs, path::Path, time::Duration};
 
 pub type Key = [u8; 32];
 const APP_ID: i32 = 0x41564c54;
@@ -35,6 +30,7 @@ pub fn init(path: &Path) -> Result<()> {
     tx.pragma_update(None, "application_id", APP_ID)?;
     tx.pragma_update(None, "user_version", 2)?;
     tx.execute_batch(SCHEMA)?;
+    install_metadata(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -44,7 +40,7 @@ fn settings(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn open(root: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(root.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = Connection::open_with_flags(root.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     settings(&db)?;
     let app: i32 = db.query_one("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
@@ -54,7 +50,75 @@ pub fn open(root: &Path) -> Result<Connection> {
     );
     let journal: String = db.query_one("PRAGMA journal_mode", [], |r| r.get(0))?;
     ensure!(journal == "delete", "unexpected journal mode");
+    migrate_snapshot_metadata(&mut db)?;
     Ok(db)
+}
+
+fn has_metadata(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM pragma_table_info('snapshots') WHERE name='metadata_seal'")?
+        .exists([])?)
+}
+fn install_metadata(db: &Connection) -> Result<()> {
+    db.execute_batch("ALTER TABLE snapshots ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy' CHECK(kind IN ('automatic','manual','rollback-protection','imported','legacy'));
+        ALTER TABLE snapshots ADD COLUMN note TEXT NOT NULL DEFAULT '';
+        ALTER TABLE snapshots ADD COLUMN metadata_seal BLOB NOT NULL DEFAULT x'';
+        CREATE TRIGGER require_snapshot_metadata BEFORE INSERT ON snapshots WHEN NEW.kind='legacy'
+        BEGIN SELECT RAISE(ABORT,'upgrade writer to publish snapshot metadata'); END;")?;
+    Ok(())
+}
+fn migrate_snapshot_metadata(db: &mut Connection) -> Result<()> {
+    if has_metadata(db)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if has_metadata(&tx)? {
+        return Ok(());
+    } // A concurrent opener completed migration.
+    install_metadata(&tx)?;
+    let has_table = |name| {
+        tx.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")?
+            .exists([name])
+    };
+    if has_table("prime_imports")? {
+        tx.execute_batch(
+            "UPDATE snapshots SET kind='imported' WHERE id IN (SELECT snapshot FROM prime_imports)",
+        )?;
+    }
+    if has_table("service_receipts")? {
+        tx.execute_batch("UPDATE snapshots SET kind='rollback-protection' WHERE id IN (SELECT CAST(result AS INTEGER) FROM service_receipts WHERE request LIKE '%:protection')")?;
+    }
+    // Check the original content seal before binding any new metadata to an old row.
+    let mut cursor = 0i64;
+    loop {
+        let next = tx
+            .prepare_cached(
+                "SELECT id,created,root,seal,kind FROM snapshots WHERE id>? ORDER BY id LIMIT 1",
+            )?
+            .query_row([cursor], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, Key>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((id, created, root, old_seal, kind)) = next else {
+            break;
+        };
+        ensure!(
+            old_seal == snapshot_seal(id, created, &root),
+            "damaged snapshot {id}"
+        );
+        let metadata = SnapshotMetadata::new(SnapshotKind::parse(&kind)?, "")?;
+        tx.prepare_cached("UPDATE snapshots SET metadata_seal=? WHERE id=?")?
+            .execute(params![metadata_seal(id, created, &root, &metadata), id])?;
+        cursor = id;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// A separate, permanent inode: do not lock the database file or unlink a live lock.
@@ -393,6 +457,87 @@ impl AuditDecoder {
         Ok((kind, raw, dep))
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotKind {
+    Automatic,
+    Manual,
+    RollbackProtection,
+    Imported,
+    Legacy,
+}
+
+impl SnapshotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Manual => "manual",
+            Self::RollbackProtection => "rollback-protection",
+            Self::Legacy => "legacy",
+            Self::Imported => "imported",
+        }
+    }
+
+    pub fn trigger(value: &str) -> Result<Self> {
+        match value {
+            "automatic" => Ok(Self::Automatic),
+            "manual" => Ok(Self::Manual),
+            _ => anyhow::bail!("backup type must be manual or automatic"),
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "automatic" => Ok(Self::Automatic),
+            "manual" => Ok(Self::Manual),
+            "rollback-protection" => Ok(Self::RollbackProtection),
+            "legacy" => Ok(Self::Legacy),
+            "imported" => Ok(Self::Imported),
+            _ => anyhow::bail!("invalid snapshot type"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotMetadata {
+    pub kind: SnapshotKind,
+    pub note: String,
+}
+
+impl SnapshotMetadata {
+    pub fn new(kind: SnapshotKind, note: impl Into<String>) -> Result<Self> {
+        let note = note.into();
+        ensure!(note.len() <= 4096, "snapshot note exceeds 4096 UTF-8 bytes");
+        Ok(Self { kind, note })
+    }
+
+    pub fn manual() -> Self {
+        Self {
+            kind: SnapshotKind::Manual,
+            note: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotInfo {
+    pub id: i64,
+    pub created: i64,
+    pub root: Key,
+    pub metadata: SnapshotMetadata,
+}
+
+impl SnapshotInfo {
+    pub fn record(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.id,
+            self.created,
+            self.metadata.kind.as_str(),
+            crate::hex_encode(self.metadata.note.as_bytes())
+        )
+    }
+}
+
 fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {
     let mut h = blake3::Hasher::new();
     h.update(b"AV1:snapshot");
@@ -401,19 +546,46 @@ fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {
     h.update(root);
     *h.finalize().as_bytes()
 }
-pub fn publish(db: &Connection, root: Key) -> Result<i64> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    publish_at(db, root, now)
+fn metadata_seal(id: i64, time: i64, root: &Key, metadata: &SnapshotMetadata) -> Key {
+    let mut h = blake3::Hasher::new();
+    h.update(b"AV1:snapshot-metadata");
+    h.update(&id.to_le_bytes());
+    h.update(&time.to_le_bytes());
+    h.update(root);
+    h.update(metadata.kind.as_str().as_bytes());
+    h.update(&[0]);
+    h.update(metadata.note.as_bytes());
+    *h.finalize().as_bytes()
 }
-pub fn publish_at(db: &Connection, root: Key, created: i64) -> Result<i64> {
+#[cfg(test)]
+pub fn publish(db: &Connection, root: Key) -> Result<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    publish_at_with_metadata(db, root, now, &SnapshotMetadata::manual())
+}
+pub fn publish_at_with_metadata(
+    db: &Connection,
+    root: Key,
+    created: i64,
+    metadata: &SnapshotMetadata,
+) -> Result<i64> {
+    ensure!(
+        metadata.note.len() <= 4096,
+        "snapshot note exceeds 4096 UTF-8 bytes"
+    );
     db.execute(
-        "INSERT INTO snapshots(created,root,seal) VALUES(?,?,x'')",
-        params![created, root],
+        "INSERT INTO snapshots(created,root,seal,kind,note,metadata_seal) VALUES(?,?,x'',?,?,x'')",
+        params![created, root, metadata.kind.as_str(), metadata.note],
     )?;
     let id = db.last_insert_rowid();
     db.execute(
-        "UPDATE snapshots SET seal=? WHERE id=?",
-        params![snapshot_seal(id, created, &root), id],
+        "UPDATE snapshots SET seal=?,metadata_seal=? WHERE id=?",
+        params![
+            snapshot_seal(id, created, &root),
+            metadata_seal(id, created, &root, metadata),
+            id
+        ],
     )?;
     adjust(db, &root, 1)?;
     Ok(id)
@@ -537,21 +709,35 @@ pub fn record_prime_import(
     Ok(())
 }
 
-pub fn checked_snapshot(id: i64, created: i64, root: Key, seal: Key) -> Result<Key> {
+/// Read columns id, created, root, seal, kind, note, metadata_seal in this order.
+pub fn checked_snapshot(row: &rusqlite::Row<'_>) -> Result<SnapshotInfo> {
+    let (id, created, root) = (row.get(0)?, row.get(1)?, row.get(2)?);
     ensure!(
-        snapshot_seal(id, created, &root) == seal,
+        snapshot_seal(id, created, &root) == row.get::<_, Key>(3)?,
         "damaged snapshot {id}"
     );
-    Ok(root)
+    let metadata = SnapshotMetadata::new(
+        SnapshotKind::parse(row.get_ref(4)?.as_str()?)?,
+        row.get::<_, String>(5)?,
+    )?;
+    ensure!(
+        metadata_seal(id, created, &root, &metadata) == row.get::<_, Key>(6)?,
+        "damaged snapshot metadata {id}"
+    );
+    Ok(SnapshotInfo {
+        id,
+        created,
+        root,
+        metadata,
+    })
+}
+pub fn snapshot_info(db: &Connection, id: i64) -> Result<SnapshotInfo> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,created,root,seal,kind,note,metadata_seal FROM snapshots WHERE id=?",
+    )?;
+    let mut rows = stmt.query([id])?;
+    checked_snapshot(rows.next()?.context("snapshot not found")?)
 }
 pub fn snapshot(db: &Connection, id: i64) -> Result<Key> {
-    let (ts, key, seal) = db
-        .query_row(
-            "SELECT created,root,seal FROM snapshots WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .context("snapshot not found")?;
-    checked_snapshot(id, ts, key, seal)
+    Ok(snapshot_info(db, id)?.root)
 }

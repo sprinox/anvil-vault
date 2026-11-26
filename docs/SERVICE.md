@@ -40,6 +40,57 @@ ctl REPO world-release INSTANCE OTHER_ID
 
 同一世界一次只接受一个未释放的世界请求。相同请求重发不会多建快照；不同请求号不能抢占。完成回调后 `world-release`，其响应丢失可以重发，不重复 `save-on` 或重复启动。已释放请求不会再次给予 `done`。管理器进程自身崩溃后，不要根据墙钟或一次旧 `done` 自动重放游戏回调：先确认旧管理器已退出、实际游戏进程及写入状态，按持久化的原 ID 查询，人工核实并接管；失败的终态也只在人工处置后释放。若准备失败且请求尚未发送，Rust 无从知道世界状态，须在 Java 侧处置。
 
+## 快照元数据与 Java 接口
+
+每个快照都有 `id`、`created`（Unix 秒）、`kind` 和 `note`。自动任务在 Java 中指定 `AUTOMATIC`，用户操作指定 `MANUAL`。回滚时 Rust 创建 `rollback-protection` 快照，并在备注记录目标快照号和请求号。新导入的 Prime 快照标为 `imported`，直接导入保留原时间（秒）和 `comment`。备注上限为 4096 个 UTF-8 字节，允许空字符串、中文、制表符和换行。超限会报错，原文不会被截短。
+
+首次打开旧库时，Rust 在一个 SQLite 事务中校验原快照记录，保留编号、时间和内容根，再补齐元数据。可由旧回执或导入映射识别的快照分别标为 `rollback-protection` 或 `imported`，其余显示为 `legacy`，原库没有记录的备注为空。升级前请排空旧服务并保留仓库副本，升级后所有写入方使用新版。备份元数据、快照及服务回执随同一个仓库事务提交。详情、列表、恢复和全库 `verify` 都核对快照元数据的校验值。
+
+```java
+// 首次部署可用 VaultPeer.initialize / startBackend / discoverInstance，随后保存实例号。
+var peer = new VaultPeer(exe, repo, configuredInstance, world);
+String job = java.util.UUID.randomUUID().toString(); // 提交前由管理器持久记录
+peer.backup(job, "backup-strict", VaultPeer.BackupKind.MANUAL, "升级模组前");
+VaultPeer.Completion saved;
+do { saved = peer.step(1000); } while (saved == null); // 在管理器 I/O 线程运行
+var snapshot = peer.getSnapshot(saved.snapshot());
+var page = peer.listSnapshots(0, 50); // page.more() 为真时，传 page.nextCursor() 继续
+
+var audit = peer.verifyDatabase(java.util.UUID.randomUUID().toString());
+while (java.util.Set.of("queued", "running", "waiting").contains(audit.state())) {
+    audit = peer.stepMaintenance(audit.id(), 1000);
+}
+if (!audit.state().equals("done")) throw new java.io.IOException(audit.result());
+// 成功结果为 snapshots=N objects=M
+```
+
+| Java 操作 | 作用与任务关系 |
+| --- | --- |
+| `backup`、`rollback`、`step` | 协调保存、停服和恢复。需要依赖时，向 `backup` 或 `rollback` 的重载传入前置请求 ID。 |
+| `listSnapshots`、`getSnapshot` | 立即读取已提交元数据。遇到独占作业返回 busy，可重试。同一页按 ID 递增，翻页期间新增或删除版本会影响后续页。 |
+| `verifyDatabase`、`restoreSnapshot`、`deleteSnapshot`、`compactRepository` | 返回持久任务状态和请求号。`restoreSnapshot` 导出到新目录，切换正在使用的世界请调用 `rollback`。 |
+| `submitMaintenance`、`submitAfter`、`stepMaintenance` | 提交维护命令或带前置条件的任务，并按 ID 等待结果。支持 `delete-range`、`watch`、`stop` 等原有操作。管理器重启后可以用原请求号查询。 |
+| `health`、`jobs`、`cancel` | 检查服务和回滚栅栏、列出最近 128 个请求、取消队列中的任务。终态和执行中的任务遵循原有取消规则。 |
+| `activeWorldJob`、`inspectWorldJob`、`releaseHandledWorldJob`、`resolveRollback` | 用于管理器重启后的人工接管。只有运维确认实际世界状态后才释放任务或解除栅栏。 |
+
+### 自行实现前端时的线协议
+
+以下各行省略 `anvil-vault ctl REPO` 前缀。Java 适配器处理参数编码、响应拆分和转义。
+
+```text
+world-submit INSTANCE JOB saved BACKUP_MODE [automatic|manual NOTE_HEX] [--after JOB_ID]
+world-list INSTANCE CURSOR LIMIT
+world-snapshot INSTANCE SNAPSHOT_ID
+world-admin-submit INSTANCE JOB OP [ARG ...] [--after JOB_ID]
+world-admin-wait INSTANCE JOB MS
+admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
+```
+
+- `NOTE_HEX` 为原始 UTF-8 的十六进制，空备注可写 `-`。省略类型和备注即 `manual` 和空串。带元数据的世界回执在操作字段中回显 `模式 类型 小写十六进制备注`，默认手动空备注仍仅回显模式。原 ID 重发必须匹配规范化后的类型、备注和依赖。
+- `world-list` 从游标 `0` 开始，取 `id > CURSOR` 的 1 到 256 条。AVP2 回执的 ID 是请求游标，操作为 `list`，成功状态为 `done`。解开 AVP2 转义后，结果首行为下页游标，`-` 表示末页。随后每行四列，用 TAB 分隔 `id / created / kind / note_hex`，备注为空时保留末尾空列。空页只有 `-`。`world-snapshot` 使用同样的四列单行记录，回执 ID 是快照号，操作为 `snapshot`。不存在的 ID、非法参数和仓库忙均以非零退出码返回。
+- `world-admin-submit` 和 `world-admin-wait` 返回 AVP2 六列，操作字段为规范化维护命令（如 `delete 17`）。`done` 表示维护成功，失败原因在结果字段。管理回执仅用于该维护任务。`admin INSTANCE ...` 先核对实例，再返回原有 AV1 控制响应。
+- 离线 CLI 也支持 `backup REPO SOURCE --type manual --note "升级前"` 和 `snapshot-info REPO ID`。原有 `list REPO` 和队列 `list` 继续返回两列编号和时间。
+
 ## 其他任务
 
 `ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。

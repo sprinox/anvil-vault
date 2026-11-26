@@ -1,5 +1,6 @@
 //! Java prepares the world; only a matching durable completion permits its next action.
 use super::{queue, setting};
+use crate::{maintenance, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -40,10 +41,17 @@ fn emit(inst: &str, id: &str, op: &str, state: &str, result: &str) {
     );
 }
 pub fn report(q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
+    report_job(q, inst, id, ms, true)
+}
+fn report_job(q: &Connection, inst: &str, id: &str, ms: u64, world: bool) -> Result<()> {
     instance(q, inst)?;
     queue::valid_id(id)?;
     let since = Instant::now();
-    let mut query = q.prepare("SELECT op,CASE WHEN released=1 THEN 'released' ELSE state END,result FROM jobs JOIN world_jobs USING(req) WHERE req=?")?;
+    let mut query = q.prepare(if world {
+        "SELECT op,CASE WHEN released=1 THEN 'released' ELSE state END,result FROM jobs JOIN world_jobs USING(req) WHERE req=?"
+    } else {
+        "SELECT op,state,result FROM jobs WHERE req=? AND NOT EXISTS(SELECT 1 FROM world_jobs WHERE req=jobs.req)"
+    })?;
     loop {
         let (op, state, result) = query
             .query_row([id], |r| {
@@ -54,8 +62,8 @@ pub fn report(q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
                 ))
             })
             .optional()?
-            .context("unknown world request")?;
-        if !matches!(state.as_str(), "queued" | "running")
+            .context("unknown request")?;
+        if !matches!(state.as_str(), "queued" | "waiting" | "running")
             || since.elapsed() >= Duration::from_millis(ms)
         {
             emit(inst, id, &op, &state, &result);
@@ -64,7 +72,7 @@ pub fn report(q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
         thread::sleep(Duration::from_millis(50));
     }
 }
-pub fn control(q: &mut Connection, args: &[&str]) -> Result<()> {
+pub fn control(q: &mut Connection, repo: &std::path::Path, args: &[&str]) -> Result<()> {
     match args {
         ["world-info"] => {
             let active: Option<String> = q
@@ -83,6 +91,51 @@ pub fn control(q: &mut Connection, args: &[&str]) -> Result<()> {
         }
         ["world-submit", inst, id, phase, op @ ..] => queue::submit(q, id, op, Some((inst, phase))),
         ["world-wait", inst, id, ms] => report(q, inst, id, ms.parse()?),
+        ["world-admin-submit", inst, id, op @ ..] => {
+            instance(q, inst)?;
+            let (op, state, result) = queue::enqueue(q, id, op, None)?;
+            emit(inst, id, &op, &state, &result);
+            Ok(())
+        }
+        ["world-admin-wait", inst, id, ms] => report_job(q, inst, id, ms.parse()?, false),
+        ["world-snapshot", inst, id] => {
+            instance(q, inst)?;
+            let id_num = queue::number(id)?;
+            let _lock = store::job_lock(repo, false)?;
+            let db = store::open(repo)?;
+            let info = store::snapshot_info(&db, id_num)?;
+            emit(inst, id, "snapshot", "done", &info.record());
+            Ok(())
+        }
+        ["world-list", inst, cursor, limit] => {
+            instance(q, inst)?;
+            let after = cursor.parse::<i64>()?;
+            let limit = limit.parse::<usize>()?;
+            ensure!(
+                after >= 0 && (1..=256).contains(&limit),
+                "invalid snapshot page"
+            );
+            let _lock = store::job_lock(repo, false)?;
+            let db = store::open(repo)?;
+            let mut records = Vec::new();
+            let mut last_id = None;
+            let more = maintenance::page(&db, after, limit, |snapshot| {
+                last_id = Some(snapshot.id);
+                records.push(snapshot.record());
+                Ok(())
+            })?;
+            let mut result = if more {
+                last_id.context("empty non-final page")?.to_string()
+            } else {
+                "-".into()
+            };
+            for record in records {
+                result.push('\n');
+                result.push_str(&record);
+            }
+            emit(inst, cursor, "list", "done", &result);
+            Ok(())
+        }
         ["world-release", inst, id] => {
             instance(q, inst)?;
             queue::valid_id(id)?;

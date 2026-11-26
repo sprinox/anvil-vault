@@ -56,12 +56,51 @@ pub fn number(s: &str) -> Result<i64> {
     ensure!(n > 0, "expected positive snapshot id");
     Ok(n)
 }
+pub fn snapshot_metadata(kind: &str, note_hex: &str) -> Result<crate::store::SnapshotMetadata> {
+    use crate::store::SnapshotKind;
+    let kind = SnapshotKind::trigger(kind)?;
+    let note_hex = if note_hex == "-" { "" } else { note_hex };
+    ensure!(
+        note_hex.len() <= 8192
+            && note_hex.len().is_multiple_of(2)
+            && note_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid snapshot note encoding"
+    );
+    let mut bytes = Vec::with_capacity(note_hex.len() / 2);
+    for pair in note_hex.as_bytes().as_chunks::<2>().0 {
+        let pair = std::str::from_utf8(pair)?;
+        bytes.push(u8::from_str_radix(pair, 16)?);
+    }
+    crate::store::SnapshotMetadata::new(
+        kind,
+        String::from_utf8(bytes).context("snapshot note is not UTF-8")?,
+    )
+}
+
 fn operation(args: &[&str]) -> Result<String> {
     let s = match args {
         [
             op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"
             | "backup-live-strict" | "verify" | "compact" | "watch" | "stop"),
         ] => op.to_string(),
+        [
+            op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"
+            | "backup-live-strict"),
+            kind,
+            note_hex,
+        ] => {
+            let metadata = snapshot_metadata(kind, note_hex)?;
+            if metadata == crate::store::SnapshotMetadata::manual() {
+                op.to_string()
+            } else {
+                let encoded = if metadata.note.is_empty() {
+                    "-".into()
+                } else {
+                    crate::hex_encode(metadata.note.as_bytes())
+                };
+                format!("{op} {} {encoded}", metadata.kind.as_str())
+            }
+        }
         [
             op @ ("restore" | "restore-durable" | "rollback" | "delete"),
             n,
@@ -103,6 +142,21 @@ pub fn submit(
     args: &[&str],
     ready: Option<(&str, &str)>,
 ) -> Result<()> {
+    let (_, state, result) = enqueue(db, id, args, ready)?;
+    if let Some((inst, _)) = ready {
+        super::peer::report(db, inst, id, 0)?;
+    } else {
+        emit(id, &state, &result);
+    }
+    Ok(())
+}
+
+pub fn enqueue(
+    db: &mut Connection,
+    id: &str,
+    args: &[&str],
+    ready: Option<(&str, &str)>,
+) -> Result<(String, String, String)> {
     valid_id(id)?;
     let (args, dep) = if let [args @ .., "--after", d] = args {
         valid_id(d)?;
@@ -172,12 +226,7 @@ pub fn submit(
     }
     let (s, r) = line(&tx, id)?;
     tx.commit()?;
-    if let Some((inst, _)) = ready {
-        super::peer::report(db, inst, id, 0)?;
-    } else {
-        emit(id, &s, &r);
-    }
-    Ok(())
+    Ok((op, s, r))
 }
 pub fn control(db: &mut Connection, args: &[&str]) -> Result<()> {
     match args {

@@ -112,44 +112,51 @@ impl Service {
         let _lock = store::job_lock(&self.repo, writes)?;
         let mut db = store::open(&self.repo)?;
         let request = format!("{}:{id}", self.instance);
-        match args.as_slice() {
-            [op] if op.starts_with("backup") => {
-                ensure!(
-                    self.world.canonicalize()? == self.world,
-                    "world path replaced by link"
-                );
-                let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
-                cfg.strict = op.ends_with("strict");
-                if op.contains("full") {
-                    self.tracker.reset();
-                }
-                match backup::tracked(
-                    &mut db,
-                    &self.repo,
-                    &self.world,
-                    cfg,
-                    Some(&mut self.tracker),
-                    Some(&request),
-                    true,
-                ) {
-                    Ok(n) => Ok(n.to_string()),
-                    Err(e) => {
-                        self.tracker.reset();
-                        Err(e)
-                    }
-                }
+        if op.starts_with("backup") {
+            ensure!(
+                args.len() == 1 || args.len() == 3,
+                "invalid backup metadata arguments"
+            );
+            ensure!(
+                self.world.canonicalize()? == self.world,
+                "world path replaced by link"
+            );
+            let metadata = if args.len() == 3 {
+                queue::snapshot_metadata(args[1], args[2])?
+            } else {
+                store::SnapshotMetadata::manual()
+            };
+            let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
+            cfg.strict = op.ends_with("strict");
+            if op.contains("full") {
+                self.tracker.reset();
             }
-            ["list", cursor] => {
-                let mut s = db.prepare(
-                    "SELECT id,created,root,seal FROM snapshots WHERE id>? ORDER BY id LIMIT 256",
-                )?;
-                let mut rows = s.query([cursor.parse::<i64>()?])?;
-                let mut lines = Vec::new();
-                while let Some(r) = rows.next()? {
-                    let (id, ts) = (r.get(0)?, r.get(1)?);
-                    store::checked_snapshot(id, ts, r.get(2)?, r.get(3)?)?;
-                    lines.push(format!("{id}\t{ts}"));
+            return match backup::tracked(
+                &mut db,
+                &self.repo,
+                &self.world,
+                cfg,
+                backup::Tracking {
+                    tracker: Some(&mut self.tracker),
+                    request: Some(&request),
+                    live_world: true,
+                },
+                metadata,
+            ) {
+                Ok(n) => Ok(n.to_string()),
+                Err(e) => {
+                    self.tracker.reset();
+                    Err(e)
                 }
+            };
+        }
+        match args.as_slice() {
+            ["list", cursor] => {
+                let mut lines = Vec::new();
+                maintenance::page(&db, cursor.parse()?, 256, |info| {
+                    lines.push(format!("{}\t{}", info.id, info.created));
+                    Ok(())
+                })?;
                 Ok(lines.join("\n"))
             }
             ["verify"] => {
@@ -210,9 +217,14 @@ impl Service {
                         &self.repo,
                         &self.world,
                         cfg,
-                        None,
-                        Some(&guard_key),
-                        false,
+                        backup::Tracking {
+                            request: Some(&guard_key),
+                            ..Default::default()
+                        },
+                        store::SnapshotMetadata::new(
+                            store::SnapshotKind::RollbackProtection,
+                            format!("Protection before rollback request {id} to snapshot {target}"),
+                        )?,
                     )
                     .context("cannot commit strict protection snapshot; world untouched")?
                 };
@@ -339,10 +351,23 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         .map(|x| x.to_str().context("expected UTF-8 argument"))
         .collect::<Result<Vec<_>>>()?;
     if cmd == "ctl" {
-        return match text.as_slice() {
+        let mut args = text.as_slice();
+        // Scope administrative controls to the configured instance, including destructive recovery.
+        if let ["admin", inst, operation @ ..] = args {
+            peer::instance(&queue::open(&repo, false)?, inst)?;
+            ensure!(
+                matches!(
+                    operation,
+                    ["jobs" | "health"] | ["cancel" | "resolve-rollback", _]
+                ),
+                "invalid admin control"
+            );
+            args = operation;
+        }
+        return match args {
             ["resolve-rollback", id] => resolve(&repo, id),
             [x, ..] if x.starts_with("world-") => {
-                peer::control(&mut queue::open(&repo, false)?, &text)
+                peer::control(&mut queue::open(&repo, false)?, &repo, &text)
             }
             ["health"] => {
                 let f = OpenOptions::new()
@@ -362,7 +387,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                 );
                 Ok(())
             }
-            _ => queue::control(&mut queue::open(&repo, false)?, &text),
+            _ => queue::control(&mut queue::open(&repo, false)?, args),
         };
     }
     ensure!(

@@ -11,7 +11,7 @@ mod tracking;
 mod tree;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict]\nanvil-vault list REPO\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -28,11 +28,20 @@ fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     }
     Ok(key)
 }
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!(
-            "{USAGE}\nanvil-vault start|serve REPO WORLD [--allow-rollback]\nanvil-vault ctl REPO submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | resolve-rollback ID\nanvil-vault ctl REPO world-info | world-submit INSTANCE ID saved BACKUP_MODE | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID"
+            "{USAGE}\nanvil-vault start|serve REPO WORLD [--allow-rollback]\nanvil-vault ctl REPO submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | resolve-rollback ID\nanvil-vault ctl REPO world-info | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-snapshot INSTANCE ID | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS"
         );
         return Ok(());
     }
@@ -124,10 +133,40 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
         }
-        ("backup", 3 | 4) if args.len() == 3 || args[3] == "--strict" => {
+        ("backup", 3..) => {
             let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
-            cfg.strict = args.len() == 4;
-            let id = backup::run(&mut db, repo, Path::new(&args[2]), cfg)?;
+            cfg.strict = false;
+            let mut kind = store::SnapshotKind::Manual;
+            let mut note = "";
+            let mut flags = args[3..].iter();
+            while let Some(flag) = flags.next() {
+                match flag.to_str() {
+                    Some("--strict") => cfg.strict = true,
+                    Some("--note") => {
+                        note = flags
+                            .next()
+                            .and_then(|value| value.to_str())
+                            .context("expected UTF-8 note")?
+                    }
+                    Some("--type") => {
+                        kind = store::SnapshotKind::trigger(
+                            flags
+                                .next()
+                                .and_then(|value| value.to_str())
+                                .context("expected backup type")?,
+                        )?
+                    }
+                    _ => bail!(USAGE),
+                }
+            }
+            let id = backup::tracked(
+                &mut db,
+                repo,
+                Path::new(&args[2]),
+                cfg,
+                backup::Tracking::default(),
+                store::SnapshotMetadata::new(kind, note)?,
+            )?;
             println!("{id}");
             if cfg.strict {
                 eprintln!("verified reachable content and committed snapshot {id}");
@@ -139,6 +178,10 @@ fn main() -> Result<()> {
             println!("{id}\t{ts}");
             Ok(())
         })?,
+        ("snapshot-info", 3) => {
+            let snapshot = store::snapshot_info(&db, number(2)?)?;
+            println!("{}", snapshot.record());
+        }
         ("restore", 4) => restore::run(&mut db, repo, number(2)?, Path::new(&args[3]))?,
         ("restore", 5) if args[4] == "--durable" => {
             restore::restore(&mut db, repo, number(2)?, Path::new(&args[3]), true)?

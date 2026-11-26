@@ -1,6 +1,7 @@
 use crate::{
     backup,
     codec::{BLOCK, Frame, Options},
+    hex_encode as hex,
     store::{self, Key},
     tree::{self, Builder, DATA, DIR, FILE},
 };
@@ -84,6 +85,10 @@ pub(crate) struct ImportEvent {
     processing_seconds: f64,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep streaming checksums inline without allocating per blob or chunk"
+)]
 enum PrimeHasher {
     Blake3(blake3::Hasher),
     Md5(Md5),
@@ -194,16 +199,6 @@ fn decompressor<R: Read + 'static>(method: &str, reader: R) -> Result<Box<dyn Re
         "lz4" => Ok(Box::new(FrameDecoder::new(reader))),
         _ => bail!("unsupported Prime Backup compression method: {method}"),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        text.push(DIGITS[(byte >> 4) as usize] as char);
-        text.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    text
 }
 
 fn check_sidecars(db: &Path) -> Result<()> {
@@ -521,28 +516,34 @@ fn save_blob_cache(db: &Connection, source: &str, blob: &Blob, key: Key) -> Resu
     Ok(())
 }
 
+/// Input database, storage directory and cache namespace for one import run.
+#[derive(Clone, Copy)]
+struct PrimeSource<'a> {
+    db: &'a Connection,
+    root: &'a Path,
+    name: &'a str,
+    hash_method: &'a str,
+}
+
 fn import_blob(
     db: &Connection,
-    source_db: &Connection,
-    source_root: &Path,
-    source: &str,
-    hash_method: &str,
+    prime: PrimeSource<'_>,
     blob: &Blob,
     path: &str,
     cfg: Options,
     stats: &mut ReadStats,
 ) -> Result<Key> {
     ensure!(
-        blob.hash.len() == PrimeHasher::output_size(hash_method)?,
+        blob.hash.len() == PrimeHasher::output_size(prime.hash_method)?,
         "invalid Prime blob hash length at {path:?}"
     );
-    if let Some(key) = cache_blob(db, source, blob)? {
+    if let Some(key) = cache_blob(db, prime.name, blob)? {
         stats.blob_cache_hits += 1;
         return Ok(key);
     }
     let key = match blob.storage {
         1 => {
-            let path_on_disk = blob_path(source_root, &blob.hash);
+            let path_on_disk = blob_path(prime.root, &blob.hash);
             let metadata = fs::metadata(&path_on_disk)
                 .with_context(|| format!("Prime blob missing: {}", path_on_disk.display()))?;
             ensure!(
@@ -557,25 +558,15 @@ fn import_blob(
             stats.raw_bytes_decoded = stats.raw_bytes_decoded.saturating_add(blob.raw_size);
             stats.unique_blobs_decoded += 1;
             let mut reader =
-                VerifyingReader::new(decoded, hash_method, blob.hash.clone(), blob.raw_size)?;
+                VerifyingReader::new(decoded, prime.hash_method, blob.hash.clone(), blob.raw_size)?;
             let key = backup::blocks(db, &mut reader, Path::new(path), path, blob.raw_size, cfg)?;
             reader.finish()?;
             key
         }
-        2 => import_chunked_blob(
-            db,
-            source_db,
-            source_root,
-            source,
-            hash_method,
-            blob,
-            path,
-            cfg,
-            stats,
-        )?,
+        2 => import_chunked_blob(db, prime, blob, path, cfg, stats)?,
         method => bail!("unsupported Prime blob storage method {method} at {path:?}"),
     };
-    save_blob_cache(db, source, blob, key)?;
+    save_blob_cache(db, prime.name, blob, key)?;
     Ok(key)
 }
 
@@ -775,28 +766,26 @@ fn store_chunk_blocks(
 
 fn import_chunked_blob(
     db: &Connection,
-    source_db: &Connection,
-    source_root: &Path,
-    source: &str,
-    hash_method: &str,
+    prime: PrimeSource<'_>,
     blob: &Blob,
     path: &str,
     cfg: Options,
     stats: &mut ReadStats,
 ) -> Result<Key> {
-    let blob_id: i64 = source_db
+    let blob_id: i64 = prime
+        .db
         .query_row("SELECT id FROM blob WHERE hash=?", [&blob.hash], |row| {
             row.get(0)
         })
         .optional()?
         .context("chunked Prime blob row disappeared")?;
-    let chunks = chunks_for_blob(source_db, blob_id)?;
+    let chunks = chunks_for_blob(prime.db, blob_id)?;
     ensure!(
         !chunks.is_empty() || blob.raw_size == 0,
         "Prime chunked blob has no chunks"
     );
     let mut offset = 0u64;
-    let mut blob_hash = PrimeHasher::new(hash_method)?;
+    let mut blob_hash = PrimeHasher::new(prime.hash_method)?;
     let mut data_blocks = Vec::new();
 
     for chunk in &chunks {
@@ -804,22 +793,22 @@ fn import_chunked_blob(
             chunk.offset == offset,
             "Prime blob chunk offsets are not contiguous"
         );
-        let blocks = if let Some(blocks) = cached_chunk_blocks(db, source, chunk)? {
+        let blocks = if let Some(blocks) = cached_chunk_blocks(db, prime.name, chunk)? {
             stats.chunk_cache_hits += 1;
             blocks
         } else {
-            let raw = decode_prime_chunk(source_root, hash_method, chunk, stats)?;
+            let raw = decode_prime_chunk(prime.root, prime.hash_method, chunk, stats)?;
             let blocks = store_chunk_blocks(db, &raw, path, cfg)?;
             let encoded = encode_cached_blocks(&blocks)?;
             db.execute(
                 "INSERT INTO prime_import_chunks(source,hash,raw_size,blocks) VALUES(?,?,?,?)
                  ON CONFLICT(source,hash) DO UPDATE SET raw_size=excluded.raw_size,blocks=excluded.blocks",
-                params![source, chunk.hash, chunk.raw_size as i64, encoded],
+                params![prime.name, chunk.hash, chunk.raw_size as i64, encoded],
             )?;
             blocks
         };
         let mut chunk_size = 0u64;
-        let mut chunk_hash = PrimeHasher::new(hash_method)?;
+        let mut chunk_hash = PrimeHasher::new(prime.hash_method)?;
         for (key, part_size) in blocks {
             let (kind, raw) = store::load(db, &key)?;
             ensure!(
@@ -863,15 +852,12 @@ fn import_chunked_blob(
     for (key, _) in data_blocks {
         builder.push(db, None, key)?;
     }
-    Ok(builder.finish(db)?)
+    builder.finish(db)
 }
 
 fn build_tree(
     db: &Connection,
-    source_db: &Connection,
-    source_root: &Path,
-    source: &str,
-    hash_method: &str,
+    prime: PrimeSource<'_>,
     files: BTreeMap<String, FileEntry>,
     cfg: Options,
     stats: &mut ReadStats,
@@ -893,19 +879,8 @@ fn build_tree(
             directories.insert(path.clone());
         } else {
             let blob = file.blob.as_ref().context("regular file blob missing")?;
-            let node = import_blob(
-                db,
-                // Metadata and pack bindings belong to Prime Backup; cached objects belong to Anvil.
-                source_db,
-                source_root,
-                source,
-                hash_method,
-                blob,
-                path,
-                cfg,
-                stats,
-            )
-            .with_context(|| format!("Prime file {path:?}"))?;
+            let node = import_blob(db, prime, blob, path, cfg, stats)
+                .with_context(|| format!("Prime file {path:?}"))?;
             file_nodes.insert(path.clone(), node);
         }
     }
@@ -957,7 +932,15 @@ fn build_tree(
     Ok((root.finish(db)?, file_count, directory_count, logical_bytes))
 }
 
-fn backups(db: &Connection) -> Result<Vec<(i64, i64, i64, i64, u64, u64)>> {
+struct PrimeVersion {
+    id: i64,
+    created: i64,
+    base: i64,
+    delta: i64,
+    file_count: u64,
+    logical_bytes: u64,
+}
+fn backups(db: &Connection) -> Result<Vec<PrimeVersion>> {
     let mut statement = db.prepare(
         "SELECT id,timestamp,timestamp_ns_part,fileset_id_base,fileset_id_delta,
                 file_count,file_raw_size_sum FROM backup ORDER BY id",
@@ -980,14 +963,14 @@ fn backups(db: &Connection) -> Result<Vec<(i64, i64, i64, i64, u64, u64)>> {
             id > 0 && (0..1_000_000_000).contains(&ns),
             "invalid Prime backup metadata for ID {id}"
         );
-        result.push((
+        result.push(PrimeVersion {
             id,
             created,
             base,
             delta,
-            checked_size(count, "file count")?,
-            checked_size(size, "logical size")?,
-        ));
+            file_count: checked_size(count, "file count")?,
+            logical_bytes: checked_size(size, "logical size")?,
+        });
     }
     Ok(result)
 }
@@ -1014,11 +997,20 @@ where
     let backups = backups(&source_db)?;
     store::ensure_prime_import_schema(db)?;
     let total = backups.len();
+    let has_comments = source_db
+        .prepare("SELECT 1 FROM pragma_table_info('backup') WHERE name='comment'")?
+        .exists([])?;
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
 
-    for (index, (source_id, created, base_id, delta_id, expected_count, expected_size)) in
-        backups.into_iter().enumerate()
-    {
+    for (index, version) in backups.into_iter().enumerate() {
+        let PrimeVersion {
+            id: source_id,
+            created,
+            base: base_id,
+            delta: delta_id,
+            file_count: expected_count,
+            logical_bytes: expected_size,
+        } = version;
         let started = Instant::now();
         if let Some(snapshot_id) =
             store::prime_import_status(db, &source, &fingerprint, source_id, created)?
@@ -1044,6 +1036,15 @@ where
             continue;
         }
 
+        let note: String = if has_comments {
+            source_db
+                .prepare_cached("SELECT coalesce(comment,'') FROM backup WHERE id=?")?
+                .query_row([source_id], |r| r.get(0))?
+        } else {
+            String::new()
+        };
+        let metadata = store::SnapshotMetadata::new(store::SnapshotKind::Imported, note)
+            .with_context(|| format!("Prime Backup #{source_id} comment"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
             store::prime_import_status(&tx, &source, &fingerprint, source_id, created)?.is_none(),
@@ -1054,10 +1055,12 @@ where
         let mut stats = ReadStats::default();
         let (root, file_count, directory_count, logical_bytes) = build_tree(
             &tx,
-            &source_db,
-            &source_root,
-            &source,
-            &hash_method,
+            PrimeSource {
+                db: &source_db,
+                root: &source_root,
+                name: &source,
+                hash_method: &hash_method,
+            },
             files,
             cfg.fit(expected_size),
             &mut stats,
@@ -1071,7 +1074,7 @@ where
             logical_bytes == expected_size,
             "Prime Backup #{source_id} logical size mismatch"
         );
-        let snapshot_id = store::publish_at(&tx, root, created)?;
+        let snapshot_id = store::publish_at_with_metadata(&tx, root, created, &metadata)?;
         store::record_prime_import(&tx, &source, &fingerprint, source_id, created, snapshot_id)?;
         tx.commit()?;
         emit(&ImportEvent {
@@ -1352,6 +1355,7 @@ mod tests {
         )?;
         db.execute("INSERT INTO blob_chunk_group_binding VALUES(2,0,10)", [])?;
         db.execute("INSERT INTO blob_chunk_group_binding VALUES(4,0,11)", [])?;
+        db.execute_batch("ALTER TABLE backup ADD COLUMN comment TEXT; UPDATE backup SET comment='init world' WHERE id=1")?;
         db.close().map_err(|(_, err)| err)?;
 
         let repo = root.path().join("vault");
@@ -1391,6 +1395,10 @@ mod tests {
                 Ok(())
             },
         )?;
+        let first = store::snapshot_info(&db, 1)?;
+        assert_eq!(first.metadata.note, "init world");
+        assert_eq!(first.metadata.kind, store::SnapshotKind::Imported);
+        assert_eq!(first.created, 100);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0], (1, "imported", Some(23), Some(0), Some(2)));
         assert_eq!(events[1], (2, "imported", Some(25), Some(1), Some(1)));

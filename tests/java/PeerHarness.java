@@ -4,6 +4,8 @@ import java.nio.file.*;
 
 /** Independent launcher JVM and disposable server JVM. Only the server opens level.dat. */
 public final class PeerHarness implements VaultPeer.World {
+    // Exceeds a typical Windows pipe buffer after protocol encoding.
+    static final String NOTE = "\u5b9a\u65f6\t%0A\r\n" + "X".repeat(4000);
     private final Path save;
     private Process server;
     private BufferedWriter commands;
@@ -53,6 +55,30 @@ public final class PeerHarness implements VaultPeer.World {
                 String[] f = line.split(" ");
                 switch (f[0]) {
                     case "backup" -> peer.backup(f[1], f[2]);
+                    case "annotated" -> peer.backup(f[1], "backup", VaultPeer.BackupKind.AUTOMATIC, NOTE);
+                    case "metadata-check" -> {
+                        long cursor = 0;
+                        boolean found = false;
+                        do {
+                            var page = peer.listSnapshots(cursor, 2);
+                            for (var row : page.snapshots()) {
+                                if (row.id() == Long.parseLong(f[1])) {
+                                    if (!row.equals(peer.getSnapshot(row.id())) || !row.kind().equals("automatic")
+                                            || !row.note().equals(NOTE) || row.created() <= 0) throw new AssertionError(row);
+                                    found = true;
+                                }
+                            }
+                            cursor = page.nextCursor();
+                        } while (cursor != -1);
+                        if (!found || !peer.health().state().equals("online")) throw new AssertionError();
+                        var audit = peer.verifyDatabase("java-verify");
+                        var followUp = peer.submitAfter("java-watch", audit.id(), "watch");
+                        audit = peer.stepMaintenance(audit.id(), 30000);
+                        if (!audit.state().equals("done") || !audit.result().matches("snapshots=[0-9]+ objects=[0-9]+")) throw new AssertionError(audit);
+                        if (!peer.stepMaintenance(followUp.id(), 30000).state().equals("done") || peer.jobs().isEmpty()) throw new AssertionError();
+                        System.out.println("metadata-ok");
+                        continue;
+                    }
                     case "rollback" -> peer.rollback(f[1], Long.parseLong(f[2]));
                     case "poll" -> {
                         var r = peer.step(Integer.parseInt(f[1]));
