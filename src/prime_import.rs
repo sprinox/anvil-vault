@@ -18,6 +18,10 @@ use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use xxhash_rust::xxh3::Xxh3;
@@ -491,15 +495,92 @@ struct PrimeSource<'a> {
     hash_method: &'a str,
 }
 
-struct ImportWriter<'a> {
+// Loose Prime blobs already contain the exact original region. A bounded index
+// links them to Vault object keys, with a decode receipt filled by the workers.
+struct LooseParents<'a> {
+    root: &'a Path,
+    hash_method: &'a str,
+    entries: HashMap<Key, (Blob, OnceLock<Key>)>,
+    order: VecDeque<Key>,
+    stored_bytes: AtomicU64,
+    raw_bytes: AtomicU64,
+}
+impl<'a> LooseParents<'a> {
+    fn new(root: &'a Path, hash_method: &'a str) -> Self {
+        Self {
+            root,
+            hash_method,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            stored_bytes: AtomicU64::new(0),
+            raw_bytes: AtomicU64::new(0),
+        }
+    }
+    fn register(&mut self, key: Key, blob: &Blob) {
+        if blob.storage != 1 || self.entries.contains_key(&key) {
+            return;
+        }
+        if self.order.len() == 16_384 {
+            self.entries.remove(&self.order.pop_front().unwrap());
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, (blob.clone(), OnceLock::new()));
+    }
+}
+impl store::ParentSource for LooseParents<'_> {
+    fn receipt(&self, key: &Key) -> Option<&OnceLock<Key>> {
+        self.entries.get(key).map(|entry| &entry.1)
+    }
+    fn read(&self, key: &Key, size: usize) -> Result<Vec<u8>> {
+        let (blob, _) = self
+            .entries
+            .get(key)
+            .context("missing Prime parent binding")?;
+        ensure!(
+            size <= crate::region::MAX_REGION && size as u64 == blob.raw_size,
+            "Prime region parent size mismatch"
+        );
+        let mut reader = loose_blob_reader(self.root, self.hash_method, blob)?;
+        let mut raw = vec![0; size];
+        reader.read_exact(&mut raw)?;
+        reader.finish()?;
+        self.stored_bytes
+            .fetch_add(blob.stored_size, Ordering::Relaxed);
+        self.raw_bytes.fetch_add(blob.raw_size, Ordering::Relaxed);
+        Ok(raw)
+    }
+}
+
+fn loose_blob_reader(
+    root: &Path,
+    method: &str,
+    blob: &Blob,
+) -> Result<VerifyingReader<Box<dyn Read>>> {
+    let path = blob_path(root, &blob.hash);
+    let file =
+        File::open(&path).with_context(|| format!("Prime blob missing: {}", path.display()))?;
+    ensure!(
+        file.metadata()?.len() == blob.stored_size,
+        "Prime blob stored size mismatch"
+    );
+    VerifyingReader::new(
+        decompressor(&blob.compression, file)?,
+        method,
+        blob.hash.clone(),
+        blob.raw_size,
+    )
+}
+
+struct ImportWriter<'a, 'source> {
     db: &'a Connection,
     prime: PrimeSource<'a>,
     version: i32,
     chunks: &'a mut ChunkCache,
     parents: &'a store::ImportParents,
+    loose: &'a mut LooseParents<'source>,
 }
 
-impl ImportWriter<'_> {
+impl ImportWriter<'_, '_> {
     fn file(
         &mut self,
         blob: &Blob,
@@ -525,34 +606,28 @@ impl ImportWriter<'_> {
             blob.hash.len() == PrimeHasher::output_size(self.prime.hash_method)?,
             "invalid Prime blob hash length"
         );
-        let input: Box<dyn Read + '_> = match blob.storage {
+        let mut input: VerifyingReader<Box<dyn Read + '_>> = match blob.storage {
             1 => {
-                let file_path = blob_path(self.prime.root, &blob.hash);
-                let file = File::open(&file_path)
-                    .with_context(|| format!("Prime blob missing: {}", file_path.display()))?;
-                ensure!(
-                    file.metadata()?.len() == blob.stored_size,
-                    "Prime blob stored size mismatch"
-                );
                 stats.source_storage_bytes_read += blob.stored_size;
                 stats.raw_bytes_decoded += blob.raw_size;
                 stats.unique_blobs_decoded += 1;
-                decompressor(&blob.compression, file)?
+                loose_blob_reader(self.prime.root, self.prime.hash_method, blob)?
             }
-            2 => Box::new(PackStream::new(self.prime, blob, self.chunks, stats)?),
+            2 => VerifyingReader::new(
+                Box::new(PackStream::new(self.prime, blob, self.chunks, stats)?) as Box<dyn Read>,
+                self.prime.hash_method,
+                blob.hash.clone(),
+                blob.raw_size,
+            )?,
             method => bail!("unsupported Prime blob storage method {method}"),
         };
-        let mut input = VerifyingReader::new(
-            input,
-            self.prime.hash_method,
-            blob.hash.clone(),
-            blob.raw_size,
-        )?;
         let key = if whole {
             let mut raw = vec![0; blob.raw_size as usize];
             input.read_exact(&mut raw)?;
             input.finish()?;
-            backup::region_bytes(self.db, raw, &native, rel, pending, cfg)?
+            let key = backup::region_bytes(self.db, raw, &native, rel, pending, cfg)?;
+            self.loose.register(key, blob);
+            key
         } else {
             let key = backup::blocks(self.db, &mut input, &native, rel, blob.raw_size, cfg)?;
             input.finish()?;
@@ -732,7 +807,7 @@ impl Read for PackStream<'_> {
 
 fn build_tree(
     db: &Connection,
-    writer: &mut ImportWriter<'_>,
+    writer: &mut ImportWriter<'_, '_>,
     files: BTreeMap<String, FileEntry>,
     cfg: Options,
     stats: &mut ReadStats,
@@ -759,12 +834,12 @@ fn build_tree(
                 .file(blob, path, cfg, stats, &mut pending)
                 .with_context(|| format!("Prime file {path:?}"))?;
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                backup::flush_regions(db, &mut pending, cfg, Some(writer.parents))?;
+                backup::flush_regions(db, &mut pending, cfg, Some((writer.parents, writer.loose)))?;
             }
             file_nodes.insert(path.clone(), node);
         }
     }
-    backup::flush_regions(db, &mut pending, cfg, Some(writer.parents))?;
+    backup::flush_regions(db, &mut pending, cfg, Some((writer.parents, writer.loose)))?;
     // Advance bases only once the entire version is encoded; deletion and rollback are atomic.
     db.execute("DELETE FROM hints", [])?;
     for (path, node) in &file_nodes {
@@ -899,6 +974,7 @@ where
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     let mut chunks = ChunkCache::default();
     let parents = store::ImportParents::default();
+    let mut loose = LooseParents::new(&source_root, &hash_method);
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
             id: source_id,
@@ -965,12 +1041,16 @@ where
                 version: format_version,
                 chunks: &mut chunks,
                 parents: &parents,
+                loose: &mut loose,
             },
             files,
             fitted,
             &mut stats,
         )
         .with_context(|| format!("Prime Backup #{source_id} direct import"))?;
+        let parent_bytes = loose.stored_bytes.swap(0, Ordering::Relaxed);
+        stats.source_storage_bytes_read += parent_bytes;
+        stats.raw_bytes_decoded += loose.raw_bytes.swap(0, Ordering::Relaxed);
         ensure!(
             file_count + directory_count.saturating_sub(1) == expected_count,
             "Prime Backup #{source_id} file count mismatch"
@@ -1005,6 +1085,7 @@ where
                         .zip(after)
                         .map(|((name, start), (_, end))| (name, end - start))
                         .collect();
+                    values.insert("parent_source_bytes", parent_bytes);
                     values.insert("region_workers", fitted.region_workers as u64);
                     values
                 },
@@ -1050,6 +1131,73 @@ mod tests {
         let path = blob_path(root, &hash);
         fs::create_dir_all(path.parent().context("blob parent")?)?;
         fs::write(path, raw)?;
+        Ok(())
+    }
+
+    #[test]
+    fn loose_parent_requires_matching_source_bytes_and_verified_chain() -> Result<()> {
+        use crate::{codec::Frame, store::ParentSource};
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("vault");
+        store::init(&repo)?;
+        let db = store::open(&repo)?;
+        let raw = vec![0; 8192];
+        let key = store::digest(tree::DATA, &raw);
+        let blob = Blob {
+            storage: 1,
+            hash: blob_hash(&raw),
+            compression: "plain".into(),
+            raw_size: raw.len() as u64,
+            stored_size: raw.len() as u64,
+        };
+        add_direct(tmp.path(), &raw)?;
+        store::insert(
+            &db,
+            key,
+            tree::DATA,
+            raw.len(),
+            Frame {
+                tag: 13,
+                inner: raw.len(),
+                bytes: raw.clone(),
+            },
+        )?;
+        let mut source = LooseParents::new(tmp.path(), "blake3");
+        source.register(key, &blob);
+        let cache = store::ImportParents::default();
+        let load = |source: &LooseParents<'_>| {
+            cache.decode(
+                store::DecodeJob::read_for_extension(&db, key)?.unwrap(),
+                Some(source),
+            )
+        };
+        assert!(source.receipt(&key).unwrap().get().is_none());
+        assert_eq!(load(&source)?.as_slice(), raw);
+        assert_eq!(source.stored_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(load(&source)?.as_slice(), raw);
+        assert_eq!(
+            source.stored_bytes.load(Ordering::Relaxed),
+            blob.stored_size
+        );
+        let changed = vec![42; raw.len()];
+        fs::write(blob_path(tmp.path(), &blob.hash), &changed)?;
+        assert!(
+            load(&source)
+                .unwrap_err()
+                .to_string()
+                .contains("Prime blob content hash mismatch")
+        );
+        // An internally consistent PB blob must also match the expected Vault key.
+        add_direct(tmp.path(), &changed)?;
+        source.entries.get_mut(&key).unwrap().0.hash = blob_hash(&changed);
+        assert!(
+            load(&source)
+                .unwrap_err()
+                .to_string()
+                .contains("Prime region parent content mismatch")
+        );
+        db.execute("UPDATE frames SET seal=zeroblob(32)", [])?;
+        assert!(store::DecodeJob::read_for_extension(&db, key).is_err());
         Ok(())
     }
 

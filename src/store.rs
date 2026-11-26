@@ -379,6 +379,13 @@ impl DecodeJob {
     }
 }
 
+/// A second copy of a decoded region may be available in the offline source.
+/// Each receipt identifies the entire previously decoded chain of sealed frames.
+pub trait ParentSource: Sync {
+    fn receipt(&self, key: &Key) -> Option<&std::sync::OnceLock<Key>>;
+    fn read(&self, key: &Key, size: usize) -> Result<Vec<u8>>;
+}
+
 /// Prime import revisits the same region across transactions. A reusable prefix must
 /// match every freshly authenticated frame seal, from its anchor to its tip.
 #[derive(Default)]
@@ -393,10 +400,44 @@ struct ParentEntries {
 impl ImportParents {
     const BUDGET: usize = 64 << 20;
 
-    pub fn decode(&self, mut job: DecodeJob) -> Result<std::sync::Arc<Vec<u8>>> {
+    pub fn decode(
+        &self,
+        mut job: DecodeJob,
+        source: Option<&dyn ParentSource>,
+    ) -> Result<std::sync::Arc<Vec<u8>>> {
         use std::sync::Arc;
         // Deepest first, so a cached ancestor is a suffix.
         let seals: Vec<_> = job.layers.iter().map(|l| l.seal).collect();
+        let receipt = source.and_then(|src| src.receipt(&job.layers[0].key));
+        if let Some(source) = source
+            && let Some(tip_receipt) = receipt
+        {
+            // On a loose-blob import keep only proof of successful decode in RAM.
+            // A changed frame (even one re-sealed under its old key) invalidates it.
+            let chain_id = |seals: &[Key]| *blake3::hash(seals.as_flattened()).as_bytes();
+            let prefix = job.layers.iter().enumerate().find(|(i, layer)| {
+                source
+                    .receipt(&layer.key)
+                    .and_then(|r| r.get())
+                    .is_some_and(|proof| *proof == chain_id(&seals[*i..]))
+            });
+            let raw = if let Some((i, layer)) = prefix {
+                let raw = source.read(&layer.key, layer.size)?;
+                ensure!(
+                    raw.len() == layer.size && digest(tree::DATA, &raw) == layer.key,
+                    "Prime region parent content mismatch"
+                );
+                let depth = seals.len() - i;
+                job.layers.truncate(i);
+                let raw = replay_deltas(job.layers.into_iter().rev(), raw)?;
+                crate::metrics::add(&crate::metrics::PARENT_CACHED_LAYERS, depth as u64);
+                raw
+            } else {
+                job.decode()?.1
+            };
+            let _ = tip_receipt.set(chain_id(&seals));
+            return Ok(Arc::new(raw));
+        }
         let previous = {
             let mut cache = self.entries.lock().expect("import parent cache poisoned");
             let best = cache
@@ -853,7 +894,7 @@ mod import_parent_tests {
         assert_eq!(delta.base()?, Some(anchor));
         insert(&db, tip, tree::DATA, new.len(), delta)?;
         let cache = ImportParents::default();
-        let load = |key| cache.decode(DecodeJob::read_for_extension(&db, key)?.unwrap());
+        let load = |key| cache.decode(DecodeJob::read_for_extension(&db, key)?.unwrap(), None);
         assert_eq!(load(anchor)?.as_slice(), old);
         let first = load(tip)?;
         assert_eq!(first.as_slice(), new);

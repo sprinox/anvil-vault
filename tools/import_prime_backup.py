@@ -234,7 +234,8 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 
 def update_report_summary(report: dict[str, object]) -> None:
-    rows = sorted(report["snapshots"], key=lambda row: row["prime_backup_id"])
+    # Pending rows may still hold measurements from an earlier run of this report.
+    rows = [row for row in report["snapshots"] if row["status"] in ("imported", "resumed")]
     measured = [row for row in rows if isinstance(row.get("logical_bytes"), int)]
     history_bytes = sum(row["logical_bytes"] for row in measured)
     history_files = sum(row["file_count"] for row in measured)

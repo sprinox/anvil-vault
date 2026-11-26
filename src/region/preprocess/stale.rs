@@ -59,7 +59,7 @@ pub(super) fn collect(region: &mut AnvilInput) -> Vec<Stale> {
                 delta,
             });
             sector = range.end.div_ceil(4096);
-            region.region.template[range].fill(0);
+            region.gaps.to_mut()[range].fill(0);
         }
     }
     records

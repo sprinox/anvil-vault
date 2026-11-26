@@ -225,7 +225,7 @@ pub(crate) fn flush_regions(
     db: &Connection,
     jobs: &mut Vec<RegionJob>,
     cfg: Options,
-    parents: Option<&store::ImportParents>,
+    parents: Option<(&store::ImportParents, &dyn store::ParentSource)>,
 ) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut pending = Vec::new();
@@ -239,7 +239,7 @@ pub(crate) fn flush_regions(
                         .map(|(k, j)| {
                             let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
                             let raw = match parents {
-                                Some(cache) => cache.decode(j)?,
+                                Some((cache, source)) => cache.decode(j, Some(source))?,
                                 None => std::sync::Arc::new(j.decode()?.1),
                             };
                             Ok::<_, anyhow::Error>((k, raw))

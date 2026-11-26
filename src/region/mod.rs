@@ -70,17 +70,8 @@ impl Patch {
 // Ranges cover only the payload. Lengths, codec bytes and all unallocated bytes stay in the template.
 struct Region {
     slots: Vec<Option<Range<usize>>>,
-    template: Vec<u8>,
 }
 impl Region {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let slots = Self::ranges(data)?;
-        let mut template = data.to_vec();
-        for range in slots.iter().flatten() {
-            template[range.clone()].fill(0);
-        }
-        Some(Self { slots, template })
-    }
     fn ranges(data: &[u8]) -> Option<Vec<Option<Range<usize>>>> {
         if data.len() < 8192 {
             return None;
@@ -189,13 +180,25 @@ fn score(data: &[u8]) -> Result<usize> {
 struct AnvilInput<'a> {
     data: &'a [u8],
     region: Region,
+    // Linear layouts only read gaps. Copy bytes on the first stale-payload edit.
+    gaps: std::borrow::Cow<'a, [u8]>,
 }
 impl<'a> AnvilInput<'a> {
     fn new(data: &'a [u8]) -> Option<Self> {
         Some(Self {
             data,
-            region: Region::parse(data)?,
+            region: Region {
+                slots: Region::ranges(data)?,
+            },
+            gaps: std::borrow::Cow::Borrowed(data),
         })
+    }
+    fn masked_template(&self) -> Vec<u8> {
+        let mut template = self.gaps.to_vec();
+        for range in self.region.slots.iter().flatten() {
+            template[range.clone()].fill(0);
+        }
+        template
     }
     fn payload(&self, slot: usize) -> Option<(u8, &'a [u8])> {
         let r = self.region.slots[slot].clone()?;
@@ -207,7 +210,7 @@ fn predict_template(old: Option<&AnvilInput>, stale: &[u16]) -> Result<Vec<u8>> 
         ensure!(stale.is_empty(), "missing prior layout");
         return Ok(Vec::new());
     };
-    let mut template = old.region.template.clone();
+    let mut template = old.masked_template();
     for slot in stale {
         let range = old
             .region
@@ -220,6 +223,7 @@ fn predict_template(old: Option<&AnvilInput>, stale: &[u16]) -> Result<Vec<u8>> 
     Ok(template)
 }
 fn region_head(new: &AnvilInput, old: Option<&AnvilInput>) -> Result<Head> {
+    let template = new.masked_template();
     // Relocation can leave the previous compressed record in a newly free sector.
     let mut stale = Vec::new();
     if let Some(prior) = old {
@@ -227,14 +231,14 @@ fn region_head(new: &AnvilInput, old: Option<&AnvilInput>) -> Result<Head> {
             if let Some(r) = range
                 && !r.is_empty()
                 && prior.data[r.clone()].iter().any(|&b| b != 0)
-                && new.region.template.get(r.clone()) == Some(&prior.data[r.clone()])
+                && template.get(r.clone()) == Some(&prior.data[r.clone()])
             {
                 stale.push(slot as u16);
             }
         }
     }
     let predicted = predict_template(old, &stale)?;
-    let patch = Patch::new(&predicted, &new.region.template, true);
+    let patch = Patch::new(&predicted, &template, true);
     Ok(if stale.is_empty() {
         Head::Anvil(patch)
     } else {

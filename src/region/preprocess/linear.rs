@@ -61,7 +61,7 @@ impl LinearLayout {
         let mut residue = Vec::new();
         for gap in gaps(&new.region.slots, new.data.len()) {
             let offset = residue.len();
-            residue.extend_from_slice(&new.region.template[gap.clone()]);
+            residue.extend_from_slice(&new.gaps[gap.clone()]);
             xor_at(&mut residue[offset..], base, gap.start);
         }
         Self {
