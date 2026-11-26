@@ -25,6 +25,7 @@ counters!(
     SOURCE_READ_HASH_US,
     PARENT_READ_US,
     PARENT_DECODE_US,
+    PARENT_CACHED_LAYERS,
     SCORE_US,
     EXACT_RECIPE_US,
     OUTER_ENCODE_US,
@@ -52,4 +53,20 @@ impl Drop for Timer {
                 .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
+}
+
+// Counters are sampled between snapshots, after all encoder workers have joined.
+pub type ImportCounters = [(&'static str, u64); 6];
+pub fn import_counters() -> Option<ImportCounters> {
+    enabled().then(|| {
+        [
+            ("parent_read_us", &PARENT_READ_US),
+            ("parent_decode_us", &PARENT_DECODE_US),
+            ("parent_cached_layers", &PARENT_CACHED_LAYERS),
+            ("exact_recipe_us", &EXACT_RECIPE_US),
+            ("score_us", &SCORE_US),
+            ("outer_encode_us", &OUTER_ENCODE_US),
+        ]
+        .map(|(name, counter)| (name, counter.load(Ordering::Relaxed)))
+    })
 }

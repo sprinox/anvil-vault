@@ -82,6 +82,8 @@ pub(crate) struct ImportEvent {
     chunk_cache_hits: Option<u64>,
     unique_blobs_decoded: Option<u64>,
     unique_chunks_decoded: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding_profile: Option<BTreeMap<&'static str, u64>>,
     processing_seconds: f64,
 }
 
@@ -494,6 +496,7 @@ struct ImportWriter<'a> {
     prime: PrimeSource<'a>,
     version: i32,
     chunks: &'a mut ChunkCache,
+    parents: &'a store::ImportParents,
 }
 
 impl ImportWriter<'_> {
@@ -756,12 +759,12 @@ fn build_tree(
                 .file(blob, path, cfg, stats, &mut pending)
                 .with_context(|| format!("Prime file {path:?}"))?;
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                backup::flush_regions(db, &mut pending, cfg)?;
+                backup::flush_regions(db, &mut pending, cfg, Some(writer.parents))?;
             }
             file_nodes.insert(path.clone(), node);
         }
     }
-    backup::flush_regions(db, &mut pending, cfg)?;
+    backup::flush_regions(db, &mut pending, cfg, Some(writer.parents))?;
     // Advance bases only once the entire version is encoded; deletion and rollback are atomic.
     db.execute("DELETE FROM hints", [])?;
     for (path, node) in &file_nodes {
@@ -895,6 +898,7 @@ where
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     let mut chunks = ChunkCache::default();
+    let parents = store::ImportParents::default();
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
             id: source_id,
@@ -924,6 +928,7 @@ where
                 chunk_cache_hits: None,
                 unique_blobs_decoded: None,
                 unique_chunks_decoded: None,
+                encoding_profile: None,
                 processing_seconds: started.elapsed().as_secs_f64(),
             })?;
             continue;
@@ -945,6 +950,8 @@ where
         );
         let files = effective_files(&source_db, base_id, delta_id)
             .with_context(|| format!("Prime Backup #{source_id} fileset metadata"))?;
+        let before = crate::metrics::import_counters();
+        let fitted = cfg.fit(expected_size);
         let mut stats = ReadStats::default();
         let (root, file_count, directory_count, logical_bytes) = build_tree(
             &tx,
@@ -957,9 +964,10 @@ where
                 },
                 version: format_version,
                 chunks: &mut chunks,
+                parents: &parents,
             },
             files,
-            cfg.fit(expected_size),
+            fitted,
             &mut stats,
         )
         .with_context(|| format!("Prime Backup #{source_id} direct import"))?;
@@ -990,6 +998,17 @@ where
             chunk_cache_hits: Some(stats.chunk_cache_hits),
             unique_blobs_decoded: Some(stats.unique_blobs_decoded),
             unique_chunks_decoded: Some(stats.unique_chunks_decoded),
+            encoding_profile: before.zip(crate::metrics::import_counters()).map(
+                |(before, after)| {
+                    let mut values: BTreeMap<_, _> = before
+                        .into_iter()
+                        .zip(after)
+                        .map(|((name, start), (_, end))| (name, end - start))
+                        .collect();
+                    values.insert("region_workers", fitted.region_workers as u64);
+                    values
+                },
+            ),
             processing_seconds: started.elapsed().as_secs_f64(),
         })?;
     }

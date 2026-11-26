@@ -25,6 +25,9 @@ def observe(child, phase, run, report):
     query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
     query.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemory), wintypes.DWORD)
     query.restype = wintypes.BOOL
+    times = ctypes.WinDLL("kernel32", use_last_error=True).GetProcessTimes
+    times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    times.restype = wintypes.BOOL
     path = report.with_suffix(".memory.jsonl")
     stop = threading.Event()
     peak = {}
@@ -38,6 +41,9 @@ def observe(child, phase, run, report):
             row = {"epoch_seconds": time.time(), "pid": pid, "phase": phase, "process": role,
                    **{name: getattr(memory, name) for name in
                       ("working_set", "private_bytes", "peak_working_set", "peak_commit")}}
+            ticks = [wintypes.FILETIME() for _ in range(4)]
+            if times(handle, *map(ctypes.byref, ticks)):
+                row["cpu_seconds"] = sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in ticks[2:]) / 1e7
             peak[role] = {name: max(peak.get(role, {}).get(name, 0), row[name])
                           for name in ("peak_working_set", "peak_commit")}
             try:
@@ -65,4 +71,5 @@ def observe(child, phase, run, report):
 
 
 if __name__ == "__main__":
+    os.environ["ANVIL_STATS"] = "1"
     cli(observe)

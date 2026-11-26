@@ -265,7 +265,7 @@ class PrimeBackupInventoryTests(unittest.TestCase):
                 "--report-json",
                 str(root / "report.json"),
             ]
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run(command, check=True, capture_output=True, text=True, env={**os.environ, "ANVIL_STATS": "1"})
             subprocess.run(command, check=True, capture_output=True, text=True)
 
             with closing(sqlite3.connect(repo / "vault.db")) as vault:
@@ -296,6 +296,9 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             self.assertEqual(report["destination"]["snapshot_count"], 2)
             self.assertEqual(report["run"]["imported_this_run"], 0)
             self.assertEqual(report["run"]["resumed_this_run"], 2)
+            profile = report["snapshots"][0]["encoding_profile"]
+            self.assertEqual(profile["parent_cached_layers"], 0)
+            self.assertEqual(profile["region_workers"], 0)
             self.assertEqual(
                 [row["status"] for row in report["snapshots"]],
                 ["resumed", "resumed"],

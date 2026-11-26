@@ -215,6 +215,10 @@ pub fn put_page(db: &Connection, kind: u8, raw: &[u8], cfg: Options) -> Result<K
     Ok(key)
 }
 pub fn stored(db: &Connection, key: &Key) -> Result<(u8, usize, Frame)> {
+    let (kind, size, frame, _) = stored_sealed(db, key)?;
+    Ok((kind, size, frame))
+}
+fn stored_sealed(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
     let sql = "SELECT kind,size,seal,codec,inner_size,data FROM objects JOIN frames USING(id)
              WHERE key=?1 AND length(data)<=CASE WHEN kind=0 AND codec BETWEEN 9 AND 14 THEN ?3 ELSE ?2 END";
     let (kind, size, seal, frame): (u8, usize, Key, Frame) = db
@@ -236,7 +240,7 @@ pub fn stored(db: &Connection, key: &Key) -> Result<(u8, usize, Frame)> {
         frame_seal(key, size, &frame) == seal,
         "damaged stored frame"
     );
-    Ok((kind, size, frame))
+    Ok((kind, size, frame, seal))
 }
 fn decode_full(key: &Key, kind: u8, size: usize, f: Frame) -> Result<Vec<u8>> {
     let bytes = f.decode(size)?;
@@ -273,8 +277,27 @@ pub fn load_with_dependency(db: &Connection, key: &Key) -> Result<(u8, Vec<u8>, 
 
 /// Fetch all disk inputs on the SQLite reader. Decoding can then run on a worker.
 pub struct DecodeJob {
-    layers: Vec<(Key, u8, usize, Frame)>,
+    layers: Vec<Layer>,
 }
+struct Layer {
+    key: Key,
+    kind: u8,
+    size: usize,
+    frame: Frame,
+    seal: Key,
+}
+
+fn replay_deltas(layers: impl Iterator<Item = Layer>, mut raw: Vec<u8>) -> Result<Vec<u8>> {
+    for layer in layers {
+        raw = layer.frame.apply_delta(&raw, layer.size)?;
+        ensure!(
+            digest(layer.kind, &raw) == layer.key,
+            "delta checksum mismatch"
+        );
+    }
+    Ok(raw)
+}
+
 impl DecodeJob {
     /// Prefixes are hints only. Never use this walk in place of authenticating a base.
     pub fn read_for_extension(db: &Connection, key: Key) -> Result<Option<Self>> {
@@ -306,13 +329,13 @@ impl DecodeJob {
         Ok(None)
     }
     pub fn is_region(&self) -> bool {
-        self.layers[0].3.is_region()
+        self.layers[0].frame.is_region()
     }
     pub fn read(db: &Connection, mut key: Key) -> Result<Self> {
         let mut layers = Vec::new();
         let mut expected_region = None;
         loop {
-            let (kind, size, frame) = stored(db, &key)?;
+            let (kind, size, frame, seal) = stored_sealed(db, &key)?;
             let base = frame.base()?;
             ensure!(!frame.is_region() || kind == tree::DATA, "region manifest");
             if let Some(region) = expected_region {
@@ -322,7 +345,13 @@ impl DecodeJob {
                 );
             }
             expected_region = Some(frame.is_region());
-            layers.push((key, kind, size, frame));
+            layers.push(Layer {
+                key,
+                kind,
+                size,
+                frame,
+                seal,
+            });
             let Some(next) = base else { break };
             ensure!(
                 kind == tree::DATA && layers.len() <= MAX_REGION_DELTAS,
@@ -337,20 +366,77 @@ impl DecodeJob {
             && self
                 .layers
                 .iter()
-                .map(|(_, _, _, f)| f.bytes.len())
+                .map(|layer| layer.frame.bytes.len())
                 .sum::<usize>()
                 <= MAX_PARENT_BYTES
     }
     pub fn decode(self) -> Result<(u8, Vec<u8>, Option<Key>)> {
-        let dependency = self.layers.get(1).map(|l| l.0);
+        let dependency = self.layers.get(1).map(|l| l.key);
         let mut layers = self.layers.into_iter().rev();
-        let (key, kind, size, frame) = layers.next().context("empty decode job")?;
-        let mut raw = decode_full(&key, kind, size, frame)?;
-        for (key, kind, size, frame) in layers {
-            raw = frame.apply_delta(&raw, size)?;
-            ensure!(digest(kind, &raw) == key, "delta checksum mismatch");
+        let anchor = layers.next().context("empty decode job")?;
+        let raw = decode_full(&anchor.key, anchor.kind, anchor.size, anchor.frame)?;
+        Ok((anchor.kind, replay_deltas(layers, raw)?, dependency))
+    }
+}
+
+/// Prime import revisits the same region across transactions. A reusable prefix must
+/// match every freshly authenticated frame seal, from its anchor to its tip.
+#[derive(Default)]
+pub struct ImportParents {
+    entries: std::sync::Mutex<ParentEntries>,
+}
+#[derive(Default)]
+struct ParentEntries {
+    used: usize,
+    entries: VecDeque<(Vec<Key>, std::sync::Arc<Vec<u8>>)>,
+}
+impl ImportParents {
+    const BUDGET: usize = 64 << 20;
+
+    pub fn decode(&self, mut job: DecodeJob) -> Result<std::sync::Arc<Vec<u8>>> {
+        use std::sync::Arc;
+        // Deepest first, so a cached ancestor is a suffix.
+        let seals: Vec<_> = job.layers.iter().map(|l| l.seal).collect();
+        let previous = {
+            let mut cache = self.entries.lock().expect("import parent cache poisoned");
+            let best = cache
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (prefix, _))| seals.ends_with(prefix))
+                .max_by_key(|(_, (prefix, _))| prefix.len())
+                .map(|(i, _)| i);
+            best.map(|i| {
+                let (prefix, raw) = cache.entries.remove(i).unwrap();
+                cache.used -= raw.capacity();
+                (prefix.len(), raw)
+            })
+        };
+        let raw = if let Some((depth, raw)) = previous {
+            crate::metrics::add(&crate::metrics::PARENT_CACHED_LAYERS, depth as u64);
+            job.layers.truncate(job.layers.len() - depth);
+            if job.layers.is_empty() {
+                raw
+            } else {
+                // Only one worker owns a removed cache entry in the common case.
+                Arc::new(replay_deltas(
+                    job.layers.into_iter().rev(),
+                    Arc::unwrap_or_clone(raw),
+                )?)
+            }
+        } else {
+            Arc::new(job.decode()?.1)
+        };
+        let cost = raw.capacity();
+        if cost <= Self::BUDGET {
+            let mut cache = self.entries.lock().expect("import parent cache poisoned");
+            while cache.used + cost > Self::BUDGET || cache.entries.len() >= 512 {
+                cache.used -= cache.entries.pop_front().unwrap().1.capacity();
+            }
+            cache.used += cost;
+            cache.entries.push_back((seals, raw.clone()));
         }
-        Ok((kind, raw, dependency))
+        Ok(raw)
     }
 }
 
@@ -740,4 +826,56 @@ pub fn snapshot_info(db: &Connection, id: i64) -> Result<SnapshotInfo> {
 }
 pub fn snapshot(db: &Connection, id: i64) -> Result<Key> {
     Ok(snapshot_info(db, id)?.root)
+}
+
+#[cfg(test)]
+mod import_parent_tests {
+    use super::*;
+
+    #[test]
+    fn cached_tip_requires_same_authenticated_ancestors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("vault");
+        init(&repo)?;
+        let db = open(&repo)?;
+        let old = vec![0; 8192];
+        let mut new = old.clone();
+        new[4096] = 42;
+        let anchor = digest(tree::DATA, &old);
+        let tip = digest(tree::DATA, &new);
+        let literal = Frame {
+            tag: 13,
+            inner: old.len(),
+            bytes: old.clone(),
+        };
+        insert(&db, anchor, tree::DATA, old.len(), literal)?;
+        let delta = Frame::region(&new, Options::default(), Some((anchor, &old)))?;
+        assert_eq!(delta.base()?, Some(anchor));
+        insert(&db, tip, tree::DATA, new.len(), delta)?;
+        let cache = ImportParents::default();
+        let load = |key| cache.decode(DecodeJob::read_for_extension(&db, key)?.unwrap());
+        assert_eq!(load(anchor)?.as_slice(), old);
+        let first = load(tip)?;
+        assert_eq!(first.as_slice(), new);
+        assert!(std::sync::Arc::ptr_eq(&first, &load(tip)?));
+
+        // A re-sealed but incorrect anchor keeps the same object key and tip seal.
+        // A cache indexed by tip alone would mask the bad decoded object here.
+        let bad = Frame {
+            tag: 13,
+            inner: old.len(),
+            bytes: new,
+        };
+        db.execute(
+            "UPDATE frames SET data=?,seal=? WHERE id=(SELECT id FROM objects WHERE key=?)",
+            params![bad.bytes, frame_seal(&anchor, old.len(), &bad), anchor],
+        )?;
+        assert!(
+            load(tip)
+                .unwrap_err()
+                .to_string()
+                .contains("object checksum mismatch")
+        );
+        Ok(())
+    }
 }

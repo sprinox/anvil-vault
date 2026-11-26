@@ -494,6 +494,8 @@ def main(observer=None) -> int:
                                     "processing_seconds": seconds,
                                 }
                             )
+                            if "encoding_profile" in event:
+                                row["encoding_profile"] = event["encoding_profile"]
                             run["imported_this_run"] += 1
                             print(
                                 f"[{event['index']}/{event['total']}] Imported Prime #{backup_id} "

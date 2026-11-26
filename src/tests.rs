@@ -317,7 +317,7 @@ fn region_chains_roll_over_and_survive_gc() -> Result<()> {
             })
             .transpose()?
             .flatten();
-        let frame = Frame::region(&raw, cfg, base)?;
+        let frame = Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))?;
         assert_eq!(
             frame.base()?.is_none(),
             rev == 0 || rev as usize == store::MAX_REGION_DELTAS + 1

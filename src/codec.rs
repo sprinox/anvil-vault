@@ -197,10 +197,10 @@ impl Frame {
         matches!(self.tag, 9..=14)
     }
 
-    pub fn region(raw: &[u8], cfg: Options, base: Option<([u8; 32], Vec<u8>)>) -> Result<Self> {
+    pub fn region(raw: &[u8], cfg: Options, base: Option<([u8; 32], &[u8])>) -> Result<Self> {
         use crate::region;
         // A filter limit is not a backup failure. Keep oversized representations independent.
-        if let Ok(wire) = region::pack(raw, base.as_ref().map(|(_, b)| b.as_slice())) {
+        if let Ok(wire) = region::pack(raw, base.map(|(_, b)| b)) {
             let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
             let (tag, compressed) = match cfg.mode {
                 CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, 12)?),

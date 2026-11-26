@@ -225,6 +225,7 @@ pub(crate) fn flush_regions(
     db: &Connection,
     jobs: &mut Vec<RegionJob>,
     cfg: Options,
+    parents: Option<&store::ImportParents>,
 ) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut pending = Vec::new();
@@ -237,10 +238,14 @@ pub(crate) fn flush_regions(
                     let base = base
                         .map(|(k, j)| {
                             let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
-                            j.decode().map(|(_, bytes, _)| (k, bytes))
+                            let raw = match parents {
+                                Some(cache) => cache.decode(j)?,
+                                None => std::sync::Arc::new(j.decode()?.1),
+                            };
+                            Ok::<_, anyhow::Error>((k, raw))
                         })
                         .transpose()?;
-                    Frame::region(&raw, cfg, base)
+                    Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))
                 }),
             ));
         }
@@ -485,12 +490,12 @@ fn tracked_inner(
                 t.remember(rel, proof, key, eligible);
             }
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                flush_regions(&tx, &mut pending, cfg)?;
+                flush_regions(&tx, &mut pending, cfg, None)?;
             }
             tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
                 .execute(params![key, r.get::<_, i64>(0)?])?;
         }
-        flush_regions(&tx, &mut pending, cfg)?;
+        flush_regions(&tx, &mut pending, cfg, None)?;
     }
     {
         let mut dirs = tx.prepare("SELECT id,rel,mtime FROM scan WHERE dir=1 ORDER BY id DESC")?;
