@@ -14,8 +14,7 @@ use std::{
 pub type Key = [u8; 32];
 const APP_ID: i32 = 0x41564c54;
 const DB: &str = "vault.db";
-pub const DEFAULT_CONFIG: &str =
-    "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=4\n";
+pub const DEFAULT_CONFIG: &str = "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=4\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
 const MAX_PARENT_BYTES: usize = 32 << 20;
 const SCHEMA:&str="

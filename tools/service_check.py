@@ -93,6 +93,35 @@ def check(exe, tmp, region):
         print('unchanged:', warm, flush=True)
         if region and os.name == 'nt': assert int(warm['last_reused_bytes']) >= region.stat().st_size + blob.stat().st_size
 
+        if os.name == 'posix':
+            config = repo / 'vault.conf'
+            original = config.read_bytes()
+
+            def counters(tag):
+                submit(tag, 'watch')
+                return dict(kv.split('=') for kv in done(tag).split())
+
+            assert warm['tracking'] == 'full-read' and int(warm['last_reused_bytes']) == 0, warm
+            for mode, expected in [('mtime', 'unix-mtime'), ('watch', 'unix-watch+mtime')]:
+                config.write_bytes(original + f'\nunix_tracking={mode}\n'.encode())
+                base = backup(mode + '-baseline')
+                assert int(counters(mode + '-cold')['last_reused_bytes']) == 0
+                again = backup(mode + '-unchanged')
+                stats = counters(mode + '-warm')
+                assert stats['tracking'] == expected, stats
+                assert stats['notifications'] == ('true' if mode == 'watch' else 'false'), stats
+                assert int(stats['last_reused_bytes']) >= blob.stat().st_size and root(again) == root(base), stats
+                before = blob.stat()
+                replacement = world / 'replacement'
+                replacement.write_bytes(bytes([mode == 'watch']) * before.st_size)
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                replacement.replace(blob)
+                changed = backup(mode + '-replaced')
+                checked = backup(mode + '-checked', 'backup-strict')
+                assert root(changed) != root(base) and root(changed) == root(checked)
+                assert int(counters(mode + '-strict-counter')['last_reused_bytes']) == 0
+            config.write_bytes(original)
+
         def compare(tag):
             fast = backup(tag)
             full = backup(tag + '-full', 'backup-full')

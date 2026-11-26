@@ -27,4 +27,5 @@ unsafe_code = "deny"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "linux",target_os = "macos"))'.dependencies]
+notify = "8.2"
 rustix = { version = "1", features = ["fs"] }

@@ -1,5 +1,4 @@
-//! A watcher is a wake-up hint. Only matching NTFS file revisions across a continuous
-//! journal may replace a content read, and only inside a cooperating paused-world window.
+//! NTFS uses its journal. Unix heuristics are opt-in and only valid for a cooperating, quiescent world.
 use crate::store::{self, Key};
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -8,7 +7,10 @@ use std::{collections::HashMap, fs::File, path::Path};
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod native;
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "tracking/unix.rs"]
+mod native;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod native {
     use std::{fs::File, path::Path};
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,8 +38,7 @@ mod native {
         }
     }
 }
-pub use native::Changes;
-use native::{Journal, Revision};
+use native::{Changes, Journal, Revision};
 
 const LIMIT: usize = 16_384;
 struct Entry {
@@ -45,24 +46,125 @@ struct Entry {
     key: Key,
     region: bool,
     seen: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reused: bool,
 }
 #[derive(Default)]
 pub struct Tracker {
     files: HashMap<String, Entry>,
     base: Option<(i64, Key)>,
     journal: Option<Journal>,
+    changes: Option<Changes>,
+    pub batches: u64,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    policy: crate::codec::UnixTracking,
     pub read_bytes: u64,
     pub reused_bytes: u64,
     pub reused_files: u64,
 }
 impl Tracker {
-    pub fn reset(&mut self) {
-        *self = Self::default();
+    pub fn open(world: &Path) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _ = world;
+            Self::default()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Self {
+                changes: Changes::open(world),
+                ..Self::default()
+            }
+        }
     }
-    pub fn begin(&mut self, db: &Connection, world: &Path) -> Result<()> {
+    pub fn listening(&self) -> bool {
+        self.changes.is_some()
+    }
+    // Return true only when an entry reused by the current backup has been invalidated.
+    pub fn poll(&mut self) -> bool {
+        let Some(ch) = &self.changes else {
+            return false;
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let batch = ch.take();
+            if !batch.changed() {
+                return false;
+            }
+            self.batches = self.batches.saturating_add(1);
+            let mut hit = false;
+            self.files.retain(|rel, entry| {
+                let dirty = batch.covers(rel);
+                hit |= dirty && entry.reused;
+                !dirty
+            });
+            if batch.lost {
+                self.changes = None;
+                self.journal = None;
+                self.base = None;
+            }
+            hit
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            match ch.poll() {
+                Ok(true) => self.batches = self.batches.saturating_add(1),
+                Ok(false) => (),
+                Err(_) => self.changes = None,
+            }
+            false
+        }
+    }
+    pub fn reset(&mut self) {
+        self.files.clear();
+        self.base = None;
+        self.journal = None;
+        self.read_bytes = 0;
+        self.reused_bytes = 0;
+        self.reused_files = 0;
+    }
+    pub fn begin(
+        &mut self,
+        db: &Connection,
+        world: &Path,
+        cfg: crate::codec::Options,
+    ) -> Result<()> {
+        self.poll();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let enabled = {
+            use crate::codec::UnixTracking::*;
+            if self.policy != cfg.unix_tracking {
+                self.reset();
+                self.changes = None;
+                self.policy = cfg.unix_tracking;
+            }
+            if cfg.strict {
+                self.reset();
+            }
+            match self.policy {
+                Full => false,
+                Mtime => true,
+                Watch => {
+                    if self
+                        .changes
+                        .as_ref()
+                        .is_none_or(|w| Some(w.root) != Journal::at(world))
+                    {
+                        self.reset();
+                        self.changes = Changes::open(world);
+                    }
+                    self.changes.is_some()
+                }
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let enabled = {
+            let _ = cfg;
+            true
+        };
         let latest: Option<i64> =
             db.query_one("SELECT max(id) FROM snapshots", [], |r| r.get(0))?;
-        let next = Journal::at(world);
+        let next = if enabled { Journal::at(world) } else { None };
         let same_snapshot = match self.base {
             Some((id, root)) if latest == Some(id) => store::snapshot(db, id)? == root,
             _ => false,
@@ -73,6 +175,10 @@ impl Tracker {
         self.journal = next;
         for e in self.files.values_mut() {
             e.seen = false;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                e.reused = false;
+            }
         }
         self.read_bytes = 0;
         self.reused_bytes = 0;
@@ -94,6 +200,10 @@ impl Tracker {
             && Some(e.revision) == rev
         {
             e.seen = true;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                e.reused = true;
+            }
             self.reused_files += 1;
             self.reused_bytes += size;
             return Some(e.key);
@@ -113,11 +223,28 @@ impl Tracker {
                     key,
                     region,
                     seen: true,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    reused: false,
                 },
             );
         }
     }
     pub fn validate(&mut self, world: &Path) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            ensure!(
+                !self.poll(),
+                "cached source invalidated during backup; retry with backup-full"
+            );
+            for (rel, e) in &self.files {
+                if e.seen {
+                    ensure!(
+                        e.revision.matches(&world.join(rel)),
+                        "source changed during backup: {rel}"
+                    );
+                }
+            }
+        }
         self.files.retain(|_, e| e.seen);
         if self.journal.is_some()
             && !self
@@ -129,7 +256,7 @@ impl Tracker {
             self.journal = None;
             ensure!(
                 self.reused_files == 0,
-                "NTFS journal changed during cached backup; retry with backup-full"
+                "tracking baseline changed during cached backup; retry with backup-full"
             );
         }
         Ok(())
@@ -142,7 +269,18 @@ impl Tracker {
     }
     pub fn mode(&self) -> &'static str {
         if self.journal.is_some() {
-            "ntfs-usn"
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                if self.changes.is_some() {
+                    "unix-watch+mtime"
+                } else {
+                    "unix-mtime"
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                "ntfs-usn"
+            }
         } else {
             "full-read"
         }

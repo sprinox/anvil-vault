@@ -318,7 +318,7 @@ pub fn tracked(
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(t) = tracker.as_deref_mut() {
-        t.begin(&tx, &src)?;
+        t.begin(&tx, &src, cfg)?;
     }
     tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
     let bytes = {

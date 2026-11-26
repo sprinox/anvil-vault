@@ -19,15 +19,24 @@ pub enum CompressionMode {
 }
 #[derive(Clone, Copy)]
 pub struct Options {
+    pub unix_tracking: UnixTracking,
     pub mode: CompressionMode,
     pub mca: bool,
     pub workers: usize,
     pub region_workers: usize,
     pub strict: bool,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnixTracking {
+    #[default]
+    Full,
+    Mtime,
+    Watch,
+}
 impl Default for Options {
     fn default() -> Self {
         Self {
+            unix_tracking: UnixTracking::Full,
             mode: CompressionMode::Zstd,
             mca: true,
             workers: 4,
@@ -46,6 +55,9 @@ impl Options {
         {
             let (k, v) = line.split_once('=').context("expected key=value")?;
             match (k.trim(), v.trim()) {
+                ("unix_tracking", "full") => cfg.unix_tracking = UnixTracking::Full,
+                ("unix_tracking", "mtime") => cfg.unix_tracking = UnixTracking::Mtime,
+                ("unix_tracking", "watch") => cfg.unix_tracking = UnixTracking::Watch,
                 ("compression", "zstd") => cfg.mode = CompressionMode::Zstd,
                 ("compression", "lzma2") => cfg.mode = CompressionMode::Lzma2,
                 ("compression", "store") => cfg.mode = CompressionMode::Store,

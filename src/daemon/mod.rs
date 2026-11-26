@@ -1,11 +1,6 @@
 mod peer;
 mod queue;
-use crate::{
-    backup,
-    codec::Options,
-    maintenance, restore, store,
-    tracking::{Changes, Tracker},
-};
+use crate::{backup, codec::Options, maintenance, restore, store, tracking::Tracker};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -87,8 +82,6 @@ struct Service {
     instance: String,
     allow_rollback: bool,
     tracker: Tracker,
-    changes: Option<Changes>,
-    epoch: u64,
 }
 impl Service {
     fn output(&self, tag: &str, id: &str) -> PathBuf {
@@ -102,8 +95,8 @@ impl Service {
             return Ok(format!(
                 "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={}",
                 self.tracker.mode(),
-                self.changes.is_some(),
-                self.epoch,
+                self.tracker.listening(),
+                self.tracker.batches,
                 self.tracker.live(),
                 self.tracker.read_bytes,
                 self.tracker.reused_bytes,
@@ -230,7 +223,7 @@ impl Service {
                 tests::checkpoint("after-protection");
                 let stage = self.output("stage", id);
                 let old = self.output("old", id);
-                self.changes = None;
+                self.tracker = Tracker::default();
                 let result = (|| -> Result<()> {
                     restore::restore(&mut db, &self.repo, target, &stage, true)?;
                     backup::absent(&old)?;
@@ -248,7 +241,7 @@ impl Service {
                     restore::rename_new(&stage, &self.world)?;
                     restore::sync_directory(parent)
                 })();
-                self.changes = Changes::open(&self.world);
+                self.tracker = Tracker::open(&self.world);
                 result.with_context(|| receipt.clone())?;
                 Ok(receipt)
             }
@@ -406,24 +399,16 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     reconcile(&q, &repo, &instance)?;
     q.execute("INSERT OR REPLACE INTO settings VALUES('accepting',CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE op='stop' AND state='queued') THEN '0' ELSE '1' END)",[])?;
     let mut s = Service {
-        changes: Changes::open(&world),
+        tracker: Tracker::open(&world),
         repo,
         world,
         instance,
         allow_rollback: text.len() == 2,
-        tracker: Tracker::default(),
-        epoch: 0,
     };
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {
-        if let Some(ch) = &s.changes {
-            match ch.poll() {
-                Ok(true) => s.epoch = s.epoch.saturating_add(1),
-                Ok(false) => (),
-                Err(_) => s.changes = None,
-            }
-        }
+        s.tracker.poll();
         if let Some((id, op)) = queue::claim(&mut q)? {
             match s.run(&q, &id, &op) {
                 Ok(result) => {
