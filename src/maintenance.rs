@@ -35,6 +35,17 @@ pub fn delete_request(
     ensure!(lo > 0 && hi >= lo, "invalid inclusive range");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     audit(&tx, false, 0)?;
+    let has_prime_imports: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='prime_imports')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_prime_imports {
+        tx.execute(
+            "UPDATE prime_imports SET snapshot=NULL WHERE snapshot BETWEEN ? AND ?",
+            [lo, hi],
+        )?;
+    }
     tx.execute_batch("CREATE TEMP TABLE removed(root BLOB PRIMARY KEY, n INTEGER) WITHOUT ROWID;")?;
     tx.execute("INSERT INTO removed SELECT root,count(*) FROM snapshots WHERE id BETWEEN ? AND ? GROUP BY root",[lo,hi])?;
     let count = tx.execute("DELETE FROM snapshots WHERE id BETWEEN ? AND ?", [lo, hi])?;

@@ -10,7 +10,23 @@ mod tracking;
 mod tree;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict]\nanvil-vault list REPO\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict]\nanvil-vault list REPO\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import REPO EXTRACTED_TREE CREATED_SECONDS SOURCE_ROOT FINGERPRINT PRIME_ID";
+
+fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
+    let value = args[index].to_str().context("invalid key")?;
+    if value.len() != 64 {
+        bail!("fingerprint must be 64 hexadecimal characters");
+    }
+    let mut key = [0; 32];
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        bail!("fingerprint must contain complete hexadecimal bytes");
+    }
+    for (byte, pair) in key.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    Ok(key)
+}
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -32,12 +48,61 @@ fn main() -> Result<()> {
         let _t = metrics::time(&metrics::LOCK_US);
         store::job_lock(
             repo,
-            matches!(cmd, "backup" | "delete" | "delete-range" | "compact"),
+            matches!(
+                cmd,
+                "backup"
+                    | "delete"
+                    | "delete-range"
+                    | "compact"
+                    | "prime-import"
+                    | "prime-import-status"
+            ),
         )?
     };
     let mut db = store::open(repo)?;
     let number = |i: usize| -> Result<i64> { Ok(args[i].to_str().context("invalid id")?.parse()?) };
     match (cmd, args.len()) {
+        ("prime-import-status", 6) => {
+            let source = Path::new(&args[2])
+                .canonicalize()?
+                .to_string_lossy()
+                .into_owned();
+            match store::prime_import_status(
+                &db,
+                &source,
+                &key_arg(&args, 3)?,
+                number(4)?,
+                number(5)?,
+            )? {
+                Some(id) => println!("{id}"),
+                None => println!("missing"),
+            }
+        }
+        ("prime-import", 7) => {
+            let source = Path::new(&args[4])
+                .canonicalize()?
+                .to_string_lossy()
+                .into_owned();
+            let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
+            cfg.strict = true;
+            let id = backup::import_prime_backup(
+                &mut db,
+                repo,
+                Path::new(&args[2]),
+                cfg,
+                backup::PrimeImport {
+                    source: &source,
+                    fingerprint: key_arg(&args, 5)?,
+                    source_id: number(6)?,
+                    source_created: number(3)?,
+                },
+            )?;
+            println!("{id}");
+            eprintln!(
+                "verified and committed Prime Backup source version {} as snapshot {id}",
+                number(6)?
+            );
+        }
         ("backup", 3 | 4) if args.len() == 3 || args[3] == "--strict" => {
             let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
             cfg.strict = args.len() == 4;

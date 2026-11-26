@@ -300,15 +300,90 @@ fn try_region(
 pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result<i64> {
     tracked(db, repo, src, cfg, None, None, false)
 }
+
+#[derive(Clone, Copy)]
+pub struct PrimeImport<'a> {
+    pub source: &'a str,
+    pub fingerprint: Key,
+    pub source_id: i64,
+    pub source_created: i64,
+}
+
+struct Tracking<'a> {
+    tracker: Option<&'a mut crate::tracking::Tracker>,
+    request: Option<&'a str>,
+    live_world: bool,
+}
+
+struct Publication<'a> {
+    created: Option<i64>,
+    prime_import: Option<PrimeImport<'a>>,
+}
+
 pub fn tracked(
     db: &mut Connection,
     repo: &Path,
     src: &Path,
     cfg: Options,
-    mut tracker: Option<&mut crate::tracking::Tracker>,
+    tracker: Option<&mut crate::tracking::Tracker>,
     request: Option<&str>,
     live_world: bool,
 ) -> Result<i64> {
+    tracked_inner(
+        db,
+        repo,
+        src,
+        cfg,
+        Tracking {
+            tracker,
+            request,
+            live_world,
+        },
+        Publication {
+            created: None,
+            prime_import: None,
+        },
+    )
+}
+
+pub fn import_prime_backup(
+    db: &mut Connection,
+    repo: &Path,
+    src: &Path,
+    cfg: Options,
+    imported: PrimeImport<'_>,
+) -> Result<i64> {
+    ensure!(imported.source_id > 0, "Prime Backup ID must be positive");
+    tracked_inner(
+        db,
+        repo,
+        src,
+        cfg,
+        Tracking {
+            tracker: None,
+            request: None,
+            live_world: false,
+        },
+        Publication {
+            created: Some(imported.source_created),
+            prime_import: Some(imported),
+        },
+    )
+}
+
+fn tracked_inner(
+    db: &mut Connection,
+    repo: &Path,
+    src: &Path,
+    cfg: Options,
+    tracking: Tracking<'_>,
+    publication: Publication<'_>,
+) -> Result<i64> {
+    let Tracking {
+        mut tracker,
+        request,
+        live_world,
+    } = tracking;
     ensure!(metadata(src)?.is_dir(), "source must be a directory");
     let src = src.canonicalize()?;
     let repo = repo.canonicalize()?;
@@ -317,6 +392,17 @@ pub fn tracked(
         "source and repository must be disjoint"
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(imported) = publication.prime_import
+        && let Some(existing) = store::prime_import_status(
+            &tx,
+            imported.source,
+            &imported.fingerprint,
+            imported.source_id,
+            imported.source_created,
+        )?
+    {
+        return Ok(existing);
+    }
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
     }
@@ -407,7 +493,20 @@ pub fn tracked(
     if let Some(t) = tracker.as_deref_mut() {
         t.validate(&src)?;
     }
-    let id = store::publish(&tx, root)?;
+    let id = match publication.created {
+        Some(timestamp) => store::publish_at(&tx, root, timestamp)?,
+        None => store::publish(&tx, root)?,
+    };
+    if let Some(imported) = publication.prime_import {
+        store::record_prime_import(
+            &tx,
+            imported.source,
+            &imported.fingerprint,
+            imported.source_id,
+            imported.source_created,
+            id,
+        )?;
+    }
     if let Some(req) = request {
         store::receipt(&tx, req, &id.to_string())?;
     }

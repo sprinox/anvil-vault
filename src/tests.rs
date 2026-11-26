@@ -113,6 +113,111 @@ fn pages_dedup_delete_and_corruption() -> Result<()> {
 }
 
 #[test]
+fn prime_history_import_preserves_time_and_resumes_without_duplicates() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let source = temp.path().join("extracted");
+    fs::create_dir(&source)?;
+    fs::write(source.join("level.dat"), b"first")?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let fingerprint = [41; 32];
+    let origin = source.canonicalize()?.to_string_lossy().into_owned();
+
+    let first = backup::import_prime_backup(
+        &mut db,
+        &repo,
+        &source,
+        Options {
+            strict: true,
+            ..Options::default()
+        },
+        backup::PrimeImport {
+            source: &origin,
+            fingerprint,
+            source_id: 3,
+            source_created: 1_700_000_001,
+        },
+    )?;
+    assert_eq!(first, 1);
+    assert_eq!(
+        store::prime_import_status(&db, &origin, &fingerprint, 3, 1_700_000_001)?,
+        Some(first)
+    );
+
+    fs::write(source.join("level.dat"), b"second")?;
+    let second = backup::import_prime_backup(
+        &mut db,
+        &repo,
+        &source,
+        Options {
+            strict: true,
+            ..Options::default()
+        },
+        backup::PrimeImport {
+            source: &origin,
+            fingerprint,
+            source_id: 11,
+            source_created: 1_600_000_002,
+        },
+    )?;
+    assert_eq!(second, 2);
+    assert_eq!(
+        backup::import_prime_backup(
+            &mut db,
+            &repo,
+            &source,
+            Options {
+                strict: true,
+                ..Options::default()
+            },
+            backup::PrimeImport {
+                source: &origin,
+                fingerprint,
+                source_id: 11,
+                source_created: 1_600_000_002,
+            },
+        )?,
+        second
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshots", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT created FROM snapshots WHERE id=1", [], |r| r
+            .get::<_, i64>(0))?,
+        1_700_000_001
+    );
+    assert_eq!(
+        db.query_row("SELECT created FROM snapshots WHERE id=2", [], |r| r
+            .get::<_, i64>(0))?,
+        1_600_000_002
+    );
+    assert_eq!(db.query_row("SELECT group_concat(source_id, ',') FROM (SELECT source_id FROM prime_imports ORDER BY source_id)", [], |r| r.get::<_, String>(0))?, "3,11");
+    assert!(
+        backup::import_prime_backup(
+            &mut db,
+            &repo,
+            &source,
+            Options::default(),
+            backup::PrimeImport {
+                source: &origin,
+                fingerprint: [42; 32],
+                source_id: 12,
+                source_created: 1_600_000_003,
+            },
+        )
+        .is_err()
+    );
+
+    assert_eq!(maintenance::delete(&mut db, first, first)?, 1);
+    assert!(store::prime_import_status(&db, &origin, &fingerprint, 3, 1_700_000_001).is_err());
+    assert_eq!(maintenance::verify(&mut db)?.0, 1);
+    Ok(())
+}
+
+#[test]
 fn anchors_survive_deleted_snapshots_and_full_disk() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("world");
