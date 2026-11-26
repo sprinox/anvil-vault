@@ -235,14 +235,13 @@ pub(crate) fn flush_regions(
                 key,
                 n,
                 scope.spawn(move || -> Result<Frame> {
+                    if let Some((cache, source)) = parents {
+                        return cache.encode_region(key, raw, base, cfg, source);
+                    }
                     let base = base
                         .map(|(k, j)| {
                             let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
-                            let raw = match parents {
-                                Some((cache, source)) => cache.decode(j, Some(source))?,
-                                None => std::sync::Arc::new(j.decode()?.1),
-                            };
-                            Ok::<_, anyhow::Error>((k, raw))
+                            j.decode().map(|(_, b, _)| (k, b))
                         })
                         .transpose()?;
                     Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))

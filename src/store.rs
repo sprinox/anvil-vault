@@ -390,7 +390,18 @@ pub trait ParentSource: Sync {
 /// match every freshly authenticated frame seal, from its anchor to its tip.
 #[derive(Default)]
 pub struct ImportParents {
+    resident_budget: usize,
+    resident: std::sync::Mutex<ResidentRegions>,
     entries: std::sync::Mutex<ParentEntries>,
+}
+// Retain only raw inputs encoded by this invocation. To reuse one, the stored
+// frame and every ancestor must still carry the same verified seals.
+#[derive(Default)]
+struct ResidentRegions {
+    entries: std::collections::HashMap<Key, (Vec<Key>, std::sync::Arc<Vec<u8>>)>,
+    order: VecDeque<Key>,
+    used: usize,
+    peak: usize,
 }
 #[derive(Default)]
 struct ParentEntries {
@@ -400,6 +411,61 @@ struct ParentEntries {
 impl ImportParents {
     const BUDGET: usize = 64 << 20;
 
+    pub fn with_region_budget(bytes: usize) -> Self {
+        Self {
+            resident_budget: bytes,
+            ..Self::default()
+        }
+    }
+
+    pub fn resident_peak(&self) -> usize {
+        self.resident.lock().unwrap().peak
+    }
+
+    pub fn encode_region(
+        &self,
+        key: Key,
+        raw: Vec<u8>,
+        base: Option<(Key, DecodeJob)>,
+        cfg: Options,
+        source: &dyn ParentSource,
+    ) -> Result<Frame> {
+        let keep = raw.capacity() <= self.resident_budget;
+        let mut ancestors = Vec::new();
+        let base = match base {
+            Some((k, job)) => {
+                let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
+                if keep {
+                    ancestors.extend(job.layers.iter().map(|l| l.seal));
+                }
+                Some((k, self.decode(job, Some(source))?))
+            }
+            None => None,
+        };
+        let frame = Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))?;
+        if keep {
+            if !Frame::delta_tag(frame.tag) {
+                ancestors.clear();
+            }
+            ancestors.insert(0, frame_seal(&key, raw.len(), &frame));
+            let mut cache = self.resident.lock().unwrap();
+            if !cache.entries.contains_key(&key) {
+                let cost = raw.capacity();
+                while cost > self.resident_budget - cache.used {
+                    let oldest = cache.order.pop_front().unwrap();
+                    cache.used -= cache.entries.remove(&oldest).unwrap().1.capacity();
+                }
+                cache.used += cost;
+                cache.peak = cache.peak.max(cache.used);
+                cache.order.push_back(key);
+                cache
+                    .entries
+                    .insert(key, (ancestors, std::sync::Arc::new(raw)));
+            }
+        }
+        Ok(frame)
+    }
+
     pub fn decode(
         &self,
         mut job: DecodeJob,
@@ -408,6 +474,16 @@ impl ImportParents {
         use std::sync::Arc;
         // Deepest first, so a cached ancestor is a suffix.
         let seals: Vec<_> = job.layers.iter().map(|l| l.seal).collect();
+        if self.resident_budget > 0 {
+            let cache = self.resident.lock().unwrap();
+            if let Some((expected, raw)) = cache.entries.get(&job.layers[0].key)
+                && expected == &seals
+            {
+                crate::metrics::add(&crate::metrics::PARENT_RAM_HITS, 1);
+                crate::metrics::add(&crate::metrics::PARENT_CACHED_LAYERS, seals.len() as u64);
+                return Ok(raw.clone());
+            }
+        }
         let receipt = source.and_then(|src| src.receipt(&job.layers[0].key));
         if let Some(source) = source
             && let Some(tip_receipt) = receipt
@@ -872,6 +948,65 @@ pub fn snapshot(db: &Connection, id: i64) -> Result<Key> {
 #[cfg(test)]
 mod import_parent_tests {
     use super::*;
+
+    #[test]
+    fn resident_raw_is_bounded_and_bound_to_the_entire_stored_chain() -> Result<()> {
+        struct NoSource;
+        impl ParentSource for NoSource {
+            fn receipt(&self, _: &Key) -> Option<&std::sync::OnceLock<Key>> {
+                None
+            }
+            fn read(&self, _: &Key, _: usize) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("vault");
+        init(&repo)?;
+        let db = open(&repo)?;
+        let raw = vec![0; 8192];
+        let cache = ImportParents::with_region_budget(raw.len());
+        let anchor = digest(tree::DATA, &raw);
+        let frame =
+            cache.encode_region(anchor, raw.clone(), None, Options::default(), &NoSource)?;
+        insert(&db, anchor, tree::DATA, raw.len(), frame)?;
+        let parent = DecodeJob::read_for_extension(&db, anchor)?.unwrap();
+        let mut updated = raw.clone();
+        updated[4096] = 42;
+        let tip = digest(tree::DATA, &updated);
+        let frame = cache.encode_region(
+            tip,
+            updated.clone(),
+            Some((anchor, parent)),
+            Options::default(),
+            &NoSource,
+        )?;
+        assert_eq!(frame.base()?, Some(anchor));
+        insert(&db, tip, tree::DATA, updated.len(), frame)?;
+        assert_eq!(cache.resident_peak(), raw.len());
+        let retained = {
+            let state = cache.resident.lock().unwrap();
+            assert!(!state.entries.contains_key(&anchor));
+            state.entries[&tip].1.clone()
+        };
+        let load_tip = || cache.decode(DecodeJob::read_for_extension(&db, tip)?.unwrap(), None);
+        assert!(std::sync::Arc::ptr_eq(&load_tip()?, &retained));
+        // Even with a valid tip seal, a rewritten ancestor forces full validation.
+        let bad = Frame {
+            tag: 13,
+            inner: updated.len(),
+            bytes: updated,
+        };
+        db.execute("UPDATE frames SET codec=?,inner_size=?,data=?,seal=? WHERE id=(SELECT id FROM objects WHERE key=?)",
+            params![bad.tag,bad.inner,bad.bytes,frame_seal(&anchor,raw.len(),&bad),anchor])?;
+        assert!(
+            load_tip()
+                .unwrap_err()
+                .to_string()
+                .contains("object checksum mismatch")
+        );
+        Ok(())
+    }
 
     #[test]
     fn cached_tip_requires_same_authenticated_ancestors() -> Result<()> {

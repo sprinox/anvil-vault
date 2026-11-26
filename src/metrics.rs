@@ -26,6 +26,7 @@ counters!(
     PARENT_READ_US,
     PARENT_DECODE_US,
     PARENT_CACHED_LAYERS,
+    PARENT_RAM_HITS,
     SCORE_US,
     EXACT_RECIPE_US,
     OUTER_ENCODE_US,
@@ -56,13 +57,14 @@ impl Drop for Timer {
 }
 
 // Counters are sampled between snapshots, after all encoder workers have joined.
-pub type ImportCounters = [(&'static str, u64); 6];
+pub type ImportCounters = [(&'static str, u64); 7];
 pub fn import_counters() -> Option<ImportCounters> {
     enabled().then(|| {
         [
             ("parent_read_us", &PARENT_READ_US),
             ("parent_decode_us", &PARENT_DECODE_US),
             ("parent_cached_layers", &PARENT_CACHED_LAYERS),
+            ("parent_ram_hits", &PARENT_RAM_HITS),
             ("exact_recipe_us", &EXACT_RECIPE_US),
             ("score_us", &SCORE_US),
             ("outer_encode_us", &OUTER_ENCODE_US),

@@ -347,7 +347,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="JSON report path (CSV is written beside it; defaults beside the repository)",
     )
-    return parser.parse_args()
+    parser.add_argument("--mca-cache-mib", type=int, default=0,
+                        help="RAM budget in MiB for complete encoded region inputs (default: 0)")
+    args = parser.parse_args()
+    if args.mca_cache_mib < 0:
+        parser.error("--mca-cache-mib must be nonnegative")
+    return args
 
 
 def main(observer=None) -> int:
@@ -383,6 +388,7 @@ def main(observer=None) -> int:
         "direct_import_seconds": None,
         "elapsed_seconds": 0.0,
         "source_backup_count": len(backups),
+        "mca_cache_mib": args.mca_cache_mib,
         "imported_this_run": 0,
         "resumed_this_run": 0,
         "success": False,
@@ -434,6 +440,8 @@ def main(observer=None) -> int:
             str(source_root),
             initial_fingerprint,
         ]
+        if args.mca_cache_mib:
+            command.extend(["--mca-cache-mib", str(args.mca_cache_mib)])
         import_started = time.perf_counter()
         output_tail: list[str] = []
         process = subprocess.Popen(

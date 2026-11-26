@@ -949,6 +949,7 @@ pub fn run<F>(
     source_root: &Path,
     fingerprint: Key,
     cfg: Options,
+    region_budget: usize,
     mut emit: F,
 ) -> Result<()>
 where
@@ -973,7 +974,7 @@ where
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     let mut chunks = ChunkCache::default();
-    let parents = store::ImportParents::default();
+    let parents = store::ImportParents::with_region_budget(region_budget);
     let mut loose = LooseParents::new(&source_root, &hash_method);
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
@@ -1086,6 +1087,7 @@ where
                         .map(|((name, start), (_, end))| (name, end - start))
                         .collect();
                     values.insert("parent_source_bytes", parent_bytes);
+                    values.insert("mca_cache_peak_bytes", parents.resident_peak() as u64);
                     values.insert("region_workers", fitted.region_workers as u64);
                     values
                 },
@@ -1449,6 +1451,7 @@ mod tests {
                 strict: true,
                 ..Options::default()
             },
+            0,
             |event| {
                 events.push((
                     event.source_id,
@@ -1487,6 +1490,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
+            0,
             |event| {
                 resumed.push(event.status);
                 Ok(())
@@ -1509,6 +1513,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
+            0,
             |_| Ok(()),
         );
         assert!(result.is_err());

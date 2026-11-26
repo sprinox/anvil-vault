@@ -11,7 +11,7 @@ mod tracking;
 mod tree;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--mca-cache-mib N]";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -114,7 +114,15 @@ fn main() -> Result<()> {
                 number(6)?
             );
         }
-        ("prime-import-db", 4) => {
+        ("prime-import-db", 4 | 6) => {
+            let cache_bytes = if args.len() == 6 {
+                anyhow::ensure!(args[4] == "--mca-cache-mib", USAGE);
+                usize::try_from(number(5)?)?
+                    .checked_mul(1 << 20)
+                    .context("invalid MCA cache size")?
+            } else {
+                0
+            };
             let source = Path::new(&args[2]).canonicalize()?;
             let source = if source.is_file() {
                 source
@@ -126,12 +134,20 @@ fn main() -> Result<()> {
             };
             let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
             cfg.strict = true;
-            prime_import::run(&mut db, repo, &source, key_arg(&args, 3)?, cfg, |event| {
-                println!("ANVIL_PRIME\t{}", serde_json::to_string(event)?);
-                use std::io::Write;
-                std::io::stdout().flush()?;
-                Ok(())
-            })?;
+            prime_import::run(
+                &mut db,
+                repo,
+                &source,
+                key_arg(&args, 3)?,
+                cfg,
+                cache_bytes,
+                |event| {
+                    println!("ANVIL_PRIME\t{}", serde_json::to_string(event)?);
+                    use std::io::Write;
+                    std::io::stdout().flush()?;
+                    Ok(())
+                },
+            )?;
         }
         ("backup", 3..) => {
             let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
