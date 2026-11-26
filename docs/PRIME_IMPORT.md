@@ -18,7 +18,8 @@ python tools/import_prime_backup.py `
   --vault .\target\release\anvil-vault.exe `
   --repo D:\vault `
   --source D:\prime_backup\pb_files `
-  --report-json D:\reports\import.json
+  --report-json D:\reports\import.json `
+  --memory-mib 4096
 ```
 
 `--source` 可指向 Prime Backup 存储根目录或其 `prime_backup.db`。导入程序直接按 DB 记录定位散装 blob 和 pack 内 chunk；对发生变化的文件，按原文件偏移串联并验证各段，再按普通备份的文件块边界和 `.mca` 编码规则入库。每次提交也更新同路径上一版的差分基准。完整相同的文件在本次运行内可直接命中已验证的文件节点。小 chunk 的已验证原文缓存上限为 32 MiB 和 4096 项，大于 1 MiB 的段按流读取。缓存被淘汰或程序重启后，数据可以从 Prime 再次读取。报告的 `unique_chunks_decoded` 计入重新解码的次数。完成后执行全仓库 `verify`。中断后使用相同参数重跑；已提交版本按仓库映射跳过，未提交版本会重新处理。不要更改源数据库或存储文件，也不要在目标仓库插入其他快照再续跑。
@@ -29,7 +30,7 @@ python tools/import_prime_backup.py `
 
 ## 校验、测试内存与复测
 
-逐版导入结束后，JSON 的 `run.phase` 依次记录 `source_fingerprint`、`verify` 和 `done`。以 `run.success` 和 `run.verification` 判断整库校验是否完成。导入器会显示校验阶段和对象进度。完整校验默认按可用并行度使用至多 4 个解码线程，同一家族的区域差分依次核验并共享已验证的祖先。SQLite 完整性检查、目录和引用计数由协调线程处理。要在同一库对比，可在 PowerShell 设置 `$env:ANVIL_VERIFY_WORKERS = '1'` 或 `'4'` 后执行 `anvil-vault.exe verify REPO`。支持 1 至 8 个线程。
+逐版导入结束后，JSON 的 `run.phase` 依次记录 `source_fingerprint`、`verify` 和 `done`。以 `run.success` 和 `run.verification` 判断整库校验是否完成。导入器会显示校验阶段和对象进度。完整校验按进程可用的逻辑核数分配解码线程，同一差分家族在同一线程依次解码，保留已验证的祖先。协调线程负责 SQLite 完整性检查、目录和引用计数。`anvil-vault.exe verify REPO --memory-mib 4096` 可在已有库上单独测试。`ANVIL_VERIFY_WORKERS` 可以进一步调低校验线程数，例如在 PowerShell 设置 `$env:ANVIL_VERIFY_WORKERS = '1'`。
 
 Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入口。它每 5 秒向报告旁的 `*.memory.jsonl` 追加采样，并在阶段结束时向 JSON 的 `run.test_memory_bytes` 写入峰值。记录按 `import`、`verify`、PID、进程角色区分，单位为字节，包含工作集和私有提交内存。每次运行追加到同一采样文件，可用时间和 PID 区分。正式打包入口是 `tools/import_prime_backup.py`。
 
@@ -37,9 +38,15 @@ Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入�
 
 散装 blob 导入会保留最多 16,384 项原文件定位信息。首次解码父区域并核验成功后，导入器记录其完整差分链的帧校验值摘要。再次遇到这段链时，从 Prime 重读对应 blob，核对大小、Prime 哈希和 Vault 对象哈希，再解码剩余的差分层。`encoding_profile.parent_source_bytes` 是为重读父区域消耗的 Prime 存储字节，已计入 `source_storage_bytes_read`。重读以额外的源盘读取换取较少的 CPU 重建时间。pack 或缺少映射的区域使用最多 64 MiB、512 项的内存缓存。重启续跑后需要重新积累已验证的记录。
 
-有足够空闲内存时，可在导入命令末尾加 `--mca-cache-mib 1024`。导入器最多保留 1 GiB 最近编码的完整 MCA 文件字节，散装 blob 和 pack 都可命中。默认值为 0。预算按需使用，只约束缓存的原文，进程还需内存来编码和校验。空间不足时先淘汰最早放入的区域；超出预算的单文件直接走原有路径。续跑时从空缓存开始。每次复用仍读取并核对整条 Vault 差分链的帧密封值，导入结束会完整解码校验仓库。
+## 并行与内存
 
-测试报告的 `run.mca_cache_mib` 记录预算，逐版 `encoding_profile.parent_ram_hits` 记录直接从内存取得父区域的次数，`mca_cache_peak_bytes` 是本次运行截至该版的缓存原文容量峰值。首版独立编码，以及新内容的精确 zlib 重放和最终压缩，仍然需要 CPU 时间。
+导入器自动检测操作系统分给进程的逻辑核数。可并行的完整 MCA 文件分给不同线程，批次中文件较少时，空闲线程可以提前为同一个 MCA 的独立区块计算精确 zlib 编码参数。区块预测、字典和写入顺序保持一致。普通文件按块并行编码。快照按 Prime ID 逐个提交，续跑沿用先前提交的差分基准。连续读取同一 pack 的分块会复用打开的文件，仍然检查偏移、长度、解压大小和哈希。
+
+`--memory-mib 4096` 为导入和最终校验分别设置 4 GiB 的内存规划目标。导入默认给 MCA 原文缓存四分之一，余下空间用于工作线程。导入按每个区域编码任务 256 MiB、普通块任务 32 MiB 估算，校验按每个解码任务 192 MiB 估算，并预留 96 MiB 公共开销。可加 `--mca-cache-mib N` 单独调整导入原文缓存，例如 `--memory-mib 4096 --mca-cache-mib 512`。显式的 `--mca-cache-mib 0` 关闭这项缓存，最终校验仍使用独立的解码缓存。内存目标最低为 256 MiB，至少给缓存以外的工作留 128 MiB。一次至少推进一项工作。SQLite、压缩器、单个大任务和操作系统都会影响工作集，实际峰值可能超过目标。
+
+单独使用 `--mca-cache-mib 1024` 可按需保留最多 1 GiB 最近编码的完整 MCA 原文。省略两项参数时，完整 MCA 原文缓存为零，并发上限采用可用核数。散装 blob 和 pack 都可命中。空间不足时淘汰最早保留的区域，超过缓存预算的文件沿原路径处理。每次复用仍核对整条 Vault 差分链的帧密封值。续跑从空缓存开始。
+
+测试报告的 `run.memory_mib` 与 `run.mca_cache_mib` 记录设置。逐版 `encoding_profile.available_cores` 是进程可用核数，`block_workers`、`region_workers` 是调度上限，`region_batch_peak` 是最大整区域编码批次，`recipe_lanes_peak` 是单个区域使用的最大 zlib 参数计算并发数。`parent_ram_hits` 是从内存取得父区域的次数，`mca_cache_peak_bytes` 是截至该版的原文缓存峰值，`pack_file_opens` 是新打开 pack 的次数。实际 CPU 利用率可从 `*.memory.jsonl` 查看。
 
 区域编码与解码会按当前文件和并行任务申请、释放临时内存。线性区域布局直接读取原始字节中的间隙，只在需要修改残留数据时复制模板。进程工作集还包含同时运行的解码器、编码器和 SQLite，可能随文件大小上下波动。
 
@@ -54,7 +61,8 @@ Windows 测试 ZIP 包含 `anvil-vault.exe` 和 `anvil-prime-import.exe`。把�
 .\anvil-prime-import.exe `
   --repo D:\vault `
   --source D:\prime_backup\pb_files `
-  --report-json D:\reports\import.json
+  --report-json D:\reports\import.json `
+  --memory-mib 4096
 ```
 
 导入器 exe 会自动使用同目录的 `anvil-vault.exe`。测试包不包含源备份或 Prime Backup 程序，也不要求目标机安装 Python。

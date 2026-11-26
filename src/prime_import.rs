@@ -61,6 +61,8 @@ struct Chunk {
 
 #[derive(Default)]
 struct ReadStats {
+    pack_file_opens: u64,
+    region_batch_peak: usize,
     source_storage_bytes_read: u64,
     raw_bytes_decoded: u64,
     blob_cache_hits: u64,
@@ -202,7 +204,7 @@ impl<R: Read> Read for VerifyingReader<R> {
     }
 }
 
-fn decompressor<R: Read + 'static>(method: &str, reader: R) -> Result<Box<dyn Read>> {
+fn decompressor<'a, R: Read + 'a>(method: &str, reader: R) -> Result<Box<dyn Read + 'a>> {
     match method {
         "plain" => Ok(Box::new(reader)),
         "gzip" => Ok(Box::new(GzDecoder::new(reader))),
@@ -679,6 +681,7 @@ fn chunks_for_blob(db: &Connection, blob_id: i64) -> Result<Vec<Chunk>> {
 // Cache verified source bytes only. Pack boundaries never enter a Vault file manifest.
 #[derive(Default)]
 struct ChunkCache {
+    last_pack: Option<(i64, File, u64)>,
     data: HashMap<Vec<u8>, std::sync::Arc<[u8]>>,
     order: VecDeque<Vec<u8>>,
     used: usize,
@@ -749,24 +752,42 @@ impl<'a> PackStream<'a> {
             self.stats.chunk_cache_hits += 1;
             return Ok(Segment::Cached(Cursor::new(bytes.clone())));
         }
-        let path = pack_path(self.prime.root, c.pack_id);
-        let mut pack =
-            File::open(&path).with_context(|| format!("Prime pack missing: {}", path.display()))?;
+        if self
+            .cache
+            .last_pack
+            .as_ref()
+            .is_none_or(|p| p.0 != c.pack_id)
+        {
+            let path = pack_path(self.prime.root, c.pack_id);
+            let file = File::open(&path)
+                .with_context(|| format!("Prime pack missing: {}", path.display()))?;
+            let size = file.metadata()?.len();
+            self.cache.last_pack = Some((c.pack_id, file, size));
+            self.stats.pack_file_opens += 1;
+        }
+        let (_, pack, size) = self.cache.last_pack.as_mut().unwrap();
         let end = c
             .pack_offset
             .checked_add(c.stored_size)
             .context("Prime pack offset overflow")?;
-        ensure!(end <= pack.metadata()?.len(), "Prime chunk outside pack");
+        ensure!(end <= *size, "Prime chunk outside pack");
         pack.seek(SeekFrom::Start(c.pack_offset))?;
-        let input = decompressor(&c.compression, pack.take(c.stored_size))?;
-        let mut reader =
-            VerifyingReader::new(input, self.prime.hash_method, c.hash.clone(), c.raw_size)?;
         self.stats.source_storage_bytes_read += c.stored_size;
         self.stats.raw_bytes_decoded += c.raw_size;
         self.stats.unique_chunks_decoded += 1;
         if c.raw_size > 1 << 20 {
-            return Ok(Segment::Large(Box::new(reader)));
+            // The stream finishes before the next seek on the shared file position.
+            let input = decompressor(&c.compression, pack.try_clone()?.take(c.stored_size))?;
+            return Ok(Segment::Large(Box::new(VerifyingReader::new(
+                input,
+                self.prime.hash_method,
+                c.hash,
+                c.raw_size,
+            )?)));
         }
+        let input = decompressor(&c.compression, pack.take(c.stored_size))?;
+        let mut reader =
+            VerifyingReader::new(input, self.prime.hash_method, c.hash.clone(), c.raw_size)?;
         let mut bytes = vec![0; c.raw_size as usize];
         reader.read_exact(&mut bytes)?;
         reader.finish()?;
@@ -833,6 +854,7 @@ fn build_tree(
             let node = writer
                 .file(blob, path, cfg, stats, &mut pending)
                 .with_context(|| format!("Prime file {path:?}"))?;
+            stats.region_batch_peak = stats.region_batch_peak.max(pending.len());
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
                 backup::flush_regions(db, &mut pending, cfg, Some((writer.parents, writer.loose)))?;
             }
@@ -949,7 +971,7 @@ pub fn run<F>(
     source_root: &Path,
     fingerprint: Key,
     cfg: Options,
-    region_budget: usize,
+    resources: crate::resources::ImportResources,
     mut emit: F,
 ) -> Result<()>
 where
@@ -974,7 +996,7 @@ where
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     let mut chunks = ChunkCache::default();
-    let parents = store::ImportParents::with_region_budget(region_budget);
+    let parents = store::ImportParents::with_region_budget(resources.cache_bytes);
     let mut loose = LooseParents::new(&source_root, &hash_method);
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
@@ -1028,7 +1050,8 @@ where
         let files = effective_files(&source_db, base_id, delta_id)
             .with_context(|| format!("Prime Backup #{source_id} fileset metadata"))?;
         let before = crate::metrics::import_counters();
-        let fitted = cfg.fit(expected_size);
+        crate::metrics::RECIPE_LANES_PEAK.store(0, Ordering::Relaxed);
+        let fitted = resources.import_options(cfg, expected_size);
         let mut stats = ReadStats::default();
         let (root, file_count, directory_count, logical_bytes) = build_tree(
             &tx,
@@ -1088,6 +1111,14 @@ where
                         .collect();
                     values.insert("parent_source_bytes", parent_bytes);
                     values.insert("mca_cache_peak_bytes", parents.resident_peak() as u64);
+                    values.insert("region_batch_peak", stats.region_batch_peak as u64);
+                    values.insert(
+                        "recipe_lanes_peak",
+                        crate::metrics::RECIPE_LANES_PEAK.load(Ordering::Relaxed),
+                    );
+                    values.insert("available_cores", resources.cores as u64);
+                    values.insert("block_workers", fitted.workers as u64);
+                    values.insert("pack_file_opens", stats.pack_file_opens);
                     values.insert("region_workers", fitted.region_workers as u64);
                     values
                 },
@@ -1451,7 +1482,7 @@ mod tests {
                 strict: true,
                 ..Options::default()
             },
-            0,
+            crate::resources::ImportResources::new(None, None)?,
             |event| {
                 events.push((
                     event.source_id,
@@ -1490,7 +1521,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
-            0,
+            crate::resources::ImportResources::new(None, None)?,
             |event| {
                 resumed.push(event.status);
                 Ok(())
@@ -1513,7 +1544,7 @@ mod tests {
             &source,
             fixture.fingerprint,
             Options::default(),
-            0,
+            crate::resources::ImportResources::new(None, None)?,
             |_| Ok(()),
         );
         assert!(result.is_err());

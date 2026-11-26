@@ -347,9 +347,16 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="JSON report path (CSV is written beside it; defaults beside the repository)",
     )
-    parser.add_argument("--mca-cache-mib", type=int, default=0,
-                        help="RAM budget in MiB for complete encoded region inputs (default: 0)")
+    parser.add_argument("--memory-mib", type=int, help="memory target in MiB for automatic worker and cache sizing (minimum 256)")
+    parser.add_argument("--mca-cache-mib", type=int,
+                        help="RAM budget in MiB for complete encoded region inputs (default: quarter of --memory-mib, otherwise 0)")
     args = parser.parse_args()
+    if args.memory_mib is not None and args.memory_mib < 256:
+        parser.error("--memory-mib must be at least 256")
+    if args.mca_cache_mib is None:
+        args.mca_cache_mib = (args.memory_mib or 0) // 4
+    if args.memory_mib is not None and args.mca_cache_mib > args.memory_mib - 128:
+        parser.error("leave at least 128 MiB for workers after --mca-cache-mib")
     if args.mca_cache_mib < 0:
         parser.error("--mca-cache-mib must be nonnegative")
     return args
@@ -388,6 +395,7 @@ def main(observer=None) -> int:
         "direct_import_seconds": None,
         "elapsed_seconds": 0.0,
         "source_backup_count": len(backups),
+        "memory_mib": args.memory_mib,
         "mca_cache_mib": args.mca_cache_mib,
         "imported_this_run": 0,
         "resumed_this_run": 0,
@@ -440,7 +448,9 @@ def main(observer=None) -> int:
             str(source_root),
             initial_fingerprint,
         ]
-        if args.mca_cache_mib:
+        memory_args = ["--memory-mib", str(args.memory_mib)] if args.memory_mib is not None else []
+        command.extend(memory_args)
+        if args.mca_cache_mib or memory_args:
             command.extend(["--mca-cache-mib", str(args.mca_cache_mib)])
         import_started = time.perf_counter()
         output_tail: list[str] = []
@@ -548,7 +558,7 @@ def main(observer=None) -> int:
         save_partial_report()
         print("Starting full Vault verification...", flush=True)
         with subprocess.Popen(
-            [str(exe), "verify", str(repo)], stdout=subprocess.PIPE, text=True,
+            [str(exe), "verify", str(repo), *memory_args], stdout=subprocess.PIPE, text=True,
             env={**os.environ, "ANVIL_VERIFY_PROGRESS": "1"},
         ) as verifier, observe(verifier, "verify"):
             output, _ = verifier.communicate()

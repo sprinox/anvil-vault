@@ -169,11 +169,11 @@ enum Format {
     Experimental,
 }
 
-pub fn pack_experimental(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
-    pack_impl(input, base, Format::Experimental)
+pub fn pack_experimental(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>> {
+    pack_impl(input, base, Format::Experimental, workers)
 }
 
-fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format) -> Result<Vec<u8>> {
+fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) -> Result<Vec<u8>> {
     ensure!(
         input.len() <= MAX_MCA && base.is_none_or(|b| b.len() <= MAX_MCA),
         "MCA exceeds filter limit"
@@ -188,6 +188,7 @@ fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format) -> Result<Vec<u8
         visit_records(
             &region,
             prior.as_ref(),
+            workers,
             if format == Format::Experimental {
                 Method::Timed
             } else {

@@ -229,6 +229,8 @@ pub(crate) fn flush_regions(
 ) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut pending = Vec::new();
+        let mut cfg = cfg;
+        cfg.recipe_workers = (cfg.recipe_workers / jobs.len().max(1)).max(1);
         for RegionJob { key, raw, base } in jobs.drain(..) {
             let n = raw.len();
             pending.push((

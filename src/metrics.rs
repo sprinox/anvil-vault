@@ -38,6 +38,7 @@ counters!(
     PARENT_REJECTS,
     PARENT_REJECT_BYTES
 );
+pub static RECIPE_LANES_PEAK: AtomicU64 = AtomicU64::new(0);
 pub fn add(counter: &AtomicU64, n: u64) {
     if enabled() {
         counter.fetch_add(n, Ordering::Relaxed);

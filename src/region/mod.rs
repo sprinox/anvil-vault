@@ -245,10 +245,79 @@ fn region_head(new: &AnvilInput, old: Option<&AnvilInput>) -> Result<Head> {
         Head::AnvilWithResidue(patch, stale)
     })
 }
+// Only recipe discovery is independent. Predictors, field dictionaries and wire records
+// still advance in slot order. One bounded handoff per helper limits inflated buffers.
 fn visit_records(
     new: &AnvilInput,
     old: Option<&AnvilInput>,
+    workers: usize,
+    method: Method,
+    fresh: impl FnMut(u8, &[u8]) -> Option<Record>,
+    emit: impl FnMut(Record) -> Result<()>,
+) -> Result<()> {
+    if crate::metrics::enabled() {
+        crate::metrics::RECIPE_LANES_PEAK.fetch_max(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let serial = |payload: &[u8]| Ok(exact_recipe(payload));
+    if workers <= 1 {
+        return encode_records(new, old, method, serial, fresh, emit);
+    }
+    let inputs: Vec<_> = (0..new.region.slots.len())
+        .filter_map(|slot| {
+            let (codec, bytes) = new.payload(slot)?;
+            (codec == 2
+                && !old
+                    .and_then(|o| o.payload(slot))
+                    .is_some_and(|(_, b)| b == bytes))
+            .then_some(bytes)
+        })
+        .collect();
+    let lanes = workers.min(inputs.len().div_ceil(8));
+    if lanes < 2 {
+        return encode_records(new, old, method, serial, fresh, emit);
+    }
+    if crate::metrics::enabled() {
+        crate::metrics::RECIPE_LANES_PEAK
+            .fetch_max(lanes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    std::thread::scope(|scope| {
+        let mut results = Vec::new();
+        for lane in 1..lanes {
+            let work = inputs.iter().skip(lane).step_by(lanes);
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                for payload in work {
+                    if tx.send(exact_recipe(payload)).is_err() {
+                        break;
+                    }
+                }
+            });
+            results.push(rx);
+        }
+        let mut index = 0;
+        encode_records(
+            new,
+            old,
+            method,
+            |payload| {
+                let lane = index % lanes;
+                index += 1;
+                if lane == 0 {
+                    serial(payload)
+                } else {
+                    Ok(results[lane - 1].recv()?)
+                }
+            },
+            fresh,
+            emit,
+        )
+    })
+}
+fn encode_records(
+    new: &AnvilInput,
+    old: Option<&AnvilInput>,
     _method: Method,
+    mut recipe: impl FnMut(&[u8]) -> Result<Option<(u8, Vec<u8>)>>,
     mut fresh: impl FnMut(u8, &[u8]) -> Option<Record>,
     mut emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
@@ -260,7 +329,8 @@ fn visit_records(
         let prior = old.and_then(|o| o.payload(slot));
         let record = if prior.is_some_and(|(_, p)| p == payload) {
             Record::Same
-        } else if let Some((k, raw)) = (codec == 2).then(|| exact_recipe(payload)).flatten() {
+        } else if let Some((k, raw)) = (codec == 2).then(|| recipe(payload)).transpose()?.flatten()
+        {
             if prior.is_none()
                 && let Some(record) = fresh(k, &raw)
             {
@@ -411,4 +481,47 @@ fn restore_slots(
         data[r].copy_from_slice(&payload);
     }
     Ok(data)
+}
+
+#[cfg(test)]
+#[test]
+fn parallel_recipes_preserve_wire_order_and_stop_on_error() -> Result<()> {
+    fn sample(changed: bool) -> Result<Vec<u8>> {
+        let mut raw = vec![0; 4096 * 67];
+        for slot in 0..65usize {
+            let sector = slot + 2;
+            raw[slot * 4..slot * 4 + 4]
+                .copy_from_slice(&(((sector as u32) << 8) | 1).to_be_bytes());
+            let content = [slot as u8 + u8::from(changed && slot % 3 != 0); 2048];
+            let bytes = if slot % 5 == 0 {
+                content[..12].to_vec()
+            } else {
+                deflate(&content, 6)?
+            };
+            let start = sector * 4096;
+            raw[start..start + 4].copy_from_slice(&(bytes.len() as u32 + 1).to_be_bytes());
+            raw[start + 4] = if slot % 7 == 0 { 3 } else { 2 };
+            raw[start + 5..start + 5 + bytes.len()].copy_from_slice(&bytes);
+        }
+        Ok(raw)
+    }
+    let old = sample(false)?;
+    let new = sample(true)?;
+    for prior in [None, Some(old.as_slice())] {
+        let wire = pack(&new, prior, 8)?;
+        assert_eq!(wire, pack(&new, prior, 1)?);
+        assert_eq!(unpack(&wire, prior)?, new);
+    }
+    let parsed = AnvilInput::new(&new).unwrap();
+    let err = visit_records(
+        &parsed,
+        None,
+        8,
+        Method::Timed,
+        |_, _| None,
+        |_| anyhow::bail!("stop"),
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "stop");
+    Ok(())
 }

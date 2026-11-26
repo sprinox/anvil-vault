@@ -24,6 +24,7 @@ pub struct Options {
     pub mca: bool,
     pub workers: usize,
     pub region_workers: usize,
+    pub recipe_workers: usize,
     pub strict: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +42,7 @@ impl Default for Options {
             mca: true,
             workers: 4,
             region_workers: 0,
+            recipe_workers: 1,
             strict: false,
         }
     }
@@ -200,7 +202,7 @@ impl Frame {
     pub fn region(raw: &[u8], cfg: Options, base: Option<([u8; 32], &[u8])>) -> Result<Self> {
         use crate::region;
         // A filter limit is not a backup failure. Keep oversized representations independent.
-        if let Ok(wire) = region::pack(raw, base.map(|(_, b)| b)) {
+        if let Ok(wire) = region::pack(raw, base.map(|(_, b)| b), cfg.recipe_workers) {
             let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
             let (tag, compressed) = match cfg.mode {
                 CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, 12)?),

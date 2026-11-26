@@ -57,7 +57,7 @@ pub fn delete_request(
 ) -> Result<usize> {
     ensure!(lo > 0 && hi >= lo, "invalid inclusive range");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    audit(&tx, false, 0)?;
+    audit(&tx, None)?;
     let has_prime_imports: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='prime_imports')",
         [],
@@ -109,8 +109,14 @@ pub fn delete_request(
     Ok(count)
 }
 pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
+    verify_with_resources(db, crate::resources::ImportResources::new(None, None)?)
+}
+pub fn verify_with_resources(
+    db: &mut Connection,
+    resources: crate::resources::ImportResources,
+) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
-    let result = audit(&tx, true, 64 << 20)?;
+    let result = audit(&tx, Some(resources))?;
     tx.commit()?;
     Ok(result)
 }
@@ -296,21 +302,26 @@ fn flush_verify(tx: &Connection, lanes: &mut [VerifyLane]) -> Result<()> {
     })
 }
 
-fn verify_lanes(tx: &Connection, budget: usize) -> Result<Vec<VerifyLane>> {
+fn verify_lanes(
+    tx: &Connection,
+    resources: crate::resources::ImportResources,
+) -> Result<Vec<VerifyLane>> {
     let Some(path) = tx.path().filter(|p| !p.is_empty()) else {
         return Ok(Vec::new());
     };
     let n = match std::env::var("ANVIL_VERIFY_WORKERS") {
         Ok(value) => {
             let n: usize = value.parse().context("invalid ANVIL_VERIFY_WORKERS")?;
-            ensure!((1..=8).contains(&n), "ANVIL_VERIFY_WORKERS must be 1..8");
-            n
+            ensure!(n > 0, "ANVIL_VERIFY_WORKERS must be positive");
+            n.min(resources.verify_workers())
         }
-        Err(_) => std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4),
+        Err(_) => resources.verify_workers(),
     };
-    if n == 1 {
+    let data: usize = tx.query_one("SELECT count(*) FROM objects WHERE kind=0", [], |r| {
+        r.get(0)
+    })?;
+    let n = n.min(data);
+    if n <= 1 {
         return Ok(Vec::new());
     }
     // The coordinator has already read from the main database inside its transaction.
@@ -328,14 +339,19 @@ fn verify_lanes(tx: &Connection, budget: usize) -> Result<Vec<VerifyLane>> {
         )?;
         workers.push(VerifyLane {
             db,
-            decoder: store::AuditDecoder::new(budget / n),
+            decoder: store::AuditDecoder::new(resources.verify_cache() / n),
             batch: Vec::new(),
         });
     }
     Ok(workers)
 }
 
-fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u64)> {
+fn audit(
+    tx: &Connection,
+    resources: Option<crate::resources::ImportResources>,
+) -> Result<(u64, u64)> {
+    let payloads = resources.is_some();
+    let cache_bytes = resources.map_or(0, |r| r.verify_cache());
     let progress = payloads && std::env::var_os("ANVIL_VERIFY_PROGRESS").is_some();
     if payloads {
         if progress {
@@ -352,8 +368,8 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
     if payloads {
         plan_region_reads(tx, false)?;
     }
-    let mut lanes = if payloads {
-        verify_lanes(tx, cache_bytes)?
+    let mut lanes = if let Some(r) = resources {
+        verify_lanes(tx, r)?
     } else {
         Vec::new()
     };
@@ -370,6 +386,9 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
         );
     }
     let mut queued = 0;
+    let batch_limit = (64 * lanes.len()).max(256);
+    let mut last_group = None;
+    let mut lane = 0;
     let mut decoder = store::AuditDecoder::new(if lanes.is_empty() { cache_bytes } else { 0 });
     let mut objects = 0;
     let mut versions = 0;
@@ -390,16 +409,24 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
             if progress && tick.elapsed().as_secs() >= 5 {
                 eprintln!(
                     "Verify: {} of {total} objects checked",
-                    objects - 1 - queued
+                    objects - 1 - queued as u64
                 );
                 tick = std::time::Instant::now();
             }
             if declared == DATA && !lanes.is_empty() {
                 let group: i64 = r.get(4)?;
-                let lane = group.rem_euclid(lanes.len() as i64) as usize;
+                if last_group != Some(group) {
+                    lane = lanes
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, l)| l.batch.len())
+                        .unwrap()
+                        .0;
+                    last_group = Some(group);
+                }
                 lanes[lane].batch.push((id, key, r.get(3)?));
                 queued += 1;
-                if queued >= 256 {
+                if queued >= batch_limit {
                     flush_verify(tx, &mut lanes)?;
                     queued = 0;
                 }

@@ -264,7 +264,7 @@ class PrimeBackupInventoryTests(unittest.TestCase):
                 str(source),
                 "--report-json",
                 str(root / "report.json"),
-                "--mca-cache-mib", "8",
+                "--memory-mib", "512", "--mca-cache-mib", "8",
             ]
             subprocess.run(command, check=True, capture_output=True, text=True, env={**os.environ, "ANVIL_STATS": "1"})
             subprocess.run(command, check=True, capture_output=True, text=True)
@@ -295,10 +295,14 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             self.assertGreater(report["history"]["prime_chunk_cache_hits"], 0)
             self.assertIsNotNone(report["history"]["direct_import_mib_per_second"])
             self.assertEqual(report["destination"]["snapshot_count"], 2)
+            self.assertEqual(report["run"]["memory_mib"], 512)
             self.assertEqual(report["run"]["mca_cache_mib"], 8)
             self.assertEqual(report["run"]["imported_this_run"], 0)
             self.assertEqual(report["run"]["resumed_this_run"], 2)
             profile = report["snapshots"][0]["encoding_profile"]
+            self.assertGreaterEqual(profile["available_cores"], 1)
+            self.assertLessEqual(profile["block_workers"], profile["available_cores"])
+            self.assertEqual(profile["pack_file_opens"], 1)
             self.assertEqual(profile["parent_cached_layers"], 0)
             self.assertEqual(profile["region_workers"], 0)
             self.assertEqual(
