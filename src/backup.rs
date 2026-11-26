@@ -215,13 +215,17 @@ pub(crate) fn blocks(
         pages.finish(db)
     }
 }
-struct RegionJob {
+pub(crate) struct RegionJob {
     key: Key,
     raw: Vec<u8>,
     base: Option<(Key, store::DecodeJob)>,
 }
 
-fn flush_regions(db: &Connection, jobs: &mut Vec<RegionJob>, cfg: Options) -> Result<()> {
+pub(crate) fn flush_regions(
+    db: &Connection,
+    jobs: &mut Vec<RegionJob>,
+    cfg: Options,
+) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let mut pending = Vec::new();
         for RegionJob { key, raw, base } in jobs.drain(..) {
@@ -274,19 +278,42 @@ fn try_region(
         "region changed during backup: {}",
         path.display()
     );
-    let key = store::digest(DATA, &raw);
     drop(timing);
+    let key = region_bytes(db, raw, path, rel, pending, cfg)?;
+    ensure!(
+        stamp(&src.metadata()?)? == mtime,
+        "source changed during backup"
+    );
+    Ok(key)
+}
+
+pub(crate) fn region_eligible(version: i32, path: &Path, size: u64, cfg: Options) -> bool {
+    version == 2
+        && cfg.region_workers > 0
+        && cfg.mca
+        && cfg.mode != crate::codec::CompressionMode::Store
+        && (8192..=crate::region::MAX_REGION as u64).contains(&size)
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mca"))
+}
+
+pub(crate) fn region_bytes(
+    db: &Connection,
+    raw: Vec<u8>,
+    path: &Path,
+    rel: &str,
+    pending: &mut Vec<RegionJob>,
+    cfg: Options,
+) -> Result<Key> {
+    let key = store::digest(DATA, &raw);
     if store::exists(db, &key)? || pending.iter().any(|j| j.key == key) {
         return Ok(key);
     }
     if !crate::region::valid(&raw) {
+        let size = raw.len() as u64;
         crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
-        let key = blocks(db, raw.as_slice(), path, rel, size, cfg)?;
-        ensure!(
-            stamp(&src.metadata()?)? == mtime,
-            "source changed during backup"
-        );
-        return Ok(key);
+        return blocks(db, raw.as_slice(), path, rel, size, cfg);
     }
     let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=? AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([rel], |r| r.get(0)).optional()?;
     let base = prior
@@ -431,14 +458,7 @@ fn tracked_inner(
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
             let (size, mtime) = (r.get(2)?, r.get(3)?);
-            let eligible = version == 2
-                && cfg.region_workers > 0
-                && cfg.mca
-                && cfg.mode != crate::codec::CompressionMode::Store
-                && (8192..=crate::region::MAX_REGION as u64).contains(&size)
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("mca"));
+            let eligible = region_eligible(version, &path, size, cfg);
             let (src_file, proof) = match tracker.as_deref().and_then(|t| t.probe(&path)) {
                 Some((f, revision)) => (f, Some(revision)),
                 None => (

@@ -1,9 +1,9 @@
 use crate::{
     backup,
-    codec::{BLOCK, Frame, Options},
+    codec::Options,
     hex_encode as hex,
     store::{self, Key},
-    tree::{self, Builder, DATA, DIR, FILE},
+    tree::{self, Builder, DIR},
 };
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
@@ -14,8 +14,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::Instant,
@@ -142,16 +142,16 @@ impl PrimeHasher {
     }
 }
 
-struct VerifyingReader {
-    inner: Box<dyn Read>,
+struct VerifyingReader<R> {
+    inner: R,
     hasher: PrimeHasher,
     expected_hash: Vec<u8>,
     expected_size: u64,
     read_size: u64,
 }
 
-impl VerifyingReader {
-    fn new(inner: Box<dyn Read>, method: &str, hash: Vec<u8>, size: u64) -> Result<Self> {
+impl<R: Read> VerifyingReader<R> {
+    fn new(inner: R, method: &str, hash: Vec<u8>, size: u64) -> Result<Self> {
         Ok(Self {
             inner,
             hasher: PrimeHasher::new(method)?,
@@ -181,10 +181,16 @@ impl VerifyingReader {
     }
 }
 
-impl Read for VerifyingReader {
+impl<R: Read> Read for VerifyingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let count = self.inner.read(buf)?;
         self.read_size = self.read_size.saturating_add(count as u64);
+        if self.read_size > self.expected_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Prime payload exceeds declared size",
+            ));
+        }
         self.hasher.update(&buf[..count]);
         Ok(count)
     }
@@ -476,98 +482,84 @@ fn pack_path(root: &Path, pack_id: i64) -> PathBuf {
     root.join("packs").join(&value[..2]).join(value)
 }
 
-fn cache_blob(db: &Connection, source: &str, blob: &Blob) -> Result<Option<Key>> {
-    let cached: Option<(i64, Key)> = db
-        .query_row(
-            "SELECT raw_size,node FROM prime_import_blobs WHERE source=? AND hash=?",
-            params![source, blob.hash],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((raw_size, key)) = cached else {
-        return Ok(None);
-    };
-    ensure!(
-        checked_size(raw_size, "cached blob size")? == blob.raw_size,
-        "cached Prime blob size changed"
-    );
-    let kind: Option<u8> = db
-        .query_row("SELECT kind FROM objects WHERE key=?", [key], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    if kind.is_some_and(|kind| matches!(kind, DATA | FILE | 2)) {
-        Ok(Some(key))
-    } else {
-        db.execute(
-            "DELETE FROM prime_import_blobs WHERE source=? AND hash=?",
-            params![source, blob.hash],
-        )?;
-        Ok(None)
-    }
-}
-
-fn save_blob_cache(db: &Connection, source: &str, blob: &Blob, key: Key) -> Result<()> {
-    db.execute(
-        "INSERT INTO prime_import_blobs(source,hash,raw_size,node) VALUES(?,?,?,?)
-         ON CONFLICT(source,hash) DO UPDATE SET raw_size=excluded.raw_size,node=excluded.node",
-        params![source, blob.hash, blob.raw_size as i64, key],
-    )?;
-    Ok(())
-}
-
-/// Input database, storage directory and cache namespace for one import run.
 #[derive(Clone, Copy)]
 struct PrimeSource<'a> {
     db: &'a Connection,
     root: &'a Path,
-    name: &'a str,
     hash_method: &'a str,
 }
 
-fn import_blob(
-    db: &Connection,
-    prime: PrimeSource<'_>,
-    blob: &Blob,
-    path: &str,
-    cfg: Options,
-    stats: &mut ReadStats,
-) -> Result<Key> {
-    ensure!(
-        blob.hash.len() == PrimeHasher::output_size(prime.hash_method)?,
-        "invalid Prime blob hash length at {path:?}"
-    );
-    if let Some(key) = cache_blob(db, prime.name, blob)? {
-        stats.blob_cache_hits += 1;
-        return Ok(key);
-    }
-    let key = match blob.storage {
-        1 => {
-            let path_on_disk = blob_path(prime.root, &blob.hash);
-            let metadata = fs::metadata(&path_on_disk)
-                .with_context(|| format!("Prime blob missing: {}", path_on_disk.display()))?;
-            ensure!(
-                metadata.len() == blob.stored_size,
-                "Prime blob stored size mismatch at {}",
-                path_on_disk.display()
-            );
-            let decoded = decompressor(&blob.compression, File::open(&path_on_disk)?)?;
-            stats.source_storage_bytes_read = stats
-                .source_storage_bytes_read
-                .saturating_add(blob.stored_size);
-            stats.raw_bytes_decoded = stats.raw_bytes_decoded.saturating_add(blob.raw_size);
-            stats.unique_blobs_decoded += 1;
-            let mut reader =
-                VerifyingReader::new(decoded, prime.hash_method, blob.hash.clone(), blob.raw_size)?;
-            let key = backup::blocks(db, &mut reader, Path::new(path), path, blob.raw_size, cfg)?;
-            reader.finish()?;
-            key
+struct ImportWriter<'a> {
+    db: &'a Connection,
+    prime: PrimeSource<'a>,
+    version: i32,
+    chunks: &'a mut ChunkCache,
+}
+
+impl ImportWriter<'_> {
+    fn file(
+        &mut self,
+        blob: &Blob,
+        path: &str,
+        cfg: Options,
+        stats: &mut ReadStats,
+        pending: &mut Vec<backup::RegionJob>,
+    ) -> Result<Key> {
+        let native: PathBuf = Path::new(path).components().collect();
+        let rel = native.to_str().context("invalid Prime path")?;
+        let whole = backup::region_eligible(self.version, &native, blob.raw_size, cfg);
+        let cached: Option<(u64, Key)> = self
+            .db
+            .prepare_cached("SELECT size,node FROM temp.pb_files WHERE hash=? AND whole=?")?
+            .query_row(params![blob.hash, whole], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((size, key)) = cached {
+            ensure!(size == blob.raw_size, "cached Prime blob size changed");
+            stats.blob_cache_hits += 1;
+            return Ok(key);
         }
-        2 => import_chunked_blob(db, prime, blob, path, cfg, stats)?,
-        method => bail!("unsupported Prime blob storage method {method} at {path:?}"),
-    };
-    save_blob_cache(db, prime.name, blob, key)?;
-    Ok(key)
+        ensure!(
+            blob.hash.len() == PrimeHasher::output_size(self.prime.hash_method)?,
+            "invalid Prime blob hash length"
+        );
+        let input: Box<dyn Read + '_> = match blob.storage {
+            1 => {
+                let file_path = blob_path(self.prime.root, &blob.hash);
+                let file = File::open(&file_path)
+                    .with_context(|| format!("Prime blob missing: {}", file_path.display()))?;
+                ensure!(
+                    file.metadata()?.len() == blob.stored_size,
+                    "Prime blob stored size mismatch"
+                );
+                stats.source_storage_bytes_read += blob.stored_size;
+                stats.raw_bytes_decoded += blob.raw_size;
+                stats.unique_blobs_decoded += 1;
+                decompressor(&blob.compression, file)?
+            }
+            2 => Box::new(PackStream::new(self.prime, blob, self.chunks, stats)?),
+            method => bail!("unsupported Prime blob storage method {method}"),
+        };
+        let mut input = VerifyingReader::new(
+            input,
+            self.prime.hash_method,
+            blob.hash.clone(),
+            blob.raw_size,
+        )?;
+        let key = if whole {
+            let mut raw = vec![0; blob.raw_size as usize];
+            input.read_exact(&mut raw)?;
+            input.finish()?;
+            backup::region_bytes(self.db, raw, &native, rel, pending, cfg)?
+        } else {
+            let key = backup::blocks(self.db, &mut input, &native, rel, blob.raw_size, cfg)?;
+            input.finish()?;
+            key
+        };
+        self.db
+            .prepare_cached("INSERT INTO temp.pb_files VALUES(?,?,?,?)")?
+            .execute(params![blob.hash, whole, blob.raw_size, key])?;
+        Ok(key)
+    }
 }
 
 fn chunks_for_blob(db: &Connection, blob_id: i64) -> Result<Vec<Chunk>> {
@@ -606,258 +598,138 @@ fn chunks_for_blob(db: &Connection, blob_id: i64) -> Result<Vec<Chunk>> {
     Ok(chunks)
 }
 
-fn encode_cached_blocks(blocks: &[(Key, u32)]) -> Result<Vec<u8>> {
-    let count: u32 = blocks
-        .len()
-        .try_into()
-        .context("too many blocks in Prime chunk")?;
-    let mut encoded = Vec::with_capacity(4 + blocks.len() * 36);
-    encoded.extend_from_slice(&count.to_le_bytes());
-    for (key, size) in blocks {
-        encoded.extend_from_slice(&size.to_le_bytes());
-        encoded.extend_from_slice(key);
-    }
-    Ok(encoded)
+// Cache verified source bytes only. Pack boundaries never enter a Vault file manifest.
+#[derive(Default)]
+struct ChunkCache {
+    data: HashMap<Vec<u8>, std::sync::Arc<[u8]>>,
+    order: VecDeque<Vec<u8>>,
+    used: usize,
 }
-
-fn decode_cached_blocks(encoded: &[u8]) -> Result<Vec<(Key, u32)>> {
-    ensure!(encoded.len() >= 4, "short Prime chunk cache entry");
-    let count = u32::from_le_bytes(encoded[..4].try_into()?) as usize;
-    ensure!(
-        count > 0 && encoded.len() == 4usize.saturating_add(count.saturating_mul(36)),
-        "invalid Prime chunk cache entry"
-    );
-    let mut blocks = Vec::with_capacity(count);
-    let mut offset = 4;
-    for _ in 0..count {
-        let size = u32::from_le_bytes(encoded[offset..offset + 4].try_into()?);
-        let key = encoded[offset + 4..offset + 36].try_into()?;
-        ensure!(
-            size > 0 && size as usize <= BLOCK,
-            "invalid cached Prime data block size"
-        );
-        blocks.push((key, size));
-        offset += 36;
-    }
-    Ok(blocks)
-}
-
-fn cached_chunk_blocks(
-    db: &Connection,
-    source: &str,
-    chunk: &Chunk,
-) -> Result<Option<Vec<(Key, u32)>>> {
-    let cached: Option<(i64, Vec<u8>)> = db
-        .query_row(
-            "SELECT raw_size,blocks FROM prime_import_chunks WHERE source=? AND hash=?",
-            params![source, chunk.hash],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((raw_size, encoded)) = cached else {
-        return Ok(None);
-    };
-    if checked_size(raw_size, "cached chunk size")? != chunk.raw_size {
-        db.execute(
-            "DELETE FROM prime_import_chunks WHERE source=? AND hash=?",
-            params![source, chunk.hash],
-        )?;
-        return Ok(None);
-    }
-    let blocks = decode_cached_blocks(&encoded)?;
-    let total: u64 = blocks.iter().map(|(_, size)| u64::from(*size)).sum();
-    if total != chunk.raw_size {
-        db.execute(
-            "DELETE FROM prime_import_chunks WHERE source=? AND hash=?",
-            params![source, chunk.hash],
-        )?;
-        return Ok(None);
-    }
-    for (key, _) in &blocks {
-        let kind: Option<u8> = db
-            .query_row("SELECT kind FROM objects WHERE key=?", [key], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if kind != Some(DATA) {
-            db.execute(
-                "DELETE FROM prime_import_chunks WHERE source=? AND hash=?",
-                params![source, chunk.hash],
-            )?;
-            return Ok(None);
+impl ChunkCache {
+    fn insert(&mut self, hash: Vec<u8>, bytes: std::sync::Arc<[u8]>) {
+        while self.used + bytes.len() > 32 << 20 || self.order.len() >= 4096 {
+            let oldest = self.order.pop_front().unwrap();
+            self.used -= self.data.remove(&oldest).unwrap().len();
         }
+        self.used += bytes.len();
+        self.order.push_back(hash.clone());
+        self.data.insert(hash, bytes);
     }
-    Ok(Some(blocks))
 }
 
-fn decode_prime_chunk(
-    root: &Path,
-    hash_method: &str,
-    chunk: &Chunk,
-    stats: &mut ReadStats,
-) -> Result<Vec<u8>> {
-    ensure!(chunk.pack_id > 0, "invalid Prime pack ID");
-    let path = pack_path(root, chunk.pack_id);
-    let mut pack =
-        File::open(&path).with_context(|| format!("Prime pack missing: {}", path.display()))?;
-    let pack_len = pack.metadata()?.len();
-    let stop = chunk
-        .pack_offset
-        .checked_add(chunk.stored_size)
-        .context("Prime pack entry offset overflow")?;
-    ensure!(
-        stop <= pack_len,
-        "Prime pack entry is outside {}",
-        path.display()
-    );
-    pack.seek(SeekFrom::Start(chunk.pack_offset))?;
-    let stored_len: usize = chunk
-        .stored_size
-        .try_into()
-        .context("Prime chunk too large")?;
-    let mut stored = vec![0; stored_len];
-    pack.read_exact(&mut stored)?;
-    stats.source_storage_bytes_read = stats
-        .source_storage_bytes_read
-        .saturating_add(chunk.stored_size);
-
-    let decoded = decompressor(&chunk.compression, Cursor::new(stored))?;
-    let raw_len: usize = chunk.raw_size.try_into().context("Prime chunk too large")?;
-    let mut raw = Vec::with_capacity(raw_len);
-    decoded
-        .take(chunk.raw_size.saturating_add(1))
-        .read_to_end(&mut raw)?;
-    ensure!(
-        raw.len() == raw_len,
-        "Prime chunk raw size mismatch at pack {} offset {}",
-        chunk.pack_id,
-        chunk.pack_offset
-    );
-    let mut hash = PrimeHasher::new(hash_method)?;
-    hash.update(&raw);
-    ensure!(
-        hash.finish() == chunk.hash,
-        "Prime chunk content hash mismatch"
-    );
-    stats.raw_bytes_decoded = stats.raw_bytes_decoded.saturating_add(chunk.raw_size);
-    stats.unique_chunks_decoded += 1;
-    Ok(raw)
+enum Segment {
+    Cached(Cursor<std::sync::Arc<[u8]>>),
+    Large(Box<VerifyingReader<Box<dyn Read>>>),
 }
-
-fn store_chunk_blocks(
-    db: &Connection,
-    raw: &[u8],
-    path: &str,
-    cfg: Options,
-) -> Result<Vec<(Key, u32)>> {
-    let mut blocks = Vec::new();
-    for part in raw.chunks(BLOCK) {
-        let key = store::digest(DATA, part);
-        if !store::exists(db, &key)? {
-            let mca = Path::new(path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"));
-            store::insert(db, key, DATA, part.len(), Frame::encode(part, mca, cfg)?)?;
-        }
-        blocks.push((key, part.len().try_into()?));
-    }
-    Ok(blocks)
+struct PackStream<'a> {
+    prime: PrimeSource<'a>,
+    chunks: std::vec::IntoIter<Chunk>,
+    active: Option<Segment>,
+    cache: &'a mut ChunkCache,
+    stats: &'a mut ReadStats,
 }
-
-fn import_chunked_blob(
-    db: &Connection,
-    prime: PrimeSource<'_>,
-    blob: &Blob,
-    path: &str,
-    cfg: Options,
-    stats: &mut ReadStats,
-) -> Result<Key> {
-    let blob_id: i64 = prime
-        .db
-        .query_row("SELECT id FROM blob WHERE hash=?", [&blob.hash], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .context("chunked Prime blob row disappeared")?;
-    let chunks = chunks_for_blob(prime.db, blob_id)?;
-    ensure!(
-        !chunks.is_empty() || blob.raw_size == 0,
-        "Prime chunked blob has no chunks"
-    );
-    let mut offset = 0u64;
-    let mut blob_hash = PrimeHasher::new(prime.hash_method)?;
-    let mut data_blocks = Vec::new();
-
-    for chunk in &chunks {
-        ensure!(
-            chunk.offset == offset,
-            "Prime blob chunk offsets are not contiguous"
-        );
-        let blocks = if let Some(blocks) = cached_chunk_blocks(db, prime.name, chunk)? {
-            stats.chunk_cache_hits += 1;
-            blocks
-        } else {
-            let raw = decode_prime_chunk(prime.root, prime.hash_method, chunk, stats)?;
-            let blocks = store_chunk_blocks(db, &raw, path, cfg)?;
-            let encoded = encode_cached_blocks(&blocks)?;
-            db.execute(
-                "INSERT INTO prime_import_chunks(source,hash,raw_size,blocks) VALUES(?,?,?,?)
-                 ON CONFLICT(source,hash) DO UPDATE SET raw_size=excluded.raw_size,blocks=excluded.blocks",
-                params![prime.name, chunk.hash, chunk.raw_size as i64, encoded],
-            )?;
-            blocks
-        };
-        let mut chunk_size = 0u64;
-        let mut chunk_hash = PrimeHasher::new(prime.hash_method)?;
-        for (key, part_size) in blocks {
-            let (kind, raw) = store::load(db, &key)?;
+impl<'a> PackStream<'a> {
+    fn new(
+        prime: PrimeSource<'a>,
+        blob: &Blob,
+        cache: &'a mut ChunkCache,
+        stats: &'a mut ReadStats,
+    ) -> Result<Self> {
+        let id = prime
+            .db
+            .query_row("SELECT id FROM blob WHERE hash=?", [&blob.hash], |r| {
+                r.get(0)
+            })?;
+        let chunks = chunks_for_blob(prime.db, id)?;
+        let mut offset = 0u64;
+        for c in &chunks {
             ensure!(
-                kind == DATA && raw.len() == part_size as usize,
-                "invalid cached Prime data block"
+                c.offset == offset
+                    && c.pack_id > 0
+                    && c.hash.len() == PrimeHasher::output_size(prime.hash_method)?,
+                "invalid Prime chunk binding"
             );
-            chunk_hash.update(&raw);
-            blob_hash.update(&raw);
-            chunk_size = chunk_size.saturating_add(u64::from(part_size));
-            data_blocks.push((key, part_size));
+            offset = offset
+                .checked_add(c.raw_size)
+                .context("Prime blob size overflow")?;
         }
-        ensure!(
-            chunk_size == chunk.raw_size,
-            "cached Prime chunk size mismatch"
-        );
-        ensure!(
-            chunk_hash.finish() == chunk.hash,
-            "cached Prime chunk content hash mismatch"
-        );
-        offset = offset
-            .checked_add(chunk.raw_size)
-            .context("Prime blob size overflow")?;
+        ensure!(offset == blob.raw_size, "Prime blob raw size mismatch");
+        Ok(Self {
+            prime,
+            chunks: chunks.into_iter(),
+            active: None,
+            cache,
+            stats,
+        })
     }
-    ensure!(offset == blob.raw_size, "Prime blob raw size mismatch");
-    ensure!(
-        blob_hash.finish() == blob.hash,
-        "Prime blob content hash mismatch"
-    );
-
-    if data_blocks.is_empty() {
-        let key = store::digest(DATA, &[]);
-        if !store::exists(db, &key)? {
-            store::insert(db, key, DATA, 0, Frame::encode(&[], false, cfg)?)?;
+    fn segment(&mut self, c: Chunk) -> Result<Segment> {
+        if let Some(bytes) = self.cache.data.get(&c.hash) {
+            ensure!(
+                bytes.len() as u64 == c.raw_size,
+                "cached Prime chunk size mismatch"
+            );
+            self.stats.chunk_cache_hits += 1;
+            return Ok(Segment::Cached(Cursor::new(bytes.clone())));
         }
-        data_blocks.push((key, 0));
+        let path = pack_path(self.prime.root, c.pack_id);
+        let mut pack =
+            File::open(&path).with_context(|| format!("Prime pack missing: {}", path.display()))?;
+        let end = c
+            .pack_offset
+            .checked_add(c.stored_size)
+            .context("Prime pack offset overflow")?;
+        ensure!(end <= pack.metadata()?.len(), "Prime chunk outside pack");
+        pack.seek(SeekFrom::Start(c.pack_offset))?;
+        let input = decompressor(&c.compression, pack.take(c.stored_size))?;
+        let mut reader =
+            VerifyingReader::new(input, self.prime.hash_method, c.hash.clone(), c.raw_size)?;
+        self.stats.source_storage_bytes_read += c.stored_size;
+        self.stats.raw_bytes_decoded += c.raw_size;
+        self.stats.unique_chunks_decoded += 1;
+        if c.raw_size > 1 << 20 {
+            return Ok(Segment::Large(Box::new(reader)));
+        }
+        let mut bytes = vec![0; c.raw_size as usize];
+        reader.read_exact(&mut bytes)?;
+        reader.finish()?;
+        let bytes: std::sync::Arc<[u8]> = bytes.into();
+        self.cache.insert(c.hash, bytes.clone());
+        Ok(Segment::Cached(Cursor::new(bytes)))
     }
-    if data_blocks.len() == 1 && blob.raw_size <= BLOCK as u64 {
-        return Ok(data_blocks[0].0);
+    fn next_bytes(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(active) = &mut self.active {
+                let n = match active {
+                    Segment::Cached(r) => r.read(buf)?,
+                    Segment::Large(r) => r.read(buf)?,
+                };
+                if n != 0 {
+                    return Ok(n);
+                }
+                if let Some(Segment::Large(r)) = self.active.take() {
+                    r.finish()?;
+                }
+            }
+            let Some(chunk) = self.chunks.next() else {
+                return Ok(0);
+            };
+            self.active = Some(self.segment(chunk)?);
+        }
     }
-    let mut builder = Builder::new(FILE, cfg);
-    for (key, _) in data_blocks {
-        builder.push(db, None, key)?;
+}
+impl Read for PackStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.next_bytes(buf)
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))
     }
-    builder.finish(db)
 }
 
 fn build_tree(
     db: &Connection,
-    prime: PrimeSource<'_>,
+    writer: &mut ImportWriter<'_>,
     files: BTreeMap<String, FileEntry>,
     cfg: Options,
     stats: &mut ReadStats,
@@ -870,6 +742,7 @@ fn build_tree(
     let mut directories = BTreeSet::from([String::new()]);
     let mut file_nodes = BTreeMap::new();
 
+    let mut pending = Vec::new();
     for (path, file) in &files {
         let parts = path_parts(path)?;
         for n in 1..parts.len() {
@@ -879,9 +752,26 @@ fn build_tree(
             directories.insert(path.clone());
         } else {
             let blob = file.blob.as_ref().context("regular file blob missing")?;
-            let node = import_blob(db, prime, blob, path, cfg, stats)
+            let node = writer
+                .file(blob, path, cfg, stats, &mut pending)
                 .with_context(|| format!("Prime file {path:?}"))?;
+            if !pending.is_empty() && pending.len() >= cfg.region_workers {
+                backup::flush_regions(db, &mut pending, cfg)?;
+            }
             file_nodes.insert(path.clone(), node);
+        }
+    }
+    backup::flush_regions(db, &mut pending, cfg)?;
+    // Advance bases only once the entire version is encoded; deletion and rollback are atomic.
+    db.execute("DELETE FROM hints", [])?;
+    for (path, node) in &file_nodes {
+        let native: PathBuf = Path::new(path).components().collect();
+        if native
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mca"))
+        {
+            db.prepare_cached("INSERT INTO hints(path,root) VALUES(?,?)")?
+                .execute(params![native.to_str(), node])?;
         }
     }
     for path in file_nodes.keys() {
@@ -1002,6 +892,9 @@ where
         .exists([])?;
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
 
+    db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
+    let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
+    let mut chunks = ChunkCache::default();
     for (index, version) in backups.into_iter().enumerate() {
         let PrimeVersion {
             id: source_id,
@@ -1055,11 +948,15 @@ where
         let mut stats = ReadStats::default();
         let (root, file_count, directory_count, logical_bytes) = build_tree(
             &tx,
-            PrimeSource {
-                db: &source_db,
-                root: &source_root,
-                name: &source,
-                hash_method: &hash_method,
+            &mut ImportWriter {
+                db: &tx,
+                prime: PrimeSource {
+                    db: &source_db,
+                    root: &source_root,
+                    hash_method: &hash_method,
+                },
+                version: format_version,
+                chunks: &mut chunks,
             },
             files,
             cfg.fit(expected_size),
@@ -1103,6 +1000,7 @@ where
 mod tests {
     use super::*;
     use crate::{restore, store};
+    use std::fs;
     use std::io::Write;
 
     struct Fixture {
@@ -1458,7 +1356,7 @@ mod tests {
             1
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM prime_import_chunks", [], |row| row
+            db.query_row("SELECT count(*) FROM temp.pb_files", [], |row| row
                 .get::<_, i64>(0))?,
             2
         );

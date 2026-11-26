@@ -123,6 +123,95 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             conn.commit()
         return db
 
+    @unittest.skipUnless(os.environ.get("ANVIL_VAULT_EXE"), "set ANVIL_VAULT_EXE for CLI integration")
+    def test_large_packed_region_matches_native_after_resume(self):
+        import gzip
+        import random
+        from check_prime_layout import tree_digest
+
+        exe = Path(os.environ["ANVIL_VAULT_EXE"]).resolve()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "prime"
+            db = self.make_db(source)
+            # A compressible filler enables the same whole-region memory tier as a real world.
+            filler_size = 274 << 20
+            filler = root / "padding"
+            with filler.open("wb") as handle:
+                handle.truncate(filler_size)
+            with filler.open("rb") as handle:
+                filler_hash = hashlib.file_digest(handle, "sha256").digest()
+                blob_path = source / "blobs" / filler_hash.hex()[:2] / filler_hash.hex()
+                blob_path.parent.mkdir(exist_ok=True)
+                handle.seek(0)
+                with gzip.open(blob_path, "wb", compresslevel=1) as compressed:
+                    shutil.copyfileobj(handle, compressed)
+            compressed_size = blob_path.stat().st_size
+            header = bytearray(8192)
+            header[0:4] = (513).to_bytes(4, "big")  # first chunk at sector 2
+            first = bytes(header) + bytes.fromhex("0000000603") + b"chunk" + random.Random(17).randbytes(1300000)
+            revisions = [first, first[:-1] + bytes([first[-1] ^ 1])]
+            pack_paths = []
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("INSERT INTO blob VALUES(10,1,?,'gzip',?,?)", (filler_hash, filler_size, compressed_size))
+                conn.execute("INSERT INTO file VALUES(1,'world/filler',1,33188,NULL,10,1,?,'gzip',?,?)",
+                             (filler_hash, filler_size, compressed_size))
+                for i, raw in enumerate(revisions):
+                    bid = 20 + i
+                    digest = hashlib.sha256(raw).digest()
+                    conn.execute("INSERT INTO blob VALUES(?,2,?,'plain',?,?)", (bid,digest,len(raw),len(raw)))
+                    conn.execute("INSERT INTO file VALUES(?,'world/r.0.0.mca',?,33188,NULL,?,2,?,'plain',?,?)",
+                                 (1 if i == 0 else 3, 1 if i == 0 else 2,bid,digest,len(raw),len(raw)))
+                    conn.execute("INSERT INTO blob_chunk_group_binding VALUES(?,0,?)", (bid,bid))
+                    conn.execute("INSERT INTO chunk_group VALUES(?)", (bid,))
+                    offset = 0
+                    for j, part in enumerate((raw[:1100003], raw[1100003:])):
+                        cid = 100 + i * 2 + j
+                        key = hashlib.sha256(f"PBPK_{cid}".encode()).hexdigest()
+                        pack = source / "packs" / key[:2] / key
+                        pack.parent.mkdir(exist_ok=True)
+                        pack.write_bytes(part)
+                        pack_paths.append(pack)
+                        conn.execute("INSERT INTO chunk VALUES(?,?,'plain',?,?,?,0)",
+                                     (cid,hashlib.sha256(part).digest(),len(part),len(part),cid))
+                        conn.execute("INSERT INTO chunk_group_chunk_binding VALUES(?,?,?)", (bid,offset,cid))
+                        offset += len(part)
+                conn.execute("UPDATE backup SET file_count=file_count+2,file_raw_size_sum=file_raw_size_sum+?", (filler_size+len(first),))
+                conn.commit()
+
+            def run(*args, ok=True):
+                return subprocess.run([exe, *args], check=ok, capture_output=True, text=True)
+
+            imported, native = root / "imported", root / "native"
+            run("init", imported)
+            run("init", native)
+            # Fail on the second version after its large segment, then resume without redoing v1.
+            original = pack_paths[-1].read_bytes()
+            pack_paths[-1].write_bytes(bytes(len(original)))
+            command = ("prime-import-db", imported, source, fingerprint_database(db))
+            self.assertNotEqual(run(*command, ok=False).returncode, 0)
+            pack_paths[-1].write_bytes(original)
+            self.assertIn('"status":"resumed"', run(*command).stdout)
+            for i, raw in enumerate(revisions):
+                folder = root / str(i)
+                world = folder / "world"
+                world.mkdir(parents=True)
+                os.link(filler, world / "filler")
+                (world / "r.0.0.mca").write_bytes(raw)
+                (world / "a.txt").write_bytes([b"alpha", b"bravo"][i])
+                (world / "b.bin").write_bytes([b"chunk-onechunk-two", b"chunk-onechunk-three"][i])
+                run("backup", native, folder)
+                with tempfile.TemporaryDirectory(dir=root) as out:
+                    restored = Path(out) / "worlds"
+                    run("restore", imported, str(i + 1), restored)
+                    self.assertEqual(tree_digest(folder), tree_digest(restored))
+            def encoded(repo):
+                with closing(sqlite3.connect(repo / "vault.db")) as conn:
+                    self.assertGreater(conn.execute("SELECT count(*) FROM frames WHERE codec IN (11,12)").fetchone()[0], 0)
+                    return list(conn.execute("SELECT key,seal FROM objects JOIN frames USING(id) ORDER BY key"))
+            self.assertEqual(encoded(imported), encoded(native))
+            run("verify", imported)
+
     def test_enumerates_all_ids_in_ascending_order_and_reads_only(self):
         with tempfile.TemporaryDirectory() as temp:
             db = self.make_db(Path(temp))

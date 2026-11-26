@@ -3,7 +3,7 @@
 
 import argparse
 import csv
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -325,17 +325,6 @@ def write_reports(report: dict[str, object], paths: tuple[Path, Path]) -> None:
     atomic_write_text(csv_path, buffer.getvalue())
 
 
-def run_vault(exe: Path, *args: object) -> str:
-    result = subprocess.run(
-        [str(exe), *(str(arg) for arg in args)],
-        check=True,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    return result.stdout.strip()
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     bundled_vault = (
@@ -360,7 +349,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
+def main(observer=None) -> int:
     started = time.perf_counter()
     args = parse_args()
     exe = args.vault.expanduser().resolve()
@@ -424,6 +413,10 @@ def main() -> int:
         row.pop("error", None)
         report_rows[backup_id] = row
 
+    def observe(child, phase):
+        return nullcontext() if observer is None else observer(child, phase, run, paths[0])
+
+    run["phase"] = "import"
     failed = True
 
     def save_partial_report() -> None:
@@ -451,74 +444,75 @@ def main() -> int:
             errors="replace",
             bufsize=1,
         )
-        if process.stdout is None:
-            raise RuntimeError("could not read direct-import progress")
-        try:
-            for line in process.stdout:
-                output_tail.append(line)
-                if len(output_tail) > 100:
-                    del output_tail[: len(output_tail) - 100]
-                if sum(map(len, output_tail)) > 128 << 10:
-                    output_tail = output_tail[-50:]
-                if line.startswith("ANVIL_PRIME\t"):
-                    try:
-                        event = json.loads(line.split("\t", 1)[1])
-                    except json.JSONDecodeError as exc:
-                        raise RuntimeError(f"invalid direct-import progress event: {exc}") from exc
-                    backup_id = int(event["source_id"])
-                    row = report_rows[backup_id]
-                    row.update(
-                        {
-                            "snapshot_id": event.get("snapshot_id"),
-                            "status": event["status"],
-                        }
-                    )
-                    if event["status"] == "imported":
-                        seconds = round(float(event["processing_seconds"]), 6)
-                        logical_bytes = int(event["logical_bytes"])
-                        storage_bytes = int(event["source_storage_bytes_read"])
+        with observe(process, "import"):
+            if process.stdout is None:
+                raise RuntimeError("could not read direct-import progress")
+            try:
+                for line in process.stdout:
+                    output_tail.append(line)
+                    if len(output_tail) > 100:
+                        del output_tail[: len(output_tail) - 100]
+                    if sum(map(len, output_tail)) > 128 << 10:
+                        output_tail = output_tail[-50:]
+                    if line.startswith("ANVIL_PRIME\t"):
+                        try:
+                            event = json.loads(line.split("\t", 1)[1])
+                        except json.JSONDecodeError as exc:
+                            raise RuntimeError(f"invalid direct-import progress event: {exc}") from exc
+                        backup_id = int(event["source_id"])
+                        row = report_rows[backup_id]
                         row.update(
                             {
-                                "file_count": event["file_count"],
-                                "directory_count_including_root": event[
-                                    "directory_count_including_root"
-                                ],
-                                "logical_bytes": logical_bytes,
-                                "direct_import_seconds": seconds,
-                                "source_storage_bytes_read": storage_bytes,
-                                "raw_bytes_decoded": event["raw_bytes_decoded"],
-                                "blob_cache_hits": event["blob_cache_hits"],
-                                "chunk_cache_hits": event["chunk_cache_hits"],
-                                "unique_blobs_decoded": event["unique_blobs_decoded"],
-                                "unique_chunks_decoded": event["unique_chunks_decoded"],
-                                "direct_import_mib_per_second": mib_per_second(
-                                    logical_bytes, seconds
-                                ),
-                                "prime_storage_read_mib_per_second": mib_per_second(
-                                    storage_bytes, seconds
-                                ),
-                                "processing_seconds": seconds,
+                                "snapshot_id": event.get("snapshot_id"),
+                                "status": event["status"],
                             }
                         )
-                        run["imported_this_run"] += 1
-                        print(
-                            f"[{event['index']}/{event['total']}] Imported Prime #{backup_id} "
-                            f"-> snapshot {event['snapshot_id']}",
-                            flush=True,
-                        )
-                    else:
-                        run["resumed_this_run"] += 1
-                        print(
-                            f"[{event['index']}/{event['total']}] Prime #{backup_id} "
-                            f"already maps to snapshot {event['snapshot_id']}",
-                            flush=True,
-                        )
-                    save_partial_report()
-                elif line.strip():
-                    print(line.rstrip(), flush=True)
-        finally:
-            process.stdout.close()
-        return_code = process.wait()
+                        if event["status"] == "imported":
+                            seconds = round(float(event["processing_seconds"]), 6)
+                            logical_bytes = int(event["logical_bytes"])
+                            storage_bytes = int(event["source_storage_bytes_read"])
+                            row.update(
+                                {
+                                    "file_count": event["file_count"],
+                                    "directory_count_including_root": event[
+                                        "directory_count_including_root"
+                                    ],
+                                    "logical_bytes": logical_bytes,
+                                    "direct_import_seconds": seconds,
+                                    "source_storage_bytes_read": storage_bytes,
+                                    "raw_bytes_decoded": event["raw_bytes_decoded"],
+                                    "blob_cache_hits": event["blob_cache_hits"],
+                                    "chunk_cache_hits": event["chunk_cache_hits"],
+                                    "unique_blobs_decoded": event["unique_blobs_decoded"],
+                                    "unique_chunks_decoded": event["unique_chunks_decoded"],
+                                    "direct_import_mib_per_second": mib_per_second(
+                                        logical_bytes, seconds
+                                    ),
+                                    "prime_storage_read_mib_per_second": mib_per_second(
+                                        storage_bytes, seconds
+                                    ),
+                                    "processing_seconds": seconds,
+                                }
+                            )
+                            run["imported_this_run"] += 1
+                            print(
+                                f"[{event['index']}/{event['total']}] Imported Prime #{backup_id} "
+                                f"-> snapshot {event['snapshot_id']}",
+                                flush=True,
+                            )
+                        else:
+                            run["resumed_this_run"] += 1
+                            print(
+                                f"[{event['index']}/{event['total']}] Prime #{backup_id} "
+                                f"already maps to snapshot {event['snapshot_id']}",
+                                flush=True,
+                            )
+                        save_partial_report()
+                    elif line.strip():
+                        print(line.rstrip(), flush=True)
+            finally:
+                process.stdout.close()
+            return_code = process.wait()
         run["direct_import_seconds"] = round(time.perf_counter() - import_started, 6)
         if return_code:
             details = "".join(output_tail).strip()
@@ -532,16 +526,30 @@ def main() -> int:
                 f"direct Prime Backup database import failed (exit {return_code}):\n{details}"
             )
 
+        run["phase"] = "source_fingerprint"
+        save_partial_report()
+        print("All snapshots committed. Checking Prime database fingerprint...", flush=True)
         ensure_database_stamp(source_db, initial_stamp)
         if fingerprint_database(source_db) != initial_fingerprint:
             raise ValueError("Prime Backup source database changed during import")
         verification_started = time.perf_counter()
-        verification = run_vault(exe, "verify", repo)
+        run["phase"] = "verify"
+        save_partial_report()
+        print("Starting full Vault verification...", flush=True)
+        with subprocess.Popen(
+            [str(exe), "verify", str(repo)], stdout=subprocess.PIPE, text=True,
+            env={**os.environ, "ANVIL_VERIFY_PROGRESS": "1"},
+        ) as verifier, observe(verifier, "verify"):
+            output, _ = verifier.communicate()
+            if verifier.returncode:
+                raise RuntimeError(f"Vault verification failed (exit {verifier.returncode})")
+            verification = output.strip()
         run["verification_seconds"] = round(
             time.perf_counter() - verification_started, 6
         )
         run["verification"] = verification
         run["success"] = True
+        run["phase"] = "done"
         failed = False
         print(
             f"Done: {run['imported_this_run']} imported, "
@@ -569,9 +577,13 @@ def main() -> int:
             print(f"Could not save import report: {exc}", file=sys.stderr)
 
 
-if __name__ == "__main__":
+def cli(observer=None):
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(observer))
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.CalledProcessError) as exc:
         print(f"Prime Backup import failed: {exc}", file=sys.stderr)
         raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    cli()

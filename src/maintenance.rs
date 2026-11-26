@@ -249,8 +249,98 @@ pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
     Ok(count)
 }
 
+struct VerifyLane {
+    db: Connection,
+    decoder: store::AuditDecoder,
+    batch: Vec<(i64, Key, bool)>,
+}
+
+impl VerifyLane {
+    fn decode_batch(&mut self) -> Result<Vec<(i64, Key)>> {
+        let mut edges = Vec::new();
+        for (id, key, needed) in self.batch.drain(..) {
+            let (kind, _, dep) = self
+                .decoder
+                .load(&self.db, key, needed)
+                .with_context(|| format!("object {id}"))?;
+            ensure!(kind == DATA, "invalid data object {id}");
+            if let Some(parent) = dep {
+                edges.push((id, parent));
+            }
+        }
+        Ok(edges)
+    }
+}
+
+fn count_delta(tx: &Connection, id: i64, base: Key) -> Result<()> {
+    ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND id<? AND kind=0)")?.execute(params![base,id])?==1,"invalid delta base");
+    Ok(())
+}
+
+fn flush_verify(tx: &Connection, lanes: &mut [VerifyLane]) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let jobs: Vec<_> = lanes
+            .iter_mut()
+            .filter(|lane| !lane.batch.is_empty())
+            .map(|lane| scope.spawn(move || lane.decode_batch()))
+            .collect();
+        for job in jobs {
+            for (id, base) in job
+                .join()
+                .map_err(|_| anyhow::anyhow!("verification worker stopped"))??
+            {
+                count_delta(tx, id, base)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_lanes(tx: &Connection, budget: usize) -> Result<Vec<VerifyLane>> {
+    let Some(path) = tx.path().filter(|p| !p.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let n = match std::env::var("ANVIL_VERIFY_WORKERS") {
+        Ok(value) => {
+            let n: usize = value.parse().context("invalid ANVIL_VERIFY_WORKERS")?;
+            ensure!((1..=8).contains(&n), "ANVIL_VERIFY_WORKERS must be 1..8");
+            n
+        }
+        Err(_) => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4),
+    };
+    if n == 1 {
+        return Ok(Vec::new());
+    }
+    // The coordinator has already read from the main database inside its transaction.
+    // DELETE journaling keeps its shared read lock until all worker reads have finished.
+    ensure!(
+        tx.query_one("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? == "delete",
+        "unsupported verify journal mode"
+    );
+    let mut workers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cell_size_check=ON;
+                          PRAGMA cache_size=-2048; PRAGMA mmap_size=0; BEGIN",
+        )?;
+        workers.push(VerifyLane {
+            db,
+            decoder: store::AuditDecoder::new(budget / n),
+            batch: Vec::new(),
+        });
+    }
+    Ok(workers)
+}
+
 fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u64)> {
+    let progress = payloads && std::env::var_os("ANVIL_VERIFY_PROGRESS").is_some();
     if payloads {
+        if progress {
+            eprintln!("Verify: SQLite integrity and foreign keys");
+        }
         let integrity: String = tx.query_one("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(integrity == "ok", "SQLite integrity: {integrity}");
         ensure!(
@@ -262,12 +352,30 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
     if payloads {
         plan_region_reads(tx, false)?;
     }
-    let mut decoder = store::AuditDecoder::new(cache_bytes);
+    let mut lanes = if payloads {
+        verify_lanes(tx, cache_bytes)?
+    } else {
+        Vec::new()
+    };
+    let total: u64 = if progress {
+        tx.query_one("SELECT count(*) FROM objects", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    let mut tick = std::time::Instant::now();
+    if progress {
+        eprintln!(
+            "Verify: checking {total} objects, {} decoding worker(s)",
+            lanes.len().max(1)
+        );
+    }
+    let mut queued = 0;
+    let mut decoder = store::AuditDecoder::new(if lanes.is_empty() { cache_bytes } else { 0 });
     let mut objects = 0;
     let mut versions = 0;
     {
         let query = if payloads {
-            "SELECT o.id,o.key,o.kind,coalesce(f.needed,0) FROM objects o
+            "SELECT o.id,o.key,o.kind,coalesce(f.needed,0),coalesce(f.head,o.id) FROM objects o
              LEFT JOIN verify_family f ON f.id=o.id ORDER BY coalesce(f.head,o.id),o.id"
         } else {
             "SELECT id,key,kind,0 FROM objects ORDER BY id"
@@ -278,6 +386,25 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
             let id: i64 = r.get(0)?;
             let key: Key = r.get(1)?;
             let declared: u8 = r.get(2)?;
+            objects += 1;
+            if progress && tick.elapsed().as_secs() >= 5 {
+                eprintln!(
+                    "Verify: {} of {total} objects checked",
+                    objects - 1 - queued
+                );
+                tick = std::time::Instant::now();
+            }
+            if declared == DATA && !lanes.is_empty() {
+                let group: i64 = r.get(4)?;
+                let lane = group.rem_euclid(lanes.len() as i64) as usize;
+                lanes[lane].batch.push((id, key, r.get(3)?));
+                queued += 1;
+                if queued >= 256 {
+                    flush_verify(tx, &mut lanes)?;
+                    queued = 0;
+                }
+                continue;
+            }
             let (kind, bytes, dependency) = if !payloads && declared == DATA {
                 let (k, _, f) = store::stored(tx, &key)?;
                 (k, std::sync::Arc::new(Vec::new()), f.base()?)
@@ -288,7 +415,7 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
             };
             if kind == DATA {
                 if let Some(base) = dependency {
-                    ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND id<? AND kind=0)")?.execute(params![base,id])?==1,"invalid delta base");
+                    count_delta(tx, id, base)?;
                 }
             } else {
                 tree::children(&bytes, kind, |_, child| {
@@ -298,8 +425,8 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
                     Ok(())
                 })?;
             }
-            objects += 1;
         }
+        flush_verify(tx, &mut lanes)?;
     }
     snapshots(tx, 1, i64::MAX, |_, _, root| {
         ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND kind IN (?,?))")?.execute(params![root,DIR,DIR_INDEX])?==1,"invalid snapshot root");
@@ -315,6 +442,13 @@ fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u6
     if payloads {
         tx.execute_batch("DROP TABLE verify_family")?;
         if crate::metrics::enabled() {
+            for lane in &lanes {
+                decoder.hits += lane.decoder.hits;
+                decoder.missed_parents += lane.decoder.missed_parents;
+                decoder.saved_layers += lane.decoder.saved_layers;
+                decoder.saved_payload += lane.decoder.saved_payload;
+                decoder.peak_used += lane.decoder.peak_used;
+            }
             eprintln!(
                 "verify_cache_hits={} misses={} avoided_layers={} avoided_payload_bytes={} cache_peak_bytes={}",
                 decoder.hits,
