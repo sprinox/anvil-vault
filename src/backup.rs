@@ -38,7 +38,14 @@ fn stamp(m: &Metadata) -> Result<i64> {
     };
     Ok(ns.try_into()?)
 }
-fn scan(db: &Connection, root: &Path, rel: &Path, parent: i64, depth: usize) -> Result<u64> {
+fn scan(
+    db: &Connection,
+    root: &Path,
+    rel: &Path,
+    parent: i64,
+    depth: usize,
+    live_world: bool,
+) -> Result<u64> {
     ensure!(depth <= 128, "directory nesting exceeds 128");
     let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if depth != 0 {
@@ -62,26 +69,52 @@ fn scan(db: &Connection, root: &Path, rel: &Path, parent: i64, depth: usize) -> 
     let mut size = 0u64;
     for ent in fs::read_dir(path)? {
         let ent = ent?;
+        if live_world && depth == 0 && ent.file_name() == "session.lock" {
+            continue;
+        }
         size = size
-            .checked_add(scan(db, root, &rel.join(ent.file_name()), id, depth + 1)?)
+            .checked_add(scan(
+                db,
+                root,
+                &rel.join(ent.file_name()),
+                id,
+                depth + 1,
+                live_world,
+            )?)
             .context("source too large")?;
     }
     Ok(size)
 }
 fn file(
     db: &Connection,
+    mut src: File,
     path: &Path,
     rel: &str,
     size: u64,
     mtime: i64,
     cfg: Options,
 ) -> Result<Key> {
-    let mut src = File::open(path)?;
     let meta = src.metadata()?;
     ensure!(
         meta.is_file() && meta.len() == size && stamp(&meta)? == mtime,
         "source changed"
     );
+    let key = blocks(db, &mut src, path, rel, size, cfg)?;
+    ensure!(
+        stamp(&src.metadata()?)? == mtime,
+        "source changed during backup"
+    );
+    Ok(key)
+}
+
+fn blocks(
+    db: &Connection,
+    mut src: impl Read,
+    path: &Path,
+    rel: &str,
+    size: u64,
+    cfg: Options,
+) -> Result<Key> {
     let is_mca = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("mca"));
@@ -95,9 +128,11 @@ fn file(
         for _ in 0..cfg.workers {
             let n = remaining.min(BLOCK as u64) as usize;
             let mut raw = vec![0; n];
+            let timing = crate::metrics::time(&crate::metrics::SOURCE_READ_HASH_US);
             src.read_exact(&mut raw)?;
             remaining -= n as u64;
             let key = store::digest(DATA, &raw);
+            drop(timing);
             let new = !store::exists(db, &key)?;
             let base = if new && is_mca && cfg.mode != crate::codec::CompressionMode::Store {
                 if !hints_ready {
@@ -117,7 +152,9 @@ fn file(
                     .prepare_cached("SELECT key FROM prior WHERE pos=?")?
                     .query_row([pos], |r| r.get(0))
                     .optional()?;
-                old.map(|old| store::anchor(db, &old)).transpose()?
+                old.map(|old| store::anchor(db, &old))
+                    .transpose()?
+                    .flatten()
             } else {
                 None
             };
@@ -171,17 +208,107 @@ fn file(
         }
     }
     let mut extra = [0];
-    ensure!(
-        src.read(&mut extra)? == 0 && stamp(&src.metadata()?)? == mtime,
-        "source changed during backup"
-    );
+    ensure!(src.read(&mut extra)? == 0, "source changed during backup");
     if let Some(key) = lone {
         Ok(key)
     } else {
         pages.finish(db)
     }
 }
+struct RegionJob {
+    key: Key,
+    raw: Vec<u8>,
+    base: Option<(Key, store::DecodeJob)>,
+}
+
+fn flush_regions(db: &Connection, jobs: &mut Vec<RegionJob>, cfg: Options) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let mut pending = Vec::new();
+        for RegionJob { key, raw, base } in jobs.drain(..) {
+            let n = raw.len();
+            pending.push((
+                key,
+                n,
+                scope.spawn(move || -> Result<Frame> {
+                    let base = base
+                        .map(|(k, j)| {
+                            let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
+                            j.decode().map(|(_, bytes, _)| (k, bytes))
+                        })
+                        .transpose()?;
+                    Frame::region(&raw, cfg, base)
+                }),
+            ));
+        }
+        for (key, n, thread) in pending {
+            let frame = thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("region encoder stopped"))??;
+            store::insert(db, key, DATA, n, frame)?;
+        }
+        Ok(())
+    })
+}
+
+fn try_region(
+    db: &Connection,
+    input: (&Path, File),
+    rel: &str,
+    size: u64,
+    mtime: i64,
+    pending: &mut Vec<RegionJob>,
+    cfg: Options,
+) -> Result<Key> {
+    let (path, mut src) = input;
+    let meta = src.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() == size && stamp(&meta)? == mtime,
+        "source changed: {}",
+        path.display()
+    );
+    let mut raw = vec![0; size as usize];
+    let timing = crate::metrics::time(&crate::metrics::SOURCE_READ_HASH_US);
+    src.read_exact(&mut raw)?;
+    ensure!(
+        src.read(&mut [0])? == 0 && stamp(&src.metadata()?)? == mtime,
+        "region changed during backup: {}",
+        path.display()
+    );
+    let key = store::digest(DATA, &raw);
+    drop(timing);
+    if store::exists(db, &key)? || pending.iter().any(|j| j.key == key) {
+        return Ok(key);
+    }
+    if !crate::region::valid(&raw) {
+        crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
+        let key = blocks(db, raw.as_slice(), path, rel, size, cfg)?;
+        ensure!(
+            stamp(&src.metadata()?)? == mtime,
+            "source changed during backup"
+        );
+        return Ok(key);
+    }
+    let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=? AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([rel], |r| r.get(0)).optional()?;
+    let base = prior
+        .map(|k| store::DecodeJob::read_for_extension(db, k).map(|job| job.map(|j| (k, j))))
+        .transpose()?
+        .flatten();
+    pending.push(RegionJob { key, raw, base });
+    Ok(key)
+}
+
 pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result<i64> {
+    tracked(db, repo, src, cfg, None, None, false)
+}
+pub fn tracked(
+    db: &mut Connection,
+    repo: &Path,
+    src: &Path,
+    cfg: Options,
+    mut tracker: Option<&mut crate::tracking::Tracker>,
+    request: Option<&str>,
+    live_world: bool,
+) -> Result<i64> {
     ensure!(metadata(src)?.is_dir(), "source must be a directory");
     let src = src.canonicalize()?;
     let repo = repo.canonicalize()?;
@@ -190,20 +317,64 @@ pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result
         "source and repository must be disjoint"
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(t) = tracker.as_deref_mut() {
+        t.begin(&tx, &src)?;
+    }
     tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
-    let bytes = scan(&tx, &src, Path::new(""), 0, 0)?;
+    let bytes = {
+        let _t = crate::metrics::time(&crate::metrics::SCAN_US);
+        scan(&tx, &src, Path::new(""), 0, 0, live_world)?
+    };
     let cfg = cfg.fit(bytes);
+    let version: i32 = tx.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     {
+        let mut pending = Vec::new();
         let mut files = tx.prepare("SELECT id,rel,size,mtime FROM scan WHERE dir=0 ORDER BY id")?;
         let mut rows = files.query([])?;
         while let Some(r) = rows.next()? {
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
-            let key = file(&tx, &path, &rel, r.get(2)?, r.get(3)?, cfg)
-                .with_context(|| path.display().to_string())?;
+            let (size, mtime) = (r.get(2)?, r.get(3)?);
+            let eligible = version == 2
+                && cfg.region_workers > 0
+                && cfg.mca
+                && cfg.mode != crate::codec::CompressionMode::Store
+                && (8192..=crate::region::MAX_REGION as u64).contains(&size)
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mca"));
+            let (src_file, proof) = match tracker.as_deref().and_then(|t| t.probe(&path)) {
+                Some((f, revision)) => (f, Some(revision)),
+                None => (
+                    File::open(&path).with_context(|| path.display().to_string())?,
+                    None,
+                ),
+            };
+            if let Some(t) = tracker.as_deref_mut()
+                && let Some(key) = t.hit(&rel, proof, size, eligible)
+            {
+                ensure!(store::exists(&tx, &key)?, "tracked object missing");
+                tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
+                    .execute(params![key, r.get::<_, i64>(0)?])?;
+                continue;
+            }
+            crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
+            let key = if eligible {
+                try_region(&tx, (&path, src_file), &rel, size, mtime, &mut pending, cfg)?
+            } else {
+                file(&tx, src_file, &path, &rel, size, mtime, cfg)
+                    .with_context(|| path.display().to_string())?
+            };
+            if let Some(t) = tracker.as_deref_mut() {
+                t.remember(rel, proof, key, eligible);
+            }
+            if !pending.is_empty() && pending.len() >= cfg.region_workers {
+                flush_regions(&tx, &mut pending, cfg)?;
+            }
             tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
                 .execute(params![key, r.get::<_, i64>(0)?])?;
         }
+        flush_regions(&tx, &mut pending, cfg)?;
     }
     {
         let mut dirs = tx.prepare("SELECT id,rel,mtime FROM scan WHERE dir=1 ORDER BY id DESC")?;
@@ -230,9 +401,22 @@ pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result
         }
     }
     let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
+    if cfg.strict {
+        crate::maintenance::strict_root(&tx, root, (bytes / 8).min(64 << 20) as usize)?;
+    }
+    if let Some(t) = tracker.as_deref_mut() {
+        t.validate(&src)?;
+    }
     let id = store::publish(&tx, root)?;
-    tx.execute_batch("DELETE FROM hints; INSERT INTO hints SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DROP TABLE temp.scan; DROP TABLE temp.prior;")?;
+    if let Some(req) = request {
+        store::receipt(&tx, req, &id.to_string())?;
+    }
+    tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE scan; DROP TABLE prior;")?;
+    let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
     tx.commit()?;
+    if let Some(t) = tracker {
+        t.committed(id, root);
+    }
     Ok(id)
 }
 pub fn absent(p: &Path) -> Result<()> {

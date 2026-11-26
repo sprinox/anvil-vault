@@ -24,9 +24,17 @@ pub fn snapshots(
     Ok(())
 }
 pub fn delete(db: &mut Connection, lo: i64, hi: i64) -> Result<usize> {
+    delete_request(db, lo, hi, None)
+}
+pub fn delete_request(
+    db: &mut Connection,
+    lo: i64,
+    hi: i64,
+    request: Option<&str>,
+) -> Result<usize> {
     ensure!(lo > 0 && hi >= lo, "invalid inclusive range");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    snapshots(&tx, lo, hi, |_, _, _| Ok(()))?;
+    audit(&tx, false, 0)?;
     tx.execute_batch("CREATE TEMP TABLE removed(root BLOB PRIMARY KEY, n INTEGER) WITHOUT ROWID;")?;
     tx.execute("INSERT INTO removed SELECT root,count(*) FROM snapshots WHERE id BETWEEN ? AND ? GROUP BY root",[lo,hi])?;
     let count = tx.execute("DELETE FROM snapshots WHERE id BETWEEN ? AND ?", [lo, hi])?;
@@ -46,10 +54,10 @@ pub fn delete(db: &mut Connection, lo: i64, hi: i64) -> Result<usize> {
             .optional()?;
         let Some((id, key, kind)) = item else { break };
         if kind == DATA {
-            let is_delta = tx
-                .prepare_cached("SELECT 1 FROM frames WHERE id=? AND codec=8")?
-                .exists([id])?;
-            if is_delta {
+            let tag = tx
+                .prepare_cached("SELECT codec FROM frames WHERE id=?")?
+                .query_row([id], |r| r.get(0))?;
+            if crate::codec::Frame::delta_tag(tag) {
                 let (_, _, frame) = store::stored(&tx, &key)?;
                 store::adjust(&tx, &frame.base()?.context("missing base")?, -1)?;
             }
@@ -60,41 +68,197 @@ pub fn delete(db: &mut Connection, lo: i64, hi: i64) -> Result<usize> {
         tx.prepare_cached("DELETE FROM objects WHERE id=?")?
             .execute([id])?;
     }
+    if let Some(req) = request {
+        store::receipt(&tx, req, &count.to_string())?;
+    }
     tx.commit()?;
     Ok(count)
 }
 pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
-    let integrity: String = tx.query_one("PRAGMA integrity_check", [], |r| r.get(0))?;
-    ensure!(integrity == "ok", "SQLite integrity: {integrity}");
+    let result = audit(&tx, true, 64 << 20)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn edge(db: &Connection, id: i64, kind: u8, child: Key) -> Result<i64> {
+    let (cid, ck): (i64, u8) = db
+        .prepare_cached("SELECT id,kind FROM objects WHERE key=?")?
+        .query_row([child], |r| Ok((r.get(0)?, r.get(1)?)))?;
     ensure!(
-        !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
-        "broken foreign key"
+        cid < id
+            && if kind == DATA {
+                ck == DATA
+            } else {
+                tree::legal_edge(kind, ck)
+            },
+        "invalid object graph"
     );
+    Ok(cid)
+}
+
+/// Group region chains for cache locality. Untrusted prefixes may influence order only:
+/// callers LEFT JOIN this plan, so even an unknown or corrupt frame is still verified.
+fn plan_region_reads(db: &Connection, reachable_only: bool) -> Result<()> {
+    db.execute_batch("CREATE TEMP TABLE verify_family(id INTEGER PRIMARY KEY, head INTEGER NOT NULL, needed INTEGER NOT NULL)")?;
+    let scope = if reachable_only {
+        "verify_data"
+    } else {
+        "objects"
+    };
+    let mut links = db.prepare(&format!(
+        "SELECT s.id,p.id FROM {scope} s CROSS JOIN frames f ON f.id=s.id
+         JOIN objects p ON p.key=substr(f.data,1,32) AND p.id<s.id
+         WHERE f.codec IN (11,12) ORDER BY s.id"
+    ))?;
+    let mut mark_parent = db.prepare(
+        "INSERT INTO verify_family VALUES(?1,?1,1) ON CONFLICT(id) DO UPDATE SET needed=1",
+    )?;
+    let mut group_child =
+        db.prepare("INSERT INTO verify_family SELECT ?1,head,0 FROM verify_family WHERE id=?2")?;
+    let mut rows = links.query([])?;
+    while let Some(r) = rows.next()? {
+        let (child, parent): (i64, i64) = (r.get(0)?, r.get(1)?);
+        // Parents precede children on disk; their first independent ancestor is already known.
+        mark_parent.execute([parent])?;
+        group_child.execute([child, parent])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn read_plan_groups_interleaved_chains_without_expanding_scope() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE objects(id INTEGER PRIMARY KEY,key BLOB UNIQUE); CREATE TABLE frames(id INTEGER PRIMARY KEY,codec INTEGER,data BLOB); CREATE TABLE verify_data(id INTEGER PRIMARY KEY); INSERT INTO verify_data VALUES(1),(3),(5)")?;
+    for (id, parent) in [(1u8, 0), (2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (7, 99)] {
+        db.execute("INSERT INTO objects VALUES(?,?)", params![id, [id; 32]])?;
+        db.execute(
+            "INSERT INTO frames VALUES(?,?,?)",
+            params![id, if parent == 0 { 9 } else { 11 }, [parent as u8; 32]],
+        )?;
+    }
+    for (reachable, expected) in [(false, vec![1, 3, 5, 2, 4, 6, 7]), (true, vec![1, 3, 5])] {
+        plan_region_reads(&db, reachable)?;
+        let scope = if reachable { "verify_data" } else { "objects" };
+        let mut stmt = db.prepare(&format!("SELECT s.id FROM {scope} s LEFT JOIN verify_family f USING(id) ORDER BY coalesce(f.head,s.id),s.id"))?;
+        let order = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(order, expected);
+        let planned: usize =
+            db.query_one("SELECT count(*) FROM verify_family", [], |r| r.get(0))?;
+        assert_eq!(planned, if reachable { 3 } else { 6 });
+        db.execute_batch("DROP TABLE verify_family")?;
+    }
+    Ok(())
+}
+
+/// Pending keys live on disk. Descending insertion order means all parents are
+/// visited before their children, including when a subtree has multiple owners.
+pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
+    let _timer = crate::metrics::time(&crate::metrics::STRICT_VERIFY_US);
+    db.execute_batch("CREATE TEMP TABLE pending_verify(id INTEGER PRIMARY KEY); CREATE TEMP TABLE verify_data(id INTEGER PRIMARY KEY)")?;
+    ensure!(
+        db.execute(
+            "INSERT INTO pending_verify SELECT id FROM objects WHERE key=? AND kind IN (3,4)",
+            [root]
+        )? == 1,
+        "invalid snapshot root"
+    );
+    let mut decoder = store::AuditDecoder::new(budget);
+    let mut count = 0;
+    loop {
+        let row: Option<(i64, Key, u8)> = db
+            .prepare_cached(
+                "SELECT id,key,kind FROM objects WHERE id=(SELECT max(id) FROM pending_verify)",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((id, key, kind)) = row else { break };
+        db.prepare_cached("DELETE FROM pending_verify WHERE id=?")?
+            .execute([id])?;
+        if kind != DATA {
+            let (_, raw, _) = decoder.load(db, key, false)?;
+            tree::children(&raw, kind, |_, child| {
+                let cid = edge(db, id, kind, child)?;
+                db.prepare_cached("INSERT OR IGNORE INTO pending_verify VALUES(?)")?
+                    .execute([cid])?;
+                Ok(())
+            })?;
+        } else {
+            db.prepare_cached("INSERT OR IGNORE INTO verify_data(id) VALUES(?)")?
+                .execute([id])?;
+            let parent:Option<Key>=db.prepare_cached("SELECT CASE WHEN codec IN (8,11,12) THEN substr(data,1,32) END FROM frames WHERE id=?")?.query_row([id],|r|r.get(0))?;
+            if let Some(k) = parent {
+                let cid = edge(db, id, DATA, k)?;
+                db.prepare_cached("INSERT OR IGNORE INTO pending_verify VALUES(?)")?
+                    .execute([cid])?;
+            }
+        }
+        count += 1;
+    }
+    plan_region_reads(db, true)?;
+    {
+        let mut stmt = db.prepare(
+            "SELECT o.key,coalesce(f.needed,0) FROM verify_data d JOIN objects o USING(id)
+             LEFT JOIN verify_family f ON f.id=d.id ORDER BY coalesce(f.head,d.id),d.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            decoder.load(db, r.get(0)?, r.get(1)?)?;
+        }
+    }
+    db.execute_batch(
+        "DROP TABLE pending_verify; DROP TABLE verify_data; DROP TABLE verify_family",
+    )?;
+    Ok(count)
+}
+
+fn audit(tx: &Connection, payloads: bool, cache_bytes: usize) -> Result<(u64, u64)> {
+    if payloads {
+        let integrity: String = tx.query_one("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "SQLite integrity: {integrity}");
+        ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "broken foreign key"
+        );
+    }
     tx.execute_batch("CREATE TEMP TABLE tally(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);INSERT INTO tally SELECT id,0 FROM objects;")?;
+    if payloads {
+        plan_region_reads(tx, false)?;
+    }
+    let mut decoder = store::AuditDecoder::new(cache_bytes);
     let mut objects = 0;
     let mut versions = 0;
     {
-        let mut all = tx.prepare("SELECT id,key FROM objects ORDER BY id")?;
+        let query = if payloads {
+            "SELECT o.id,o.key,o.kind,coalesce(f.needed,0) FROM objects o
+             LEFT JOIN verify_family f ON f.id=o.id ORDER BY coalesce(f.head,o.id),o.id"
+        } else {
+            "SELECT id,key,kind,0 FROM objects ORDER BY id"
+        };
+        let mut all = tx.prepare(query)?;
         let mut rows = all.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             let key: Key = r.get(1)?;
-            let (kind, bytes, dependency) =
-                store::load_with_dependency(&tx, &key).with_context(|| format!("object {id}"))?;
+            let declared: u8 = r.get(2)?;
+            let (kind, bytes, dependency) = if !payloads && declared == DATA {
+                let (k, _, f) = store::stored(tx, &key)?;
+                (k, std::sync::Arc::new(Vec::new()), f.base()?)
+            } else {
+                decoder
+                    .load(tx, key, r.get(3)?)
+                    .with_context(|| format!("object {id}"))?
+            };
             if kind == DATA {
                 if let Some(base) = dependency {
                     ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND id<? AND kind=0)")?.execute(params![base,id])?==1,"invalid delta base");
                 }
             } else {
                 tree::children(&bytes, kind, |_, child| {
-                    let (cid, ck): (i64, u8) = tx
-                        .prepare_cached("SELECT id,kind FROM objects WHERE key=?")?
-                        .query_row([child], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    ensure!(
-                        cid < id && tree::legal_edge(kind, ck),
-                        "invalid object graph"
-                    );
+                    let cid = edge(tx, id, kind, child)?;
                     tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=?")?
                         .execute([cid])?;
                     Ok(())
@@ -103,7 +267,7 @@ pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
             objects += 1;
         }
     }
-    snapshots(&tx, 1, i64::MAX, |_, _, root| {
+    snapshots(tx, 1, i64::MAX, |_, _, root| {
         ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND kind IN (?,?))")?.execute(params![root,DIR,DIR_INDEX])?==1,"invalid snapshot root");
         versions += 1;
         Ok(())
@@ -114,6 +278,18 @@ pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
         "reference count mismatch"
     );
     tx.execute_batch("DROP TABLE tally")?;
-    tx.commit()?;
+    if payloads {
+        tx.execute_batch("DROP TABLE verify_family")?;
+        if crate::metrics::enabled() {
+            eprintln!(
+                "verify_cache_hits={} misses={} avoided_layers={} avoided_payload_bytes={} cache_peak_bytes={}",
+                decoder.hits,
+                decoder.missed_parents,
+                decoder.saved_layers,
+                decoder.saved_payload,
+                decoder.peak_used
+            );
+        }
+    }
     Ok((versions, objects))
 }

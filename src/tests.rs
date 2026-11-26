@@ -166,3 +166,234 @@ fn anchors_survive_deleted_snapshots_and_full_disk() -> Result<()> {
     assert_eq!(fs::read(out.join("r.mca"))?, original);
     Ok(())
 }
+
+fn sample_region(rev: u8) -> Result<Vec<u8>> {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let mut data = vec![0; 4 * 4096];
+    let sector = 2 + usize::from(rev % 2);
+    data[..4].copy_from_slice(&(((sector as u32) << 8) | 1).to_be_bytes());
+    data[4096] = rev;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    encoder.write_all(&vec![55; 4000])?;
+    encoder.write_all(&[rev])?;
+    let payload = encoder.finish()?;
+    let p = sector * 4096;
+    data[p..p + 4].copy_from_slice(&(1 + payload.len() as u32).to_be_bytes());
+    data[p + 4] = 2;
+    data[p + 5..p + 5 + payload.len()].copy_from_slice(&payload);
+    data[p + 4000] = rev;
+    Ok(data)
+}
+
+#[test]
+fn region_chains_roll_over_and_survive_gc() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let mut previous = None;
+    for rev in 0..=(store::MAX_REGION_DELTAS as u8 + 2) {
+        let tx = db.transaction()?;
+        let raw = sample_region(rev)?;
+        let key = store::digest(tree::DATA, &raw);
+        let mut cfg = Options::default();
+        if rev % 2 == 1 {
+            cfg.mode = CompressionMode::Lzma2;
+        }
+        let base = previous
+            .map(|k| -> Result<_> {
+                let job = store::DecodeJob::read(&tx, k)?;
+                Ok(if job.can_extend() {
+                    Some((k, job.decode()?.1))
+                } else {
+                    None
+                })
+            })
+            .transpose()?
+            .flatten();
+        let frame = Frame::region(&raw, cfg, base)?;
+        assert_eq!(
+            frame.base()?.is_none(),
+            rev == 0 || rev as usize == store::MAX_REGION_DELTAS + 1
+        );
+        store::insert(&tx, key, tree::DATA, raw.len(), frame)?;
+        let mut root = tree::Builder::new(tree::DIR, cfg);
+        root.push(&tx, Some("sample.mca"), key)?;
+        store::publish(&tx, root.finish(&tx)?)?;
+        tx.commit()?;
+        previous = Some(key);
+    }
+    let last = store::MAX_REGION_DELTAS as i64 + 3;
+    {
+        let tx = db.transaction()?;
+        let root = store::snapshot(&tx, 2)?;
+        assert_eq!(maintenance::strict_root(&tx, root, 64 << 20)?, 3);
+        let base = store::digest(tree::DATA, &sample_region(0)?);
+        let tip = store::digest(tree::DATA, &sample_region(1)?);
+        let mut cache = store::AuditDecoder::new(1 << 20);
+        cache.load(&tx, base, true)?;
+        assert_eq!(*cache.load(&tx, tip, false)?.1, sample_region(1)?);
+        assert_eq!(cache.saved_layers, 1);
+        assert!((sample_region(0)?.len()..=1 << 20).contains(&cache.peak_used));
+        tx.execute(
+            "UPDATE frames SET seal=zeroblob(32) WHERE id=(SELECT id FROM objects WHERE key=?)",
+            [base],
+        )?;
+        assert!(maintenance::strict_root(&tx, root, 64 << 20).is_err());
+        tx.rollback()?;
+    }
+    maintenance::delete(&mut db, 1, 1)?;
+    maintenance::delete(&mut db, 3, last - 1)?;
+    assert_eq!(maintenance::verify(&mut db)?.0, 2);
+    for id in [2, last] {
+        let out = tmp.path().join(id.to_string());
+        restore::run(&mut db, &repo, id, &out)?;
+        assert_eq!(
+            fs::read(out.join("sample.mca"))?,
+            sample_region((id - 1) as u8)?
+        );
+    }
+    maintenance::delete(&mut db, 2, last)?;
+    assert_eq!(maintenance::verify(&mut db)?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn strict_refuses_unreadable_reuse_without_publishing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let world = temp.path().join("world");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&world)?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let strict = Options {
+        strict: true,
+        ..Options::default()
+    };
+    for name in ["a", "b"] {
+        fs::write(world.join(name), b"same bytes")?;
+    }
+    let first = backup::run(&mut db, &repo, &world, strict)?;
+    let root = store::snapshot(&db, first)?;
+    let key = store::digest(tree::DATA, b"same bytes");
+    {
+        let tx = db.transaction()?;
+        assert_eq!(maintenance::strict_root(&tx, root, 0)?, 2);
+        tx.commit()?;
+    }
+    for victim in [root, key] {
+        let id: i64 = db.query_one("SELECT id FROM objects WHERE key=?", [victim], |r| r.get(0))?;
+        let original_seal: store::Key =
+            db.query_one("SELECT seal FROM frames WHERE id=?", [id], |r| r.get(0))?;
+        db.execute("UPDATE frames SET seal=zeroblob(32) WHERE id=?", [id])?;
+        assert!(backup::run(&mut db, &repo, &world, strict).is_err());
+        assert!(store::snapshot(&db, first + 1).is_err());
+        if victim == key {
+            db.execute("DELETE FROM frames WHERE id=?", [id])?;
+            assert!(backup::run(&mut db, &repo, &world, strict).is_err());
+            // An unrelated healthy root can still be strictly backed up.
+            fs::remove_file(world.join("a"))?;
+            fs::remove_file(world.join("b"))?;
+            assert_eq!(backup::run(&mut db, &repo, &world, strict)?, first + 1);
+            maintenance::verify(&mut db).expect_err("history still contains the missing frame");
+        } else {
+            db.execute(
+                "UPDATE frames SET seal=? WHERE id=?",
+                rusqlite::params![original_seal, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_rolls_back_low_shared_count() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let world = temp.path().join("world");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&world)?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    fs::write(world.join("a"), b"shared")?;
+    fs::write(world.join("b"), b"shared")?;
+    for n in 1..=3 {
+        fs::write(world.join("version"), [n])?;
+        backup::run(&mut db, &repo, &world, Options::default())?;
+    }
+    let key = store::digest(tree::DATA, b"shared");
+    let refs: i64 = db.query_one("SELECT refs FROM objects WHERE key=?", [key], |r| r.get(0))?;
+    assert_eq!(refs, 6);
+    db.execute("UPDATE objects SET refs=2 WHERE key=?", [key])?;
+    for (lo, hi) in [(1, 1), (1, 2)] {
+        let err = maintenance::delete(&mut db, lo, hi).unwrap_err();
+        assert!(err.to_string().contains("reference count mismatch"));
+    }
+    drop(db);
+    let mut db = store::open(&repo)?;
+    for n in 1..=3 {
+        let out = temp.path().join(n.to_string());
+        restore::run(&mut db, &repo, n, &out)?;
+        assert_eq!(fs::read(out.join("a"))?, b"shared");
+        assert_eq!(fs::read(out.join("b"))?, b"shared");
+        assert_eq!(fs::read(out.join("version"))?, [n as u8]);
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_checks_decoded_bytes_even_when_the_frame_seal_matches() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let world = tmp.path().join("world");
+    fs::create_dir(&world)?;
+    fs::write(world.join("data"), b"good")?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let key = store::digest(tree::DATA, b"good");
+    let cfg = Options {
+        strict: true,
+        ..Options::default()
+    };
+    let tx = db.transaction()?;
+    // Simulate a previously mis-encoded object: its stored bytes authenticate but hash to another key.
+    store::insert(&tx, key, tree::DATA, 4, Frame::encode(b"oops", false, cfg)?)?;
+    let mut dir = tree::Builder::new(tree::DIR, cfg);
+    dir.push(&tx, Some("data"), key)?;
+    store::publish(&tx, dir.finish(&tx)?)?;
+    tx.commit()?;
+    store::stored(&db, &key)?;
+    let error = backup::run(&mut db, &repo, &world, cfg).unwrap_err();
+    assert!(format!("{error:#}").contains("object checksum mismatch"));
+    assert!(store::snapshot(&db, 2).is_err());
+    assert!(maintenance::verify(&mut db).is_err());
+    Ok(())
+}
+
+#[test]
+fn unchanged_size_and_timestamp_do_not_mask_changed_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let world = tmp.path().join("world");
+    fs::create_dir(&world)?;
+    let file = world.join("data");
+    fs::write(&file, b"old")?;
+    let stamp = file.metadata()?.modified()?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let old = backup::run(&mut db, &repo, &world, Options::default())?;
+    fs::write(&file, b"new")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)?
+        .set_modified(stamp)?;
+    assert_eq!(file.metadata()?.modified()?, stamp);
+    let new = backup::run(&mut db, &repo, &world, Options::default())?;
+    assert_ne!(store::snapshot(&db, old)?, store::snapshot(&db, new)?);
+    for (id, expected) in [(old, b"old"), (new, b"new")] {
+        let out = tmp.path().join(id.to_string());
+        restore::run(&mut db, &repo, id, &out)?;
+        assert_eq!(fs::read(out.join("data"))?, expected);
+    }
+    Ok(())
+}

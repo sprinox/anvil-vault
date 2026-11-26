@@ -1,0 +1,463 @@
+mod peer;
+mod queue;
+use crate::{
+    backup,
+    codec::Options,
+    maintenance, restore, store,
+    tracking::{Changes, Tracker},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension};
+use std::{
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+fn singleton(repo: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(repo.join("service.lock"))?;
+    f.try_lock()
+        .context("service already running or lock unavailable")?;
+    Ok(f)
+}
+fn setting(db: &Connection, k: &str) -> Result<String> {
+    Ok(db.query_row("SELECT v FROM settings WHERE k=?", [k], |r| r.get(0))?)
+}
+fn read_receipt(db: &Connection, request: &str) -> Result<Option<String>> {
+    if !db
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='service_receipts'",
+        )?
+        .exists([])?
+    {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT result FROM service_receipts WHERE request=?",
+            [request],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+fn reconcile(q: &Connection, repo: &Path, instance: &str) -> Result<()> {
+    let _lock = store::job_lock(repo, false)?;
+    let db = store::open(repo)?;
+    let mut st = q.prepare("SELECT req,op FROM jobs WHERE state='running'")?;
+    let jobs = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, op) in jobs {
+        let record = read_receipt(&db, &format!("{instance}:{id}"))?;
+        if let Some(r) = record {
+            queue::finish(q, &id, "done", &r)?;
+        } else if op.starts_with("rollback ") {
+            // serve checks the switch fence first. Java keeps the server stopped.
+            queue::finish(
+                q,
+                &id,
+                "queued",
+                "retry before switch; reuse committed protection",
+            )?;
+        } else if op.starts_with("backup") || op.starts_with("delete") {
+            queue::finish(q, &id, "failed", "interrupted before repository commit")?;
+        } else {
+            queue::finish(
+                q,
+                &id,
+                "uncertain",
+                "interrupted; inspect output before issuing a new request",
+            )?;
+        }
+    }
+    Ok(())
+}
+struct Service {
+    repo: PathBuf,
+    world: PathBuf,
+    instance: String,
+    allow_rollback: bool,
+    tracker: Tracker,
+    changes: Option<Changes>,
+    epoch: u64,
+}
+impl Service {
+    fn output(&self, tag: &str, id: &str) -> PathBuf {
+        self.world
+            .with_file_name(format!(".anvil-{tag}-{}-{id}", self.instance))
+    }
+    fn run(&mut self, q: &Connection, id: &str, command: &str) -> Result<String> {
+        let args: Vec<_> = command.split(' ').collect();
+        let op = args[0];
+        if op == "watch" {
+            return Ok(format!(
+                "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={}",
+                self.tracker.mode(),
+                self.changes.is_some(),
+                self.epoch,
+                self.tracker.live(),
+                self.tracker.read_bytes,
+                self.tracker.reused_bytes,
+                self.tracker.reused_files
+            ));
+        }
+        if op == "stop" {
+            return Ok("drained".into());
+        }
+        let writes = op.starts_with("backup")
+            || op.starts_with("delete")
+            || matches!(op, "compact" | "rollback");
+        let _lock = store::job_lock(&self.repo, writes)?;
+        let mut db = store::open(&self.repo)?;
+        let request = format!("{}:{id}", self.instance);
+        match args.as_slice() {
+            [op] if op.starts_with("backup") => {
+                ensure!(
+                    self.world.canonicalize()? == self.world,
+                    "world path replaced by link"
+                );
+                let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
+                cfg.strict = op.ends_with("strict");
+                if op.contains("full") {
+                    self.tracker.reset();
+                }
+                match backup::tracked(
+                    &mut db,
+                    &self.repo,
+                    &self.world,
+                    cfg,
+                    Some(&mut self.tracker),
+                    Some(&request),
+                    true,
+                ) {
+                    Ok(n) => Ok(n.to_string()),
+                    Err(e) => {
+                        self.tracker.reset();
+                        Err(e)
+                    }
+                }
+            }
+            ["list", cursor] => {
+                let mut s = db.prepare(
+                    "SELECT id,created,root,seal FROM snapshots WHERE id>? ORDER BY id LIMIT 256",
+                )?;
+                let mut rows = s.query([cursor.parse::<i64>()?])?;
+                let mut lines = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let (id, ts) = (r.get(0)?, r.get(1)?);
+                    store::checked_snapshot(id, ts, r.get(2)?, r.get(3)?)?;
+                    lines.push(format!("{id}\t{ts}"));
+                }
+                Ok(lines.join("\n"))
+            }
+            ["verify"] => {
+                let (s, o) = maintenance::verify(&mut db)?;
+                Ok(format!("snapshots={s} objects={o}"))
+            }
+            ["compact"] => {
+                db.execute_batch("VACUUM")?;
+                Ok("compacted".into())
+            }
+            ["delete", n] | ["delete-range", n, _] => {
+                let lo = queue::number(n)?;
+                let hi = args
+                    .get(2)
+                    .map(|v| queue::number(v))
+                    .transpose()?
+                    .unwrap_or(lo);
+                let n = maintenance::delete_request(&mut db, lo, hi, Some(&request))?;
+                self.tracker.reset();
+                Ok(n.to_string())
+            }
+            ["restore" | "restore-durable", n] => {
+                let out = self.output("out", id);
+                restore::restore(
+                    &mut db,
+                    &self.repo,
+                    queue::number(n)?,
+                    &out,
+                    op == "restore-durable",
+                )?;
+                Ok(out.display().to_string())
+            }
+            ["rollback", n] => {
+                ensure!(
+                    self.allow_rollback,
+                    "rollback disabled; start with --allow-rollback only with a managed launcher"
+                );
+                self.tracker.reset();
+                ensure!(
+                    self.world.canonicalize()? == self.world,
+                    "world path replaced"
+                );
+                let target = queue::number(n)?;
+                store::snapshot(&db, target)?;
+                let guard_key = format!("{request}:protection");
+                let protection = if let Some(existing) = read_receipt(&db, &guard_key)? {
+                    let guard = queue::number(&existing)?;
+                    let root = store::snapshot(&db, guard)
+                        .context("protection snapshot no longer exists")?;
+                    maintenance::strict_root(&db, root, 0)?;
+                    guard
+                } else {
+                    let mut cfg =
+                        Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
+                    cfg.strict = true;
+                    backup::tracked(
+                        &mut db,
+                        &self.repo,
+                        &self.world,
+                        cfg,
+                        None,
+                        Some(&guard_key),
+                        false,
+                    )
+                    .context("cannot commit strict protection snapshot; world untouched")?
+                };
+                let receipt = format!("target={target} protection={protection}");
+                // Visible even if the process dies between renames. Running is not a restart grant.
+                queue::finish(q, id, "running", &receipt)?;
+                #[cfg(test)]
+                tests::checkpoint("after-protection");
+                let stage = self.output("stage", id);
+                let old = self.output("old", id);
+                self.changes = None;
+                let result = (|| -> Result<()> {
+                    restore::restore(&mut db, &self.repo, target, &stage, true)?;
+                    backup::absent(&old)?;
+                    ensure!(
+                        self.world.canonicalize()? == self.world && stage.canonicalize()? == stage,
+                        "world or staged directory replaced"
+                    );
+                    let parent = self.world.parent().context("world parent")?;
+                    // Do not guess which name survived an interruption. Both trees are retained.
+                    peer::intent(q, id)?;
+                    restore::rename_new(&self.world, &old)?;
+                    restore::sync_directory(parent)?;
+                    #[cfg(test)]
+                    tests::checkpoint("between-renames");
+                    restore::rename_new(&stage, &self.world)?;
+                    restore::sync_directory(parent)
+                })();
+                self.changes = Changes::open(&self.world);
+                result.with_context(|| receipt.clone())?;
+                Ok(receipt)
+            }
+            _ => bail!("invalid persisted operation"),
+        }
+    }
+}
+fn resolve(repo: &Path, id: &str) -> Result<()> {
+    queue::valid_id(id)?;
+    let _owner = singleton(repo)?;
+    let mut db = queue::open(repo, false)?;
+    ensure!(
+        peer::fence(&db)?.as_deref() == Some(id),
+        "no matching switch intent"
+    );
+    let world = PathBuf::from(setting(&db, "world")?);
+    ensure!(
+        world.is_dir() && world.canonicalize()? == world,
+        "restore the desired real world directory first"
+    );
+    restore::sync_directory(world.parent().context("world parent")?)?;
+    let tx = db.transaction()?;
+    ensure!(tx.execute("UPDATE jobs SET state='uncertain',result=result || '; operator selected world; verify before retry' WHERE req=?", [id])? == 1, "missing rollback job");
+    peer::clear(&tx, id)?;
+    tx.commit()?;
+    println!("AV1\t{id}\tresolved\toperator-confirmed world");
+    Ok(())
+}
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn detach_caller_pipes() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+    // A caller using ProcessBuilder/capture_output must see EOF when `start` exits.
+    // Its inherited pipe ends are distinct from the child's explicit readiness pipe.
+    for h in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if unsafe { GetFileType(h) } == FILE_TYPE_PIPE
+            && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+fn start(repo: &Path, args: &[OsString]) -> Result<()> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(repo.join("service.log"))?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("serve")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        detach_caller_pipes()?;
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().context("startup pipe")?).read_line(&mut ready)?;
+    if !ready.starts_with("AV1\t-\tready\t") {
+        let exit = child.wait()?;
+        bail!(
+            "server startup failed ({exit}); see {}",
+            repo.join("service.log").display()
+        );
+    }
+    print!("{ready}");
+    Ok(())
+}
+pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
+    let repo = repo.canonicalize()?;
+    if cmd == "start" {
+        return start(&repo, args);
+    }
+    let text = args
+        .iter()
+        .map(|x| x.to_str().context("expected UTF-8 argument"))
+        .collect::<Result<Vec<_>>>()?;
+    if cmd == "ctl" {
+        return match text.as_slice() {
+            ["resolve-rollback", id] => resolve(&repo, id),
+            [x, ..] if x.starts_with("world-") => {
+                peer::control(&mut queue::open(&repo, false)?, &text)
+            }
+            ["health"] => {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(repo.join("service.lock"))?;
+                let state = match f.try_lock() {
+                    Ok(()) => "offline",
+                    Err(std::fs::TryLockError::WouldBlock) => "online",
+                    Err(e) => return Err(e.into()),
+                };
+                println!(
+                    "AV1\t-\t{state}\trollback_fence={}",
+                    peer::fence(&queue::open(&repo, false)?)?
+                        .as_deref()
+                        .unwrap_or("-")
+                );
+                Ok(())
+            }
+            _ => queue::control(&mut queue::open(&repo, false)?, &text),
+        };
+    }
+    ensure!(
+        matches!(text.as_slice(), [_] | [_, "--allow-rollback"]),
+        "serve REPO WORLD [--allow-rollback]"
+    );
+    let _owner = singleton(&repo)?;
+    backup::absent(&repo.join("rollback.pending")).context(
+        "legacy pending rollback; resolve with the originating version before upgrading",
+    )?;
+    queue::check_legacy(&repo)?;
+    let mut q = queue::open(&repo, true)?;
+    if let Some(id) = peer::fence(&q)? {
+        bail!("interrupted rollback {id}; inspect retained worlds, then ctl resolve-rollback {id}");
+    }
+    let world = Path::new(text[0]).canonicalize()?;
+    ensure!(
+        world.is_dir()
+            && world.parent().is_some()
+            && !world.starts_with(&repo)
+            && !repo.starts_with(&world),
+        "invalid world or overlapping repository"
+    );
+    store::open(&repo)?;
+    q.execute(
+        "INSERT OR IGNORE INTO settings VALUES('world',?)",
+        [world.to_str().context("non-UTF8 world")?],
+    )?;
+    ensure!(
+        Path::new(&setting(&q, "world")?) == world,
+        "queue bound to a different world"
+    );
+    let instance = setting(&q, "instance")?;
+    reconcile(&q, &repo, &instance)?;
+    q.execute("INSERT OR REPLACE INTO settings VALUES('accepting',CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE op='stop' AND state='queued') THEN '0' ELSE '1' END)",[])?;
+    let mut s = Service {
+        changes: Changes::open(&world),
+        repo,
+        world,
+        instance,
+        allow_rollback: text.len() == 2,
+        tracker: Tracker::default(),
+        epoch: 0,
+    };
+    println!("AV1\t-\tready\t{}", std::process::id());
+    std::io::stdout().flush()?;
+    loop {
+        if let Some(ch) = &s.changes {
+            match ch.poll() {
+                Ok(true) => s.epoch = s.epoch.saturating_add(1),
+                Ok(false) => (),
+                Err(_) => s.changes = None,
+            }
+        }
+        if let Some((id, op)) = queue::claim(&mut q)? {
+            match s.run(&q, &id, &op) {
+                Ok(result) => {
+                    #[cfg(test)]
+                    tests::checkpoint("before-job-result");
+                    let tx = q.transaction()?;
+                    queue::finish(&tx, &id, "done", &result)?;
+                    if op.starts_with("rollback ") {
+                        peer::clear(&tx, &id)?;
+                    }
+                    tx.commit()?;
+                }
+                Err(e) => {
+                    if peer::fence(&q)?.is_some() {
+                        queue::finish(&q, &id, "uncertain", &format!("{e:#}"))?;
+                        return Err(e.context("rollback fenced; no reload permission issued"));
+                    }
+                    let state = if op.starts_with("restore") && s.output("out", &id).try_exists()? {
+                        "uncertain"
+                    } else {
+                        "failed"
+                    };
+                    queue::finish(&q, &id, state, &format!("{e:#}"))?;
+                }
+            }
+            if op == "stop" {
+                break;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(75));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

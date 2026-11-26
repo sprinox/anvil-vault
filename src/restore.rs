@@ -8,8 +8,32 @@ use rusqlite::Connection;
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+fn flush_regions(pending: &mut Vec<(PathBuf, store::DecodeJob)>, written: &mut u64) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
+        for (dest, job) in pending.drain(..) {
+            workers.push((dest, scope.spawn(move || job.decode())));
+        }
+        // Keep writes sequential even when the codecs finish out of order.
+        for (dest, w) in workers {
+            let (_, bytes, _) = w
+                .join()
+                .map_err(|_| anyhow::anyhow!("region decoder stopped"))?
+                .with_context(|| dest.display().to_string())?;
+            let mut file = File::create_new(dest)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            *written += bytes.len() as u64;
+        }
+        Ok(())
+    })
+}
 
 fn write_file(
     db: &Connection,
@@ -71,8 +95,22 @@ fn directory(
 ) -> Result<()> {
     ensure!(depth <= 128 && page_depth < 20, "directory too deep");
     ensure!(matches!(kind, DIR | DIR_INDEX), "expected directory");
+    let mut pending = Vec::new();
     tree::children(page, kind, |name, key| {
-        let (child, bytes) = store::load(db, &key)?;
+        let job = store::DecodeJob::read(db, key)?;
+        if let Some(name) = name
+            && job.is_region()
+            && *written >= 256 << 20
+        {
+            pending.push((path.join(name), job));
+            let workers = (1 + *written / (256 << 20)).min(4) as usize;
+            if pending.len() >= workers {
+                flush_regions(&mut pending, written)?;
+            }
+            return Ok(());
+        }
+        flush_regions(&mut pending, written)?;
+        let (child, bytes, _) = job.decode()?;
         ensure!(tree::legal_edge(kind, child), "invalid directory edge");
         if let Some(name) = name {
             let dest = path.join(name);
@@ -93,9 +131,48 @@ fn directory(
         } else {
             directory(db, path, child, &bytes, depth, page_depth + 1, written)
         }
-    })
+    })?;
+    flush_regions(&mut pending, written)
 }
 pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> {
+    restore(db, repo, id, out, false)
+}
+
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS permits opening directories. FlushFileBuffers needs write access.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(0x02000000)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let handle = File::open(path);
+    handle
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("cannot sync directory {}", path.display()))
+}
+
+fn sync_tree(path: &Path) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())?
+                .sync_all()
+                .with_context(|| format!("cannot sync restored file {}", entry.path().display()))?;
+        }
+    }
+    sync_directory(path)
+}
+
+pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: bool) -> Result<()> {
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -107,6 +184,9 @@ pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> 
         "restore outside the repository"
     );
     absent(&out)?;
+    if durable {
+        sync_directory(&parent)?;
+    }
     let tx = db.transaction()?;
     let root: Key = store::snapshot(&tx, id)?;
     let (kind, page) = store::load(&tx, &root)?;
@@ -115,18 +195,61 @@ pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> 
         .tempdir_in(&parent)?;
     directory(&tx, tmp.path(), kind, &page, 0, 0, &mut 0)?;
     tx.commit()?;
+    if durable {
+        sync_tree(tmp.path())?;
+    }
     absent(&out)?;
     // The staging tree and destination share a filesystem. Nothing at the destination is opened for writing.
+    rename_new(tmp.path(), &out)?;
+    let _ = tmp.keep();
+    if durable {
+        sync_directory(&parent).context("restore was published; final parent sync failed")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn rename_new(from: &Path, to: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     rustix::fs::renameat_with(
         rustix::fs::CWD,
-        tmp.path(),
+        from,
         rustix::fs::CWD,
-        &out,
+        to,
         rustix::fs::RenameFlags::NOREPLACE,
     )?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fs::rename(tmp.path(), &out)?;
-    let _ = tmp.keep();
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| -> Result<Vec<u16>> {
+            let mut name: Vec<_> = p.as_os_str().encode_wide().collect();
+            ensure!(!name.contains(&0), "NUL in rename path");
+            name.push(0);
+            Ok(name)
+        };
+        let (from, to) = (wide(from)?, wide(to)?);
+        // Unlike std::fs::rename, never set MOVEFILE_REPLACE_EXISTING. A competing
+        // destination appearing after the initial check must survive untouched.
+        #[allow(unsafe_code)]
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    fs::rename(from, to)?;
+    Ok(())
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+#[test]
+fn publishing_never_replaces_an_existing_destination() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("stage");
+    let b = tmp.path().join("live");
+    fs::write(&a, b"new")?;
+    fs::write(&b, b"old")?;
+    assert!(rename_new(&a, &b).is_err());
+    assert_eq!(fs::read(a)?, b"new");
+    assert_eq!(fs::read(b)?, b"old");
     Ok(())
 }

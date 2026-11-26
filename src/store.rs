@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
+    collections::VecDeque,
     fs,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,7 +15,9 @@ pub type Key = [u8; 32];
 const APP_ID: i32 = 0x41564c54;
 const DB: &str = "vault.db";
 pub const DEFAULT_CONFIG: &str =
-    "# Anvil Vault v1\ncompression=zstd\npreprocess=exact-zlib\nworkers=4\n";
+    "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=4\n";
+pub const MAX_REGION_DELTAS: usize = 12;
+const MAX_PARENT_BYTES: usize = 32 << 20;
 const SCHEMA:&str="
  CREATE TABLE objects(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE CHECK(length(key)=32), refs INTEGER NOT NULL CHECK(refs>=0), kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 4)) STRICT;
  CREATE TABLE hints(path TEXT PRIMARY KEY, root BLOB NOT NULL) WITHOUT ROWID;
@@ -28,7 +31,7 @@ pub fn init(path: &Path) -> Result<()> {
     settings(&db)?;
     let tx = db.transaction()?;
     tx.pragma_update(None, "application_id", APP_ID)?;
-    tx.pragma_update(None, "user_version", 1)?;
+    tx.pragma_update(None, "user_version", 2)?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()?;
     Ok(())
@@ -44,12 +47,35 @@ pub fn open(root: &Path) -> Result<Connection> {
     let app: i32 = db.query_one("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == APP_ID && version == 1,
+        app == APP_ID && matches!(version, 1 | 2),
         "unsupported repository format"
     );
     let journal: String = db.query_one("PRAGMA journal_mode", [], |r| r.get(0))?;
     ensure!(journal == "delete", "unexpected journal mode");
     Ok(db)
+}
+
+/// A separate, permanent inode: do not lock the database file or unlink a live lock.
+pub fn job_lock(root: &Path, writer: bool) -> Result<fs::File> {
+    ensure!(root.join(DB).is_file(), "repository database not found");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("vault.lock"))?;
+    let result = if writer {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("repository busy: conflicting job; no work started")
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 pub fn digest(kind: u8, raw: &[u8]) -> Key {
     let mut h = blake3::Hasher::new();
@@ -57,6 +83,14 @@ pub fn digest(kind: u8, raw: &[u8]) -> Key {
     h.update(&[kind]);
     h.update(raw);
     *h.finalize().as_bytes()
+}
+pub fn receipt(db: &Connection, request: &str, result: &str) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS service_receipts(request TEXT PRIMARY KEY,result TEXT NOT NULL) WITHOUT ROWID")?;
+    db.execute(
+        "INSERT INTO service_receipts VALUES(?,?)",
+        [request, result],
+    )?;
+    Ok(())
 }
 fn frame_seal(key: &Key, size: usize, f: &Frame) -> Key {
     let mut h = blake3::Hasher::new();
@@ -83,6 +117,7 @@ pub fn adjust(db: &Connection, key: &Key, delta: i64) -> Result<()> {
     Ok(())
 }
 pub fn insert(db: &Connection, key: Key, kind: u8, size: usize, f: Frame) -> Result<()> {
+    let _t = crate::metrics::time(&crate::metrics::SQL_INSERT_US);
     let created = db
         .prepare_cached(
             "INSERT INTO objects(key,refs,kind) VALUES(?,0,?) ON CONFLICT(key) DO NOTHING",
@@ -115,10 +150,10 @@ pub fn put_page(db: &Connection, kind: u8, raw: &[u8], cfg: Options) -> Result<K
 }
 pub fn stored(db: &Connection, key: &Key) -> Result<(u8, usize, Frame)> {
     let sql = "SELECT kind,size,seal,codec,inner_size,data FROM objects JOIN frames USING(id)
-             WHERE key=?1 AND length(data)<=?2";
+             WHERE key=?1 AND length(data)<=CASE WHEN kind=0 AND codec BETWEEN 9 AND 14 THEN ?3 ELSE ?2 END";
     let (kind, size, seal, frame): (u8, usize, Key, Frame) = db
         .prepare_cached(sql)?
-        .query_row(params![key, BLOCK], |r| {
+        .query_row(params![key, BLOCK, crate::region::MAX_REGION], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -142,16 +177,25 @@ fn decode_full(key: &Key, kind: u8, size: usize, f: Frame) -> Result<Vec<u8>> {
     ensure!(digest(kind, &bytes) == *key, "object checksum mismatch");
     Ok(bytes)
 }
-pub fn anchor(db: &Connection, key: &Key) -> Result<(Key, Vec<u8>)> {
-    let (kind, size, f) = stored(db, key)?;
+pub fn anchor(db: &Connection, key: &Key) -> Result<Option<(Key, Vec<u8>)>> {
+    let read = |k: &Key| {
+        let _timer = crate::metrics::time(&crate::metrics::PARENT_READ_US);
+        stored(db, k)
+    };
+    let (kind, size, f) = read(key)?;
     ensure!(kind == tree::DATA, "expected data anchor");
-    if let Some(base) = f.base()? {
-        let (kind, size, f) = stored(db, &base)?;
-        ensure!(kind == tree::DATA, "expected data anchor");
-        Ok((base, decode_full(&base, kind, size, f)?))
-    } else {
-        Ok((*key, decode_full(key, kind, size, f)?))
+    if f.is_region() {
+        return Ok(None);
     }
+    let (anchor, size, frame) = if let Some(base) = f.base()? {
+        let (kind, size, frame) = read(&base)?;
+        ensure!(kind == tree::DATA, "expected data anchor");
+        (base, size, frame)
+    } else {
+        (*key, size, f)
+    };
+    let _timer = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
+    Ok(Some((anchor, decode_full(&anchor, kind, size, frame)?)))
 }
 pub fn load(db: &Connection, key: &Key) -> Result<(u8, Vec<u8>)> {
     let (kind, raw, _) = load_with_dependency(db, key)?;
@@ -163,47 +207,188 @@ pub fn load_with_dependency(db: &Connection, key: &Key) -> Result<(u8, Vec<u8>, 
 
 /// Fetch all disk inputs on the SQLite reader. Decoding can then run on a worker.
 pub struct DecodeJob {
-    key: Key,
-    kind: u8,
-    size: usize,
-    frame: Frame,
-    anchor: Option<(Key, usize, Frame)>,
+    layers: Vec<(Key, u8, usize, Frame)>,
 }
 impl DecodeJob {
-    pub fn read(db: &Connection, key: Key) -> Result<Self> {
-        let (kind, size, frame) = stored(db, &key)?;
-        let anchor = if let Some(base) = frame.base()? {
-            ensure!(kind == tree::DATA, "delta on manifest");
-            let (k, n, f) = stored(db, &base)?;
-            ensure!(k == tree::DATA, "bad anchor kind");
-            Some((base, n, f))
-        } else {
-            None
-        };
-        Ok(Self {
-            key,
-            kind,
-            size,
-            frame,
-            anchor,
-        })
+    /// Prefixes are hints only. Never use this walk in place of authenticating a base.
+    pub fn read_for_extension(db: &Connection, key: Key) -> Result<Option<Self>> {
+        let _t = crate::metrics::time(&crate::metrics::PARENT_READ_US);
+        let mut cursor = key;
+        let mut total = 0usize;
+        let mut meta = db.prepare_cached("SELECT codec,length(data),CASE WHEN codec IN (11,12) THEN substr(data,1,32) END FROM objects JOIN frames USING(id) WHERE key=? AND kind=0")?;
+        for _ in 0..MAX_REGION_DELTAS {
+            let (tag, len, base): (u8, usize, Option<Key>) =
+                meta.query_row([cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            total = total.checked_add(len).context("parent length overflow")?;
+            if total > MAX_PARENT_BYTES {
+                break;
+            }
+            if let Some(k) = base {
+                cursor = k;
+            } else {
+                ensure!(matches!(tag, 9 | 10 | 13 | 14), "bad region parent");
+                let job = Self::read(db, key)?;
+                ensure!(
+                    job.is_region() && job.can_extend(),
+                    "invalid region candidate"
+                );
+                return Ok(Some(job));
+            }
+        }
+        crate::metrics::add(&crate::metrics::PARENT_REJECTS, 1);
+        crate::metrics::add(&crate::metrics::PARENT_REJECT_BYTES, total as u64);
+        Ok(None)
+    }
+    pub fn is_region(&self) -> bool {
+        self.layers[0].3.is_region()
+    }
+    pub fn read(db: &Connection, mut key: Key) -> Result<Self> {
+        let mut layers = Vec::new();
+        let mut expected_region = None;
+        loop {
+            let (kind, size, frame) = stored(db, &key)?;
+            let base = frame.base()?;
+            ensure!(!frame.is_region() || kind == tree::DATA, "region manifest");
+            if let Some(region) = expected_region {
+                ensure!(
+                    kind == tree::DATA && region == frame.is_region() && (region || base.is_none()),
+                    "invalid delta anchor"
+                );
+            }
+            expected_region = Some(frame.is_region());
+            layers.push((key, kind, size, frame));
+            let Some(next) = base else { break };
+            ensure!(
+                kind == tree::DATA && layers.len() <= MAX_REGION_DELTAS,
+                "invalid delta chain"
+            );
+            key = next;
+        }
+        Ok(Self { layers })
+    }
+    pub fn can_extend(&self) -> bool {
+        self.layers.len() <= MAX_REGION_DELTAS
+            && self
+                .layers
+                .iter()
+                .map(|(_, _, _, f)| f.bytes.len())
+                .sum::<usize>()
+                <= MAX_PARENT_BYTES
     }
     pub fn decode(self) -> Result<(u8, Vec<u8>, Option<Key>)> {
-        if let Some((base, n, f)) = self.anchor {
-            let anchor = decode_full(&base, tree::DATA, n, f)?;
-            let raw = self.frame.apply_delta(&anchor, self.size)?;
-            ensure!(
-                digest(self.kind, &raw) == self.key,
-                "delta checksum mismatch"
-            );
-            Ok((self.kind, raw, Some(base)))
-        } else {
-            Ok((
-                self.kind,
-                decode_full(&self.key, self.kind, self.size, self.frame)?,
-                None,
-            ))
+        let dependency = self.layers.get(1).map(|l| l.0);
+        let mut layers = self.layers.into_iter().rev();
+        let (key, kind, size, frame) = layers.next().context("empty decode job")?;
+        let mut raw = decode_full(&key, kind, size, frame)?;
+        for (key, kind, size, frame) in layers {
+            raw = frame.apply_delta(&raw, size)?;
+            ensure!(digest(kind, &raw) == key, "delta checksum mismatch");
         }
+        Ok((kind, raw, dependency))
+    }
+}
+
+struct CachedRegion {
+    key: Key,
+    raw: std::sync::Arc<Vec<u8>>,
+    layers: usize,
+    payload: usize,
+}
+
+/// Construct and drop inside one transaction. Own frames are always read and checked;
+/// only an already authenticated ancestor may replace the rest of a chain.
+pub struct AuditDecoder {
+    cache: VecDeque<CachedRegion>,
+    used: usize,
+    budget: usize,
+    pub peak_used: usize,
+    pub hits: u64,
+    pub missed_parents: u64,
+    pub saved_layers: u64,
+    pub saved_payload: u64,
+}
+impl AuditDecoder {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            cache: VecDeque::new(),
+            used: 0,
+            budget,
+            peak_used: 0,
+            hits: 0,
+            missed_parents: 0,
+            saved_layers: 0,
+            saved_payload: 0,
+        }
+    }
+    pub fn load(
+        &mut self,
+        db: &Connection,
+        key: Key,
+        cache_result: bool,
+    ) -> Result<(u8, std::sync::Arc<Vec<u8>>, Option<Key>)> {
+        use std::sync::Arc;
+        let (kind, size, f) = stored(db, &key)?;
+        let dep = f.base()?;
+        let region = f.is_region();
+        ensure!(
+            !(region || dep.is_some()) || kind == tree::DATA,
+            "invalid manifest codec"
+        );
+        let mut total = f.bytes.len();
+        let mut count = 1;
+        let mut patches = Vec::new();
+        let mut cur = (key, size, f);
+        let mut raw = loop {
+            let Some(parent) = cur.2.base()? else {
+                break Arc::new(decode_full(&cur.0, kind, cur.1, cur.2)?);
+            };
+            patches.push(cur);
+            if region && let Some(i) = self.cache.iter().position(|c| c.key == parent) {
+                let item = self.cache.remove(i).unwrap();
+                count += item.layers;
+                self.hits += 1;
+                self.saved_layers += item.layers as u64;
+                self.saved_payload += item.payload as u64;
+                total += item.payload;
+                let bytes = Arc::clone(&item.raw);
+                self.cache.push_back(item);
+                break bytes;
+            }
+            if region {
+                self.missed_parents += 1;
+            }
+            ensure!(count <= MAX_REGION_DELTAS, "invalid delta chain");
+            let (pk, ps, pf) = stored(db, &parent)?;
+            ensure!(
+                pk == tree::DATA && pf.is_region() == region && (region || pf.base()?.is_none()),
+                "invalid delta anchor"
+            );
+            count += 1;
+            total += pf.bytes.len();
+            cur = (parent, ps, pf);
+        };
+        ensure!(count <= MAX_REGION_DELTAS + 1, "invalid delta chain");
+        for (k, s, f) in patches.into_iter().rev() {
+            let decoded = f.apply_delta(&raw, s)?;
+            ensure!(digest(kind, &decoded) == k, "delta checksum mismatch");
+            raw = Arc::new(decoded);
+        }
+        let cost = raw.capacity() + std::mem::size_of::<CachedRegion>() + 64;
+        if region && cache_result && cost <= self.budget {
+            while self.used > self.budget - cost {
+                let old = self.cache.pop_front().unwrap();
+                self.used -= old.raw.capacity() + std::mem::size_of::<CachedRegion>() + 64;
+            }
+            self.used += cost;
+            self.peak_used = self.peak_used.max(self.used);
+            self.cache.push_back(CachedRegion {
+                key,
+                raw: Arc::clone(&raw),
+                layers: count,
+                payload: total,
+            });
+        }
+        Ok((kind, raw, dep))
     }
 }
 fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {

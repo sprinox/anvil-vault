@@ -16,6 +16,10 @@ jobs:
       - run: cargo test --release --locked -- --include-ignored
       - run: cargo build --release --locked
       - if: runner.os == 'Windows'
+        run: python tools/service_check.py target/release/anvil-vault.exe
+      - if: runner.os != 'Windows'
+        run: python3 tools/service_check.py target/release/anvil-vault
+      - if: runner.os == 'Windows'
         run: python tools/crash_check.py target/release/anvil-vault.exe
       - if: runner.os != 'Windows'
         run: python3 tools/crash_check.py target/release/anvil-vault

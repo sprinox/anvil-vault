@@ -7,6 +7,9 @@ use std::io::{Read, Write};
 pub const BLOCK: usize = 256 * 1024;
 const FRAME: usize = 2 * 1024 * 1024;
 const DICT: u32 = 256 * 1024;
+const REGION_DICT: u32 = 4 << 20;
+pub const REGION_DELTA_ZSTD: u8 = 11;
+pub const REGION_DELTA_LZMA: u8 = 12;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CompressionMode {
@@ -19,6 +22,8 @@ pub struct Options {
     pub mode: CompressionMode,
     pub mca: bool,
     pub workers: usize,
+    pub region_workers: usize,
+    pub strict: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -26,6 +31,8 @@ impl Default for Options {
             mode: CompressionMode::Zstd,
             mca: true,
             workers: 4,
+            region_workers: 0,
+            strict: false,
         }
     }
 }
@@ -65,6 +72,9 @@ impl Options {
         self.workers = self
             .workers
             .min((budget.saturating_sub(12 << 20) / (32 << 20)).max(1) as usize);
+        self.region_workers = self
+            .workers
+            .min((budget.saturating_sub(32 << 20) / (512 << 20)) as usize);
         self
     }
 }
@@ -75,6 +85,7 @@ fn zlib(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 fn recipe(payload: &[u8], limit: usize) -> Option<(u8, Vec<u8>)> {
+    let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
     let mut dec = ZlibDecoder::new(payload);
     let mut raw = Vec::new();
     (&mut dec)
@@ -167,6 +178,92 @@ pub struct Frame {
     pub bytes: Vec<u8>,
 }
 impl Frame {
+    pub fn delta_tag(tag: u8) -> bool {
+        matches!(tag, 8 | REGION_DELTA_ZSTD | REGION_DELTA_LZMA)
+    }
+    pub fn is_region(&self) -> bool {
+        matches!(self.tag, 9..=14)
+    }
+
+    pub fn region(raw: &[u8], cfg: Options, base: Option<([u8; 32], Vec<u8>)>) -> Result<Self> {
+        use crate::region;
+        // A filter limit is not a backup failure. Keep oversized representations independent.
+        if let Ok(wire) = region::pack(raw, base.as_ref().map(|(_, b)| b.as_slice())) {
+            let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
+            let (tag, compressed) = match cfg.mode {
+                CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, 12)?),
+                CompressionMode::Lzma2 => {
+                    let mut opt = Lzma2Options::with_preset(5);
+                    opt.lzma_options.dict_size = REGION_DICT;
+                    let mut w = Lzma2Writer::new(Vec::new(), opt);
+                    w.write_all(&wire)?;
+                    (10, w.finish()?)
+                }
+                CompressionMode::Store => bail!("region filter disabled"),
+            };
+            if compressed.len() + if base.is_some() { 32 } else { 0 } < raw.len() {
+                let mut bytes = base.as_ref().map_or_else(Vec::new, |(key, _)| key.to_vec());
+                bytes.extend(compressed);
+                return Ok(Self {
+                    tag: tag + if base.is_some() { 2 } else { 0 },
+                    inner: wire.len(),
+                    bytes,
+                });
+            }
+        }
+        let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
+        let compressed = zstd::bulk::compress(raw, 3)?;
+        let (tag, bytes) = if compressed.len() < raw.len() {
+            (14, compressed)
+        } else {
+            (13, raw.to_vec())
+        };
+        Ok(Self {
+            tag,
+            inner: raw.len(),
+            bytes,
+        })
+    }
+
+    fn decode_region(&self, old: Option<&[u8]>, size: usize) -> Result<Vec<u8>> {
+        use crate::region;
+        ensure!(
+            (8192..=region::MAX_REGION).contains(&size)
+                && self.bytes.len() <= size
+                && self.inner <= region::MAX_WIRE,
+            "invalid region lengths"
+        );
+        let payload = if self.base()?.is_some() {
+            &self.bytes[32..]
+        } else {
+            &self.bytes
+        };
+        let wire = match self.tag {
+            9 | REGION_DELTA_ZSTD => zstd::bulk::decompress(payload, self.inner)?,
+            10 | REGION_DELTA_LZMA => {
+                let mut wire = Vec::new();
+                Lzma2Reader::new(payload, REGION_DICT, None)
+                    .take(self.inner as u64 + 1)
+                    .read_to_end(&mut wire)?;
+                wire
+            }
+            13 | 14 => {
+                ensure!(self.inner == size, "invalid region length");
+                let raw = if self.tag == 13 {
+                    payload.to_vec()
+                } else {
+                    zstd::bulk::decompress(payload, size)?
+                };
+                ensure!(raw.len() == size, "short literal region");
+                return Ok(raw);
+            }
+            _ => bail!("invalid region codec"),
+        };
+        ensure!(wire.len() == self.inner, "short region representation");
+        let raw = region::unpack(&wire, old)?;
+        ensure!(raw.len() == size, "short restored region");
+        Ok(raw)
+    }
     pub fn encode(raw: &[u8], mca: bool, cfg: Options) -> Result<Self> {
         let stored = || Self {
             tag: 0,
@@ -178,6 +275,7 @@ impl Frame {
         }
         let transformed = (mca && cfg.mca).then(|| transform(raw)).flatten();
         let input = transformed.as_deref().unwrap_or(raw);
+        let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
         let (base, bytes) = match cfg.mode {
             CompressionMode::Zstd => (1, zstd::bulk::compress(input, 5)?),
             CompressionMode::Lzma2 => {
@@ -199,7 +297,7 @@ impl Frame {
         })
     }
     pub fn base(&self) -> Result<Option<[u8; 32]>> {
-        if self.tag != 8 {
+        if !Self::delta_tag(self.tag) {
             return Ok(None);
         }
         Ok(Some(
@@ -225,7 +323,10 @@ impl Frame {
             .map(|(i, b)| b ^ old.get(i).unwrap_or(&0))
             .collect();
         let mut bytes = key.to_vec();
-        bytes.extend(zstd::bulk::compress(&patch, 3)?);
+        {
+            let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
+            bytes.extend(zstd::bulk::compress(&patch, 3)?);
+        }
         let short = bytes.len() < raw.len() / 16;
         let delta = Self {
             tag: 8,
@@ -243,6 +344,10 @@ impl Frame {
         }
     }
     pub fn apply_delta(&self, old: &[u8], size: usize) -> Result<Vec<u8>> {
+        if self.is_region() {
+            return self.decode_region(Some(old), size);
+        }
+        ensure!(self.tag == 8, "invalid block delta");
         ensure!(size <= BLOCK && size == self.inner, "invalid delta size");
         let mut bytes = zstd::bulk::decompress(self.bytes.get(32..).context("short patch")?, size)?;
         ensure!(bytes.len() == size, "short XOR patch");
@@ -252,6 +357,10 @@ impl Frame {
         Ok(bytes)
     }
     pub fn decode(self, size: usize) -> Result<Vec<u8>> {
+        if self.is_region() {
+            ensure!(self.base()?.is_none(), "missing region base");
+            return self.decode_region(None, size);
+        }
         ensure!(
             size <= BLOCK && self.inner <= FRAME && self.bytes.len() <= BLOCK,
             "oversize frame"
