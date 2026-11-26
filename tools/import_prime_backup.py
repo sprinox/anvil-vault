@@ -2,15 +2,21 @@
 """Import every Prime Backup v4 history entry into Anvil Vault, resumably."""
 
 import argparse
+import csv
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 DB_NAME = "prime_backup.db"
@@ -91,12 +97,232 @@ def read_backups(db: Path) -> list[tuple[int, int]]:
     return backups
 
 
-def copy_database(source: Path, target: Path) -> None:
-    with closing(connect_readonly(source)) as src, closing(sqlite3.connect(target)) as dst:
-        src.backup(dst, pages=1024, sleep=0.01)
-        result = dst.execute("PRAGMA integrity_check").fetchone()
-        if result != ("ok",):
-            raise ValueError(f"copied Prime Backup database failed integrity check: {result}")
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def tree_metrics(root: Path) -> dict[str, int | float]:
+    root = root.resolve(strict=True)
+    started = time.perf_counter()
+    files = directories = logical_bytes = symlinks = reparse_points = other_entries = 0
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    directories = 1
+    for current, names, filenames in os.walk(root, topdown=True, followlinks=False, onerror=fail):
+        base = Path(current)
+        kept: list[str] = []
+        for name in names:
+            metadata = (base / name).lstat()
+            mode = metadata.st_mode
+            if stat.S_ISLNK(mode):
+                symlinks += 1
+            elif getattr(metadata, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            ):
+                reparse_points += 1
+            elif stat.S_ISDIR(mode):
+                directories += 1
+                kept.append(name)
+            else:
+                other_entries += 1
+        names[:] = kept
+
+        for name in filenames:
+            metadata = (base / name).lstat()
+            if stat.S_ISLNK(metadata.st_mode):
+                symlinks += 1
+            elif getattr(metadata, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            ):
+                reparse_points += 1
+            elif stat.S_ISREG(metadata.st_mode):
+                files += 1
+                logical_bytes += metadata.st_size
+            else:
+                other_entries += 1
+
+    return {
+        "file_count": files,
+        "directory_count_including_root": directories,
+        "logical_bytes": logical_bytes,
+        "symlink_count": symlinks,
+        "reparse_point_count": reparse_points,
+        "other_entry_count": other_entries,
+        "measurement_seconds": round(time.perf_counter() - started, 6),
+    }
+
+
+def report_paths(repo: Path, fingerprint: str, requested: Path | None) -> tuple[Path, Path]:
+    if requested is None:
+        json_path = repo.parent / f"{repo.name}_prime-import-{fingerprint[:12]}_report.json"
+    else:
+        json_path = requested.expanduser()
+    json_path = json_path.resolve()
+    if json_path.suffix.lower() != ".json":
+        raise ValueError("--report-json must use a .json filename")
+    return json_path, json_path.with_suffix(".csv")
+
+
+def validate_report_paths(paths: tuple[Path, Path], source_root: Path, repo: Path) -> None:
+    for path in paths:
+        ensure_not_nested(path, source_root, "report output", "Prime Backup source")
+        ensure_not_nested(path, repo, "report output", "Anvil Vault repository")
+
+
+def ensure_not_nested(path: Path, root: Path, label: str, root_label: str) -> None:
+    if path == root or path.is_relative_to(root):
+        raise ValueError(f"{label} must not be inside the {root_label}")
+
+
+def repository_metrics(repo: Path) -> dict[str, int | float]:
+    result = tree_metrics(repo)
+    database = repo / "vault.db"
+    if not database.is_file():
+        raise ValueError(f"Anvil Vault database not found: {database}")
+    with closing(connect_readonly(database)) as conn:
+        snapshots = conn.execute("SELECT count(*) FROM snapshots").fetchone()[0]
+        objects = conn.execute("SELECT count(*) FROM objects").fetchone()[0]
+    result.update(
+        {
+            "snapshot_count": snapshots,
+            "object_count": objects,
+            "vault_database_bytes": database.stat().st_size,
+        }
+    )
+    return result
+
+
+def load_previous_report(
+    path: Path, source: str, fingerprint: str, repo: Path
+) -> dict[int, dict[str, object]]:
+    if not path.exists():
+        return {}
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read existing report {path}: {exc}") from exc
+    if (
+        previous.get("schema_version") not in (1, 2)
+        or previous.get("source_root") != source
+        or previous.get("source_database_sha256") != fingerprint
+        or previous.get("repository_path") != str(repo)
+    ):
+        raise ValueError(f"existing report does not match this source and repository: {path}")
+    return {
+        int(row["prime_backup_id"]): row
+        for row in previous.get("snapshots", [])
+        if "prime_backup_id" in row
+    }
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            output.write(content)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def update_report_summary(report: dict[str, object]) -> None:
+    rows = sorted(report["snapshots"], key=lambda row: row["prime_backup_id"])
+    measured = [row for row in rows if isinstance(row.get("logical_bytes"), int)]
+    history_bytes = sum(row["logical_bytes"] for row in measured)
+    history_files = sum(row["file_count"] for row in measured)
+    report["history"] = {
+        "source_backup_count": report["run"]["source_backup_count"],
+        "measured_snapshot_count": len(measured),
+        "logical_file_count_sum": history_files,
+        "logical_bytes_sum": history_bytes,
+        "direct_import_mib_per_second": aggregate_mib_per_second(
+            rows, "direct_import_seconds"
+        ),
+        "prime_storage_read_mib_per_second": aggregate_field_mib_per_second(
+            rows, "source_storage_bytes_read", "direct_import_seconds"
+        ),
+        "prime_raw_bytes_decoded": sum(
+            row.get("raw_bytes_decoded", 0) or 0 for row in rows
+        ),
+        "prime_blob_cache_hits": sum(row.get("blob_cache_hits", 0) or 0 for row in rows),
+        "prime_chunk_cache_hits": sum(row.get("chunk_cache_hits", 0) or 0 for row in rows),
+    }
+    destination = report.get("destination")
+    if destination:
+        repository_bytes = destination["logical_bytes"]
+        report["size_comparison"] = {
+            "history_logical_bytes": history_bytes,
+            "repository_logical_bytes": repository_bytes,
+            "estimated_bytes_saved": history_bytes - repository_bytes,
+            "repository_to_history_ratio": (
+                round(repository_bytes / history_bytes, 6) if history_bytes else None
+            ),
+        }
+
+
+def aggregate_mib_per_second(rows: list[dict[str, object]], seconds_field: str) -> float | None:
+    timed = [
+        row
+        for row in rows
+        if isinstance(row.get("logical_bytes"), int)
+        and isinstance(row.get(seconds_field), (int, float))
+        and row[seconds_field] > 0
+    ]
+    elapsed = sum(row[seconds_field] for row in timed)
+    if not elapsed:
+        return None
+    return round(sum(row["logical_bytes"] for row in timed) / (1024 * 1024) / elapsed, 3)
+
+
+def aggregate_field_mib_per_second(
+    rows: list[dict[str, object]], bytes_field: str, seconds_field: str
+) -> float | None:
+    timed = [
+        row
+        for row in rows
+        if isinstance(row.get(bytes_field), int)
+        and isinstance(row.get(seconds_field), (int, float))
+        and row[seconds_field] > 0
+    ]
+    elapsed = sum(row[seconds_field] for row in timed)
+    if not elapsed:
+        return None
+    return round(sum(row[bytes_field] for row in timed) / (1024 * 1024) / elapsed, 3)
+
+
+def mib_per_second(logical_bytes: int, seconds: float | None) -> float | None:
+    if seconds is None or seconds <= 0:
+        return None
+    return round(logical_bytes / (1024 * 1024) / seconds, 3)
+
+
+def write_reports(report: dict[str, object], paths: tuple[Path, Path]) -> None:
+    json_path, csv_path = paths
+    report["generated_at_utc"] = utc_now()
+    update_report_summary(report)
+    atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+    fields = [
+        "prime_backup_id", "source_created", "snapshot_id", "status",
+        "file_count", "directory_count_including_root", "logical_bytes",
+        "direct_import_seconds", "source_storage_bytes_read", "raw_bytes_decoded",
+        "blob_cache_hits", "chunk_cache_hits", "unique_blobs_decoded",
+        "unique_chunks_decoded", "direct_import_mib_per_second", "processing_seconds",
+    ]
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in sorted(report["snapshots"], key=lambda item: item["prime_backup_id"]):
+        writer.writerow(row)
+    atomic_write_text(csv_path, buffer.getvalue())
 
 
 def run_vault(exe: Path, *args: object) -> str:
@@ -110,28 +336,36 @@ def run_vault(exe: Path, *args: object) -> str:
     return result.stdout.strip()
 
 
-def tail_log(log: tempfile._TemporaryFileWrapper) -> str:
-    log.flush()
-    log.seek(max(0, os.fstat(log.fileno()).st_size - (128 << 10)))
-    return log.read().decode("utf-8", errors="replace")
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vault", required=True, type=Path, help="Anvil Vault executable")
+    bundled_vault = (
+        Path(sys.executable).resolve().with_name("anvil-vault.exe")
+        if getattr(sys, "frozen", False) and os.name == "nt"
+        else None
+    )
+    parser.add_argument(
+        "--vault",
+        type=Path,
+        default=bundled_vault,
+        required=bundled_vault is None,
+        help="Anvil Vault executable (defaults to the executable beside this importer)",
+    )
     parser.add_argument("--repo", required=True, type=Path, help="initialized Anvil Vault repository")
     parser.add_argument("--source", required=True, type=Path, help="Prime Backup storage root or prime_backup.db")
-    parser.add_argument("--prime-backup", required=True, type=Path, help="PrimeBackup.pyz or compatible CLI script")
-    parser.add_argument("--python", default=sys.executable, help="Python interpreter for PrimeBackup.pyz")
+    parser.add_argument(
+        "--report-json",
+        type=Path,
+        help="JSON report path (CSV is written beside it; defaults beside the repository)",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
+    started = time.perf_counter()
     args = parse_args()
-    exe = args.vault.resolve()
-    prime_cli = args.prime_backup.resolve()
-    if not exe.is_file() or not prime_cli.is_file():
-        raise ValueError("--vault and --prime-backup must name existing files")
+    exe = args.vault.expanduser().resolve()
+    if not exe.is_file():
+        raise ValueError("--vault must name an existing Anvil Vault executable")
 
     source_root, source_db = database_path(args.source)
     repo = args.repo.resolve(strict=True)
@@ -142,101 +376,197 @@ def main() -> int:
     initial_stamp = database_stamp(source_db)
     initial_fingerprint = fingerprint_database(source_db)
     backups = read_backups(source_db)
+    source_inventory = tree_metrics(source_root)
     if database_stamp(source_db) != initial_stamp:
         raise ValueError("Prime Backup database changed during preflight")
-
-    imported = skipped = 0
-    with tempfile.TemporaryDirectory(prefix="anvil-prime-import-") as temp_name:
-        work = Path(temp_name).resolve()
-        if (
-            work == source_root
-            or work.is_relative_to(source_root)
-            or source_root.is_relative_to(work)
-            or work == repo
-            or work.is_relative_to(repo)
-            or repo.is_relative_to(work)
-        ):
-            raise ValueError("temporary import directory overlaps a source or repository")
-        copied_root = work / "prime-db"
-        copied_root.mkdir()
-        copied_db = copied_root / DB_NAME
-        copy_database(source_db, copied_db)
-        ensure_database_stamp(source_db, initial_stamp)
-        config = work / "prime-config.json"
-        config.write_text(
-            json.dumps({"storage_root": str(source_root)}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-        for index, (backup_id, created) in enumerate(backups, start=1):
-            status = run_vault(
-                exe,
-                "prime-import-status",
-                args.repo.resolve(),
-                source,
-                initial_fingerprint,
-                backup_id,
-                created,
-            )
-            if status != "missing":
-                skipped += 1
-                print(
-                    f"[{index}/{len(backups)}] Prime #{backup_id} already maps to snapshot {status}",
-                    flush=True,
-                )
-                continue
-
-            with tempfile.TemporaryDirectory(dir=work, prefix=f"backup-{backup_id}-") as stage_name:
-                stage = Path(stage_name) / "world"
-                with tempfile.TemporaryFile(mode="w+b") as log:
-                    cmd = [
-                        args.python,
-                        str(prime_cli),
-                        "-d",
-                        str(copied_root),
-                        "-c",
-                        str(config),
-                        "extract",
-                        str(backup_id),
-                        ".",
-                        "-r",
-                        "-o",
-                        str(stage),
-                    ]
-                    proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
-                    if proc.returncode:
-                        raise RuntimeError(
-                            f"Prime Backup extraction failed for #{backup_id} "
-                            f"(exit {proc.returncode}):\n{tail_log(log)}"
-                        )
-
-                snapshot = run_vault(
-                    exe,
-                    "prime-import",
-                    args.repo.resolve(),
-                    stage,
-                    created,
-                    source,
-                    initial_fingerprint,
-                    backup_id,
-                )
-                imported += 1
-                print(
-                    f"[{index}/{len(backups)}] Imported Prime #{backup_id} -> snapshot {snapshot}",
-                    flush=True,
-                )
-
-            ensure_database_stamp(source_db, initial_stamp)
-
-    ensure_database_stamp(source_db, initial_stamp)
     if fingerprint_database(source_db) != initial_fingerprint:
-        raise ValueError("Prime Backup source database changed during import")
-    verification = run_vault(exe, "verify", args.repo.resolve())
-    print(
-        f"Done: {imported} imported, {skipped} resumed; {verification}.",
-        flush=True,
-    )
-    return 0
+        raise ValueError("Prime Backup source database changed during preflight")
+
+    paths = report_paths(repo, initial_fingerprint, args.report_json)
+    validate_report_paths(paths, source_root, repo)
+    previous_rows = load_previous_report(paths[0], source, initial_fingerprint, repo)
+
+    run = {
+        "started_at_utc": utc_now(),
+        "finished_at_utc": None,
+        "preflight_seconds": round(time.perf_counter() - started, 6),
+        "direct_import_seconds": None,
+        "elapsed_seconds": 0.0,
+        "source_backup_count": len(backups),
+        "imported_this_run": 0,
+        "resumed_this_run": 0,
+        "success": False,
+    }
+    report: dict[str, object] = {
+        "schema_version": 2,
+        "generated_at_utc": utc_now(),
+        "source_root": source,
+        "source_database": str(source_db),
+        "source_database_sha256": initial_fingerprint,
+        "repository_path": str(repo),
+        "source_storage": source_inventory,
+        "run": run,
+        "snapshots": [],
+    }
+    report_rows: dict[int, dict[str, object]] = {}
+    for backup_id, created in backups:
+        row = dict(previous_rows.get(backup_id, {}))
+        row.update({"prime_backup_id": backup_id, "source_created": created, "status": "pending"})
+        row.setdefault("snapshot_id", None)
+        for field in (
+            "file_count", "directory_count_including_root", "logical_bytes",
+            "direct_import_seconds", "source_storage_bytes_read", "raw_bytes_decoded",
+            "blob_cache_hits", "chunk_cache_hits", "unique_blobs_decoded",
+            "unique_chunks_decoded", "direct_import_mib_per_second",
+            "prime_storage_read_mib_per_second", "processing_seconds",
+        ):
+            row.setdefault(field, None)
+        row.pop("error", None)
+        report_rows[backup_id] = row
+
+    failed = True
+
+    def save_partial_report() -> None:
+        report["snapshots"] = list(report_rows.values())
+        run["elapsed_seconds"] = round(time.perf_counter() - started, 6)
+        write_reports(report, paths)
+
+    try:
+        save_partial_report()
+        command = [
+            str(exe),
+            "prime-import-db",
+            str(repo),
+            str(source_root),
+            initial_fingerprint,
+        ]
+        import_started = time.perf_counter()
+        output_tail: list[str] = []
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        if process.stdout is None:
+            raise RuntimeError("could not read direct-import progress")
+        try:
+            for line in process.stdout:
+                output_tail.append(line)
+                if len(output_tail) > 100:
+                    del output_tail[: len(output_tail) - 100]
+                if sum(map(len, output_tail)) > 128 << 10:
+                    output_tail = output_tail[-50:]
+                if line.startswith("ANVIL_PRIME\t"):
+                    try:
+                        event = json.loads(line.split("\t", 1)[1])
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError(f"invalid direct-import progress event: {exc}") from exc
+                    backup_id = int(event["source_id"])
+                    row = report_rows[backup_id]
+                    row.update(
+                        {
+                            "snapshot_id": event.get("snapshot_id"),
+                            "status": event["status"],
+                        }
+                    )
+                    if event["status"] == "imported":
+                        seconds = round(float(event["processing_seconds"]), 6)
+                        logical_bytes = int(event["logical_bytes"])
+                        storage_bytes = int(event["source_storage_bytes_read"])
+                        row.update(
+                            {
+                                "file_count": event["file_count"],
+                                "directory_count_including_root": event[
+                                    "directory_count_including_root"
+                                ],
+                                "logical_bytes": logical_bytes,
+                                "direct_import_seconds": seconds,
+                                "source_storage_bytes_read": storage_bytes,
+                                "raw_bytes_decoded": event["raw_bytes_decoded"],
+                                "blob_cache_hits": event["blob_cache_hits"],
+                                "chunk_cache_hits": event["chunk_cache_hits"],
+                                "unique_blobs_decoded": event["unique_blobs_decoded"],
+                                "unique_chunks_decoded": event["unique_chunks_decoded"],
+                                "direct_import_mib_per_second": mib_per_second(
+                                    logical_bytes, seconds
+                                ),
+                                "prime_storage_read_mib_per_second": mib_per_second(
+                                    storage_bytes, seconds
+                                ),
+                                "processing_seconds": seconds,
+                            }
+                        )
+                        run["imported_this_run"] += 1
+                        print(
+                            f"[{event['index']}/{event['total']}] Imported Prime #{backup_id} "
+                            f"-> snapshot {event['snapshot_id']}",
+                            flush=True,
+                        )
+                    else:
+                        run["resumed_this_run"] += 1
+                        print(
+                            f"[{event['index']}/{event['total']}] Prime #{backup_id} "
+                            f"already maps to snapshot {event['snapshot_id']}",
+                            flush=True,
+                        )
+                    save_partial_report()
+                elif line.strip():
+                    print(line.rstrip(), flush=True)
+        finally:
+            process.stdout.close()
+        return_code = process.wait()
+        run["direct_import_seconds"] = round(time.perf_counter() - import_started, 6)
+        if return_code:
+            details = "".join(output_tail).strip()
+            failed_rows = [row for row in report_rows.values() if row["status"] == "pending"]
+            if failed_rows:
+                failed_row = failed_rows[0]
+                failed_row["status"] = "failed"
+                failed_row["error"] = details or f"Anvil Vault exited with code {return_code}"
+                failed_row["processing_seconds"] = run["direct_import_seconds"]
+            raise RuntimeError(
+                f"direct Prime Backup database import failed (exit {return_code}):\n{details}"
+            )
+
+        ensure_database_stamp(source_db, initial_stamp)
+        if fingerprint_database(source_db) != initial_fingerprint:
+            raise ValueError("Prime Backup source database changed during import")
+        verification_started = time.perf_counter()
+        verification = run_vault(exe, "verify", repo)
+        run["verification_seconds"] = round(
+            time.perf_counter() - verification_started, 6
+        )
+        run["verification"] = verification
+        run["success"] = True
+        failed = False
+        print(
+            f"Done: {run['imported_this_run']} imported, "
+            f"{run['resumed_this_run']} resumed; {verification}.",
+            flush=True,
+        )
+        return 0
+    finally:
+        active_error = sys.exc_info()[1]
+        if active_error is not None:
+            run["error"] = str(active_error)
+        run["finished_at_utc"] = utc_now()
+        run["elapsed_seconds"] = round(time.perf_counter() - started, 6)
+        try:
+            report["destination"] = repository_metrics(repo)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            report["destination_measurement_error"] = str(exc)
+        try:
+            save_partial_report()
+            print(f"JSON report: {paths[0]}", flush=True)
+            print(f"CSV report:  {paths[1]}", flush=True)
+        except OSError as exc:
+            if not failed:
+                raise
+            print(f"Could not save import report: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":

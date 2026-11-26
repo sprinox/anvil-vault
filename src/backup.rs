@@ -107,7 +107,7 @@ fn file(
     Ok(key)
 }
 
-fn blocks(
+pub(crate) fn blocks(
     db: &Connection,
     mut src: impl Read,
     path: &Path,

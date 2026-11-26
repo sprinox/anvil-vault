@@ -3,6 +3,7 @@ mod codec;
 mod daemon;
 mod maintenance;
 mod metrics;
+mod prime_import;
 mod region;
 mod restore;
 mod store;
@@ -10,7 +11,7 @@ mod tracking;
 mod tree;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict]\nanvil-vault list REPO\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import REPO EXTRACTED_TREE CREATED_SECONDS SOURCE_ROOT FINGERPRINT PRIME_ID";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--strict]\nanvil-vault list REPO\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO\nanvil-vault compact REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -55,6 +56,7 @@ fn main() -> Result<()> {
                     | "delete-range"
                     | "compact"
                     | "prime-import"
+                    | "prime-import-db"
                     | "prime-import-status"
             ),
         )?
@@ -102,6 +104,25 @@ fn main() -> Result<()> {
                 "verified and committed Prime Backup source version {} as snapshot {id}",
                 number(6)?
             );
+        }
+        ("prime-import-db", 4) => {
+            let source = Path::new(&args[2]).canonicalize()?;
+            let source = if source.is_file() {
+                source
+                    .parent()
+                    .context("database path has no parent")?
+                    .to_path_buf()
+            } else {
+                source
+            };
+            let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
+            cfg.strict = true;
+            prime_import::run(&mut db, repo, &source, key_arg(&args, 3)?, cfg, |event| {
+                println!("ANVIL_PRIME\t{}", serde_json::to_string(event)?);
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                Ok(())
+            })?;
         }
         ("backup", 3 | 4) if args.len() == 3 || args[3] == "--strict" => {
             let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
