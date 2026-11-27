@@ -12,7 +12,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-fn metadata(path: &Path) -> Result<Metadata> {
+pub(crate) fn metadata(path: &Path) -> Result<Metadata> {
     let m = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {

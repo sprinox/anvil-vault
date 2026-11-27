@@ -218,7 +218,7 @@ pub fn stored(db: &Connection, key: &Key) -> Result<(u8, usize, Frame)> {
     let (kind, size, frame, _) = stored_sealed(db, key)?;
     Ok((kind, size, frame))
 }
-fn stored_sealed(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
+pub(crate) fn stored_sealed(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
     let sql = "SELECT kind,size,seal,codec,inner_size,data FROM objects JOIN frames USING(id)
              WHERE key=?1 AND length(data)<=CASE WHEN kind=0 AND codec BETWEEN 9 AND 14 THEN ?3 ELSE ?2 END";
     let (kind, size, seal, frame): (u8, usize, Key, Frame) = db
