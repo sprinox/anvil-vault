@@ -397,6 +397,13 @@ fn replace(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 pub fn commit(tx: Transaction<'_>) -> Result<()> {
+    commit_checked(tx, |_| Ok(()))
+}
+
+pub(crate) fn commit_checked(
+    tx: Transaction<'_>,
+    check: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     let root = root(&tx)?.to_owned();
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS dirty_packs(id INTEGER PRIMARY KEY)")?;
     for id in rows(&tx, "SELECT id FROM dirty_packs", |r| r.get::<_, i64>(0))? {
@@ -415,6 +422,7 @@ pub fn commit(tx: Transaction<'_>) -> Result<()> {
     fs::copy(&tmp, &mirror)?;
     OpenOptions::new().write(true).open(&mirror)?.sync_all()?;
     // 分卷和两份待发布目录均已落盘。SQLite 先提交，CURRENT 替换成功才发布新一代。
+    check(&tx)?; // 在线源最终复核：任何失败都不能提交快照或成功回执。
     checkpoint("before-index");
     tx.commit()?;
     checkpoint("after-index");
@@ -477,6 +485,15 @@ fn clean_unpublished(repo: &Path, cat: &Catalog) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn discard_unpublished(db: &Connection) -> Result<()> {
+    let repo = root(db)?;
+    let cat = Catalog::load(repo)?;
+    ensure!(
+        db.is_autocommit() && cat == Catalog::collect(db)?,
+        "cannot reclaim: index and published catalog must agree"
+    );
+    clean_unpublished(repo, &cat)
+}
 pub fn finish_delete(tx: Transaction<'_>) -> Result<()> {
     tx.execute(
         "DELETE FROM packs WHERE NOT EXISTS(SELECT 1 FROM frames WHERE pack=packs.id)",

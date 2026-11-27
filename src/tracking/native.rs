@@ -24,6 +24,12 @@ pub struct Revision {
     size: u64,
     changed: i64,
 }
+impl Revision {
+    // probe 在 NTFS 上持有排他读句柄，修订号与随后的读取共享同一句柄。
+    pub fn matches_handle(self, _: &File) -> bool {
+        true
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Journal {
     id: u64,

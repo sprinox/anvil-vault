@@ -15,6 +15,11 @@ mod native {
     use std::{fs::File, path::Path};
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Revision;
+    impl Revision {
+        pub fn matches_handle(self, _: &File) -> bool {
+            false
+        }
+    }
     #[derive(Clone, Copy)]
     pub struct Journal;
     impl Journal {

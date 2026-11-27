@@ -71,6 +71,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list], ['save-off', 'save-all flush', 'save-on'])
         self.assertFalse(self.rt.journal.path.exists())
 
+    def test_writer_still_active_after_flush_keeps_request_and_save_off(self):
+        self.rt.peer.message.side_effect = [('running', ''), ('failed', 'source kept changing: hot.dat')]
+        with self.assertRaisesRegex(RuntimeError, 'hot.dat'):
+            self.rt.world(self.src)
+        self.assertEqual([c.args[0] for c in self.game.execute.call_args_list], ['save-off', 'save-all flush'])
+        self.assertTrue(self.rt.journal.path.exists())
+        self.assertEqual(self.rt.peer.message.call_count, 2)
+
     def test_wrong_terminal_receipt_holds_world(self):
         self.rt.peer.message.return_value = ('uncertain', 'check disk')
         with self.assertRaisesRegex(RuntimeError, 'uncertain'):

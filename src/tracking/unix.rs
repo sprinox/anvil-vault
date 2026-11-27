@@ -30,6 +30,9 @@ impl Revision {
             ctime: (m.ctime(), m.ctime_nsec()),
         })
     }
+    pub fn matches_handle(self, file: &File) -> bool {
+        file.metadata().ok().and_then(|m| Self::of(&m)) == Some(self)
+    }
     pub fn matches(self, path: &Path) -> bool {
         fs::symlink_metadata(path).ok().and_then(|m| Self::of(&m)) == Some(self)
     }

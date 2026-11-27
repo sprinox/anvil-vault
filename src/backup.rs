@@ -1,3 +1,5 @@
+mod live;
+mod version;
 use crate::{
     codec::{BLOCK, Frame, Options},
     store::{self, Key},
@@ -375,7 +377,8 @@ pub fn tracked(
     tracking: Tracking<'_>,
     metadata: store::SnapshotMetadata,
 ) -> Result<i64> {
-    tracked_inner(
+    let online = tracking.live_world;
+    let result = tracked_inner(
         db,
         repo,
         src,
@@ -386,7 +389,24 @@ pub fn tracked(
             prime_import: None,
             metadata,
         },
-    )
+    );
+    // 写锁仍由调用者持有。只有确认 SQLite 与已发布目录一致，才可回收中止事务的分卷尾部。
+    if online
+        && let Err(error) = &result
+        && error.is::<LiveCaptureFailure>()
+    {
+        crate::volume::discard_unpublished(db)
+            .with_context(|| format!("{error:#}; reclaiming unpublished data"))?;
+    }
+    result
+}
+
+#[derive(Debug)]
+struct LiveCaptureFailure;
+impl std::fmt::Display for LiveCaptureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("online backup interrupted")
+    }
 }
 
 pub fn import_prime_backup(
@@ -451,7 +471,7 @@ fn tracked_inner(
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
     }
-    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
+    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
     let bytes = {
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
         scan(&tx, &src, Path::new(""), 0, 0, live_world)?
@@ -464,6 +484,16 @@ fn tracked_inner(
     }
     let cfg = budget.encoding_options(fitted);
     let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
+    let online = if live_world {
+        Some(live::Reader {
+            db: &tx,
+            repo: &repo,
+            cfg,
+            policy: live::Policy::load(&repo)?,
+        })
+    } else {
+        None
+    };
     {
         let mut pending = Vec::new();
         let mut files = tx.prepare("SELECT id,rel,size,mtime FROM scan WHERE dir=0 ORDER BY id")?;
@@ -472,37 +502,28 @@ fn tracked_inner(
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
             let (size, mtime) = (r.get(2)?, r.get(3)?);
-            let eligible = region_eligible(&path, size, cfg);
-            let (src_file, proof) = match tracker.as_deref().and_then(|t| t.probe(&path)) {
-                Some((f, revision)) => (f, Some(revision)),
-                None => (
-                    File::open(&path).with_context(|| path.display().to_string())?,
-                    None,
-                ),
-            };
-            if let Some(t) = tracker.as_deref_mut()
-                && let Some(key) = t.hit(&rel, proof, size, eligible)
-            {
-                ensure!(store::exists(&tx, &key)?, "tracked object missing");
-                tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
-                    .execute(params![key, r.get::<_, i64>(0)?])?;
-                continue;
-            }
-            crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
-            let key = if eligible {
-                try_region(&tx, (&path, src_file), &rel, size, mtime, &mut pending, cfg)?
+            let (key, version, content) = if let Some(online) = &online {
+                let (key, version) = online
+                    .file(&path, &rel, tracker.as_deref_mut(), &mut pending)
+                    .with_context(|| format!("online capture: {rel}"))
+                    .context(LiveCaptureFailure)?;
+                (key, Some(version.version), version.content)
             } else {
-                file(&tx, src_file, &path, &rel, size, mtime, cfg)
-                    .with_context(|| path.display().to_string())?
+                let f = File::open(&path).with_context(|| path.display().to_string())?;
+                crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
+                let key = if region_eligible(&path, size, cfg) {
+                    try_region(&tx, (&path, f), &rel, size, mtime, &mut pending, cfg)
+                } else {
+                    file(&tx, f, &path, &rel, size, mtime, cfg)
+                }
+                .with_context(|| path.display().to_string())?;
+                (key, None, None)
             };
-            if let Some(t) = tracker.as_deref_mut() {
-                t.remember(rel, proof, key, eligible);
-            }
             if !pending.is_empty() && pending.len() >= cfg.region_workers {
                 flush_regions(&tx, &mut pending, cfg, parents, None)?;
             }
-            tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
-                .execute(params![key, r.get::<_, i64>(0)?])?;
+            tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
+                .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
         }
         flush_regions(&tx, &mut pending, cfg, parents, None)?;
     }
@@ -512,12 +533,14 @@ fn tracked_inner(
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             let path = src.join(r.get::<_, String>(1)?);
-            let m = metadata(&path)?;
-            ensure!(
-                m.is_dir() && stamp(&m)? == r.get::<_, i64>(2)?,
-                "directory changed: {}",
-                path.display()
-            );
+            if online.is_none() {
+                let m = metadata(&path)?;
+                ensure!(
+                    m.is_dir() && stamp(&m)? == r.get::<_, i64>(2)?,
+                    "directory changed: {}",
+                    path.display()
+                );
+            }
             let mut tree = Builder::new(DIR, cfg);
             let mut child =
                 tx.prepare_cached("SELECT name,node FROM scan WHERE parent=? ORDER BY name")?;
@@ -533,9 +556,6 @@ fn tracked_inner(
     let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
     if cfg.strict {
         crate::maintenance::strict_root(&tx, root, (bytes / 8).min(64 << 20) as usize)?;
-    }
-    if let Some(t) = tracker.as_deref_mut() {
-        t.validate(&src)?;
     }
     let created = match publication.created {
         Some(timestamp) => timestamp,
@@ -557,9 +577,19 @@ fn tracked_inner(
     if let Some(req) = request {
         store::receipt(&tx, req, &id.to_string())?;
     }
-    tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE scan; DROP TABLE prior;")?;
+    tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE prior;")?;
     let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
-    crate::volume::commit(tx)?;
+    let policy = online.map(|r| r.policy);
+    crate::volume::commit_checked(tx, |tx| {
+        if let Some(t) = tracker.as_deref_mut() {
+            t.validate(&src).context(LiveCaptureFailure)?;
+        }
+        if let Some(policy) = policy {
+            policy.validate(tx, &src).context(LiveCaptureFailure)?;
+        }
+        tx.execute_batch("DROP TABLE scan")?;
+        Ok(())
+    })?;
     if let Some(t) = tracker {
         t.committed(id, root);
     }
