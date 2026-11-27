@@ -1,0 +1,89 @@
+# MCDR 前端与 Prime Backup 对齐说明
+
+Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同一个 Rust 仓库。插件跟随 MCDR 运行，停掉游戏 JVM 后仍能等待回滚回执。世界数据、历史导入和回滚前保护备份均由 Rust 处理。
+
+## 安装与首次验证
+
+1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、支持 UDS / AVP2 的 `anvil-vault`（本仓库 `edc7177` 起）。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
+2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD --allow-rollback`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。仅做备份时可省略回滚开关，此时请避免执行 `back`，因为 AVP2 在服务端执行回滚任务时才检查开关。
+3. 把 `AnvilVault-v0.1.0.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
+4. 执行 `!!av status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
+
+最小配置示意，替换为 `world-info` 给出的实际实例号。
+
+```json
+{
+  "repository": "D:/vault",
+  "executable": "D:/tools/anvil-vault.exe",
+  "instance": "0123456789abcdef0123456789abcdef",
+  "prefix": "!!av"
+}
+```
+
+请让 MCDR 直接管理前台游戏进程。支持列表启动参数的 MCDR 可使用 `start_command: [java, -jar, server.jar, nogui]`。使用包装脚本时，脚本必须等待实际 JVM 并传回它的退出码。禁用外部守护器的自动重启，以及其他插件、RCON 和定时脚本对同一世界的保存、停服、重启操作。MCDR 从非正常退出的包装器无法推断子进程是否仍在写世界。使用正确的 MCDR handler，确认它能区分玩家聊天和真正的服务端日志。
+
+## 命令与权限
+
+| 命令（省略前缀） | MCDR 等级 | 行为 |
+| --- | ---: | --- |
+| `help` | 0 | 显示用法 |
+| `make [备注]` | 1 | 创建手动严格备份，备注允许中文和空格，上限 4096 UTF-8 字节 |
+| `list [页码] [--all]` | 1 | 按时间从新到旧，同秒按 ID 降序，每页 10 条。默认隐藏本库生成的回滚前保护快照。可点击详情或下一页 |
+| `show <ID>` | 1 | 显示快照号、本机时间、类型及备注。ID 接受 `17` 或 `#17` |
+| `status` | 1 | 显示前端正在进行的操作、本地处置阶段与后端未释放世界请求号 |
+| `back [ID]` | 2 | 无参数时选择最新的非 `rollback-protection` 快照。确认的是显示的固定 ID。显式 ID 可以恢复保护快照 |
+| `delete <ID>` | 2 | 显示固定目标，确认后提交单快照删除 |
+| `confirm` / `abort` | 2 | 只接受原发起者。可取消待确认操作和回滚倒计时。开始停服后继续由后端处理 |
+| `database validate` | 4 | 通过后端 `verify` 校验整个仓库，返回快照和对象数 |
+
+同一时刻只接受一项修改操作，包括等待确认、停服、维护和释放。重复点击给出忙提示。最多并发四项只读查询。后端在独占任务期间也可能返回 busy。AVP2 正序列出快照，界面的新到旧列表和不带 ID 的 `back` 逐页读取**元数据**。历史很长时，已知 ID 的 `show` 和 `back ID` 可以直接定位。并发的外部增删会影响翻页，部署时应只有一个世界管理器。
+
+## 保存、回滚和定时备份
+
+在线 `make` 等待 `save-off` 的成功日志，接着执行 `save-all flush`。它收到服务端保存完成日志才向 Rust 提交 `saved backup-strict`。成功回执必须匹配实例、请求 UUID、操作和正整数快照号，之后才执行 `save-on`。最后等待开启自动保存的成功日志，释放世界请求。玩家聊天、控制台输入和部分匹配均不能触发确认。模组自有数据库或异步写盘如果晚于游戏保存日志完成，应改用停服备份。
+
+回滚确认后，原本在线的服务器由 MCDR 软停。插件等待对应的 `on_server_stop`、退出码 0、PID 消失并核对进程代次。Rust 严格全读生成保护快照，再切换到目标。前端只在回执中的目标等于指定 ID 且保护 ID 大于目标时启动游戏。停服期间执行手动备份或回滚，要求本次加载的插件已观察到正常退出，并保持原有停服状态。加载插件前就已停掉的服务器可用离线 CLI 处理。保护快照只由 Rust 创建一次。
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `allow_imported_rollback` | false | PB 导入记录默认不允许通过聊天回滚。先把目标导出到临时目录，确认顶层和当前世界完全一致，再设为 true。不会自动剥掉一层 `world/` |
+| `save_off_regex` / `save_on_regex` | `Automatic saving is now disabled` / `enabled`，允许 `System chat: ` 前缀 | 修改语言、服务端或代理后，用该服真实输出配置完整正则列表 |
+| `saved_regex` | `Saved the game`、`Saved the world`、`System chat: Saved the game` | 每个表达式都对 handler 解析后的完整消息执行 `fullmatch` |
+| `save_timeout_seconds` / `stop_timeout_seconds` | 600 / 180 | 每个保存确认步骤和正常停服的最长等待秒数 |
+| `confirm_seconds` / `countdown_seconds` | 60 / 10 | 确认有效期和回滚停服前倒计时 |
+| `interval_minutes` | 0 | 大于零启用在线定时备份，类型为 `automatic`。手动备份成功会重新计算间隔。忙、停服和待接管状态跳过本次 |
+| `require_player_activity` | false | 启用后，有玩家在线或上次成功备份后有人加入、离开才备份。最后一人离开后可保存最后一次。在线热加载期间人数未知，按有活动处理，直到观察到下一次启停 |
+
+## 故障和人工接管
+
+`config/anvil_vault/pending.json` 在第一次改变游戏状态之前记录原实例、仓库、UUID、操作和阶段。IPC 报错按原 ID 原参数有限重试。超时、错误回执、插件重载或后端重启后遇到不确定状态，前端保留记录并阻止新修改。它不会根据旧的 `done` 自动恢复游戏。重启 MCDR 时须避免其默认自动启动游戏，必要时用 `mcdreforged start --no-server-start`。
+
+1. 暂停定时器和其他写入方，确认旧管理器已退出。保留 `pending.json`，检查 `!!av status`、MCDR 日志与 `anvil-vault ctl REPO world-info`，核对实例、实际 JVM 和世界路径。
+2. 记录中的 `prepare` 表示可能已经 `save-off` 或停服但尚未提交。`submit` 表示请求可能被接收，可用 `ctl REPO world-wait INSTANCE UUID 0` 检查。维护操作用 `world-admin-wait`。若不存在该 ID，须同时检查 `world-info` 和后端在线状态，不能只凭一次连接错误判断没有请求。
+3. 对已提交的世界任务，等到终态并核对整条回执和快照。`callback` 表示 `save-on` 或启动可能已经执行。`release` 表示游戏回调已经返回。管理员应根据实际进程和保存状态决定是否需要补做回调。处理完成后，使用**同一个** ID 执行 `ctl REPO world-release INSTANCE UUID`，确认 `released`。维护任务无需 `world-release`。未提交的准备失败须由管理员在检查游戏后决定是否重新开启自动保存。
+4. 确认服务没有遗留世界任务、实际状态安全后，把该次 `pending.json` **移出插件数据目录留档**。遇到 `rollback_fence` 或 `uncertain` 请先按 [AVP2 恢复说明](SERVICE.md) 检查保留目录。仅移动本地记录不会解除 Rust 的回滚保护。
+
+## Prime Backup 1.14.0 源码核对
+
+核对版本为 TISUnion/PrimeBackup 的 `45669a2`。下表列出会改变值班操作或恢复结果的差异。
+
+| PB 实现位置 | 接入 Anvil Vault 时的处理 |
+| --- | --- |
+| `mcdr/task/backup/create_backup_task.py`、`mcdr/mcdr_entrypoint.py`、`config/server_config.py` | 沿用三条默认保存完成正则和 10 分钟默认超时。PB 把恢复自动保存放在 `finally`，还会在停服事件中唤醒保存等待。本插件将停服视为进程状态改变，并按 AVP2 成功回执决定何时恢复写入 |
+| `mcdr/task/backup/restore_backup_task.py` | 沿用固定目标、确认、可中止倒计时及原本停服则保持停服。PB 的回滚前临时备份可配置。Vault 由 Rust 强制创建 `rollback-protection` 并在回执中返回 ID |
+| `config/backup_config.py`、`config/restore_config.py` | PB 的 `targets`、`ignore_patterns`、`retain_patterns` 会影响哪些目录被备份、哪些现有文件在恢复时保留。Vault 回滚切换整个配置的世界目录，当前目录中仅靠 PB 规则保留的文件会随旧世界一起移走。导入后先恢复到隔离目录，核对是否有 `world/` 外层或多个目标，之后再对生产目录执行 `back` |
+| `types/backup_filter.py`、`mcdr/task/backup/{list_backup_task,delete_backup_task}.py` | PB 有 temporary、hidden、protected 等独立标签。默认列表和裸回滚使用不同过滤规则，protected 可阻止删除。Vault 的 PB 导入保留时间（秒）及备注（PB 的纳秒精度不保留，同秒以 Vault ID 排序），类型为 `imported`。原标签和 creator 未进入快照元数据。导入记录会出现在默认列表及裸回滚候选中，但未启用导入回滚开关时只提示该 ID，不会停服。删除无法代为执行旧 protected 策略。按导入报告中的 **Vault ID** 操作 |
+| `mcdr/crontab_job/scheduled_backup_job.py` | 实现间隔、停服跳过、手动后重置、可选活动检测及最后一人离开后的备份。PB 还支持 cron、有效玩家规则和任务重试配置。插件这里按所有加入、离开事件计数 |
+| `mcdr/command/commands.py`、`config/command_config.py` | 对齐常用命令与权限，确认和取消要求原发起者仍有 2 级权限。`prune`、标签编辑、PB fileset/blob 管理、高级过滤和 fail-soft 恢复没有映射到聊天命令。PB 的文件块与 pack 解析由独立的 [直接导入器](PRIME_IMPORT.md) 负责 |
+
+## 开发与复测
+
+从仓库根目录、在装有 MCDR 的 Python 环境中运行。
+
+```text
+python -m mcdreforged pack -i mcdr -o dist --ignore-patterns "**/__pycache__/**" "*.pyc"
+python tests/test_mcdr.py -v
+python tests/mcdr_smoke.py PATH_TO_ANVIL_VAULT dist/AnvilVault-v0.1.0.mcdr
+```
+
+烟测在临时目录创建真实仓库，启动 Rust 守护服务，由真实 MCDR 加载打包好的插件，驱动一个读写标准输入输出的模拟游戏进程。测试覆盖玩家聊天与权限、备份备注、确认取消、文件回滚、保护快照、整库校验和删除。单元测试覆盖不正常退出、掉线重发、重载、错误回执和最后一名玩家离开。目标 Minecraft 发行版、模组的写盘完成时点和本地化日志需在该服务端演练。

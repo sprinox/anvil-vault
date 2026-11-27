@@ -1,0 +1,367 @@
+"""一个 MCDR 进程协调一个世界。耗时的 IPC 和等待均在工作线程。"""
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from .peer import Peer, TransportError, positive
+
+
+DEFAULTS = {
+    'allow_imported_rollback': False, 'prefix': '!!av', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
+    'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled'],
+    'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
+    'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled'],
+    'save_timeout_seconds': 600, 'stop_timeout_seconds': 180,
+    'confirm_seconds': 60, 'countdown_seconds': 10, 'interval_minutes': 0, 'require_player_activity': False,
+}
+
+
+def sync_directory(path):
+    if os.name == 'posix':
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class Journal:
+    def __init__(self, folder):
+        self.path = Path(folder) / 'pending.json'
+
+    def save(self, record, phase):
+        # 初次用 x 排除覆盖旧请求；后续相同请求原子替换。残缺记录也会阻止新任务。
+        first = 'phase' not in record
+        record['phase'] = phase
+        dest = self.path if first else self.path.with_suffix('.tmp')
+        with dest.open('x' if first else 'w', encoding='utf8') as f:
+            json.dump(record, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if not first:
+            os.replace(dest, self.path)
+        sync_directory(self.path.parent)
+
+    def clear(self):
+        self.path.unlink()
+        sync_directory(self.path.parent)
+
+
+class Runtime:
+    def __init__(self, server, config):
+        self.server = server
+        self.cfg = config
+        self.peer = Peer(config)
+        self.journal = Journal(server.get_data_folder())
+        self.patterns = {}
+        for name in ('save_off', 'saved', 'save_on'):
+            values = config[name + '_regex']
+            if not isinstance(values, list) or not values:
+                raise ValueError('请配置保存回执正则 ' + name)
+            self.patterns[name] = [re.compile(s) for s in values]
+        for name in ('confirm_seconds', 'stop_timeout_seconds', 'save_timeout_seconds', 'countdown_seconds', 'interval_minutes'):
+            minimum = 0 if name in ('countdown_seconds', 'interval_minutes') else 1
+            if type(config[name]) is not int or not minimum <= config[name] <= 525600:
+                raise ValueError('无效配置 ' + name)
+        for name in ('allow_imported_rollback', 'require_player_activity'):
+            if type(config[name]) is not bool:
+                raise ValueError('无效的布尔配置：' + name)
+        self.cv = threading.Condition()
+        self.closed = threading.Event()
+        self.generation = 0
+        self.last_exit = None
+        self.listening = None
+        self.matched = False
+        self.prompt = None
+        self.writer = None
+        self.read_slot = threading.BoundedSemaphore(4)
+        self.interval_start = time.monotonic()
+        # 热加载时已有玩家数未知。宁可多备一次，直到观测到新的游戏进程。
+        self.players_known = not server.is_server_running()
+        self.players = set()
+        self.activity = 0
+        self.saved_activity = 0
+
+    def close(self):
+        with self.cv:
+            self.closed.set()
+            self.cv.notify_all()
+
+    def check_open(self):
+        if self.closed.is_set():
+            raise RuntimeError('插件正在卸载')
+
+    def lifecycle(self, code):
+        with self.cv:
+            self.generation += 1
+            self.last_exit = code
+            self.players_known = True
+            self.players.clear()
+            self.cv.notify_all()
+
+    def player(self, name, joined):
+        with self.cv:
+            self.activity += 1
+            if joined:
+                self.players.add(name)
+            else:
+                self.players.discard(name)
+
+    def want_scheduled_backup(self):
+        with self.cv:
+            return (not self.cfg['require_player_activity'] or not self.players_known
+                    or bool(self.players) or self.activity != self.saved_activity)
+
+    def info(self, info):
+        if not info.is_from_server or info.is_user or not isinstance(info.content, str):
+            return
+        with self.cv:
+            if self.listening and any(r.fullmatch(info.content) for r in self.patterns[self.listening]):
+                self.matched = True
+                self.cv.notify_all()
+
+    def launch(self, source, name, fn, *, read=False, quiet=False):
+        with self.cv:
+            if self.closed.is_set():
+                return
+            if read:
+                busy = not self.read_slot.acquire(blocking=False)
+            else:
+                busy = self.writer is not None or self.journal.path.exists()
+            if busy:
+                if not quiet:
+                    source.reply('已有任务或待处置回执，请用 status 查看')
+                return
+            if not read:
+                self.writer = name
+
+            def work():
+                error = None
+                result = None
+                try:
+                    result = fn()
+                except Exception as exc:
+                    held = '；请查看 status 和 pending.json，人工核实后接管' if self.journal.path.exists() else ''
+                    error = f'{name} 未完成：{exc}{held}'
+                finally:
+                    with self.cv:
+                        if read:
+                            self.read_slot.release()
+                        else:
+                            self.prompt = self.writer = None
+                if error:
+                    self.server.logger.warning(error)
+                    source.reply(error)
+                elif result:
+                    notify, message = result
+                    notify(message)
+            threading.Thread(target=work, name='AnvilVault-' + name, daemon=True).start()
+
+    def status(self, source):
+        with self.cv:
+            name = self.writer or '空闲'
+        source.reply(f'前端：{name}')
+        if self.journal.path.exists():
+            data = json.loads(self.journal.path.read_text(encoding='utf8'))
+            source.reply(f"持久请求：{data['id']} {data['op'].split()[0]} {data['phase']}")
+        source.reply('后端未释放世界请求：' + self.peer.active())
+
+    def preflight(self):
+        self.check_open()
+        if self.server.get_plugin_instance('prime_backup') is not None:
+            raise RuntimeError('请先卸载 Prime Backup，再由 Anvil Vault 接管世界')
+        active = self.peer.active()
+        if active != '-':
+            raise RuntimeError('后端尚有未释放的世界请求 ' + active)
+
+    def decision(self, source, action):
+        with self.cv:
+            p = self.prompt
+            if not p or p['owner'] != source or not source.has_permission(2):
+                source.reply('没有属于你的待确认操作')
+                return
+            if p['state'] not in (('open',) if action == 'confirm' else ('open', 'confirmed')):
+                source.reply('已过确认或取消窗口')
+                return
+            p['state'] = 'confirmed' if action == 'confirm' else 'aborted'
+            self.cv.notify_all()
+
+    def confirm(self, source, action, item):
+        prefix = self.cfg['prefix']
+        with self.cv:
+            p = self.prompt = {'owner': source, 'state': 'open'}
+            if item.kind == 'imported':
+                source.reply('PB 导入快照仅保留时间与备注，请人工核对原临时、保护标签及恢复目录范围')
+            source.reply(f'{action} 目标 {item.display()}。{self.cfg["confirm_seconds"]} 秒内输入 {prefix} confirm 或 {prefix} abort')
+            if not self.cv.wait_for(lambda: self.closed.is_set() or p['state'] != 'open', self.cfg['confirm_seconds']):
+                raise RuntimeError('确认超时')
+            self.check_open()
+            if p['state'] != 'confirmed':
+                raise RuntimeError('已取消')
+            if action == '回滚' and self.server.is_server_running():
+                seconds = self.cfg['countdown_seconds']
+                self.server.broadcast(f'将在 {seconds} 秒后停服回滚到 #{item.id}，发起者可用 {prefix} abort 取消')
+                self.cv.wait_for(lambda: self.closed.is_set() or p['state'] == 'aborted', seconds)
+            self.check_open()
+            if p['state'] == 'aborted' or not source.has_permission(2):
+                raise RuntimeError('已取消或权限发生变化')
+            self.prompt = None
+
+    def assert_game(self, generation, pid):
+        self.check_open()
+        if (self.generation != generation or self.server.is_server_running() != (pid is not None)
+                or self.server.get_server_pid() != pid):
+            raise RuntimeError('游戏进程状态已变化')
+
+    def acknowledged(self, generation, pid, cmd, ack):
+        with self.cv:
+            self.assert_game(generation, pid)
+            self.listening, self.matched = ack, False
+            try:
+                # 先挂接等待，再写 stdin，快速服可以立即返回回执。
+                self.server.execute(cmd)
+                ok = self.cv.wait_for(lambda: self.matched or self.closed.is_set() or self.generation != generation,
+                                      self.cfg['save_timeout_seconds'])
+                self.assert_game(generation, pid)
+                if not ok or not self.matched:
+                    raise RuntimeError(cmd + ' 未收到服务端确认')
+            finally:
+                self.listening = None
+
+    def stop_cleanly(self, generation, pid):
+        with self.cv:
+            self.assert_game(generation, pid)
+            if not self.server.stop():
+                raise RuntimeError('软停服请求未成功')
+            self.cv.wait_for(lambda: self.closed.is_set() or self.generation != generation,
+                             self.cfg['stop_timeout_seconds'])
+            self.assert_game(generation + 1, None)
+            if self.last_exit != 0:
+                raise RuntimeError('游戏进程未正常退出，退出码 ' + str(self.last_exit))
+
+    def record(self, op, running):
+        return {'id': str(uuid.uuid4()), 'instance': self.peer.instance, 'repository': self.peer.repo,
+                'op': op, 'was_running': running}
+
+    def call(self, rec, guard, verb, *args):
+        # 含糊的提交/释放回执只能用原 ID 和原参数重发。格式错误直接进入人工处置。
+        for attempt in range(3):
+            guard()
+            try:
+                return self.peer.message(rec['id'], rec['op'], 'world-' + verb,
+                                         rec['instance'], rec['id'], *args)
+            except TransportError:
+                if attempt == 2:
+                    raise
+                self.closed.wait(1)
+
+    def result(self, rec, phase, guard):
+        self.journal.save(rec, 'submit')
+        admin = phase is None
+        prefix = 'admin-' if admin else ''
+        args = [] if admin else [phase]
+        state, value = self.call(rec, guard, prefix + 'submit', *args, *rec['op'].split())
+        while state in ('queued', 'running', 'waiting'):
+            state, value = self.call(rec, guard, prefix + 'wait', '1000')
+        guard()
+        if state != 'done':
+            if admin and state in ('failed', 'cancelled', 'skipped'):
+                self.journal.clear()
+            raise RuntimeError(f'{state} {value}')
+        return value
+
+    def world(self, source, note='', *, target=None, automatic=False):
+        self.preflight()
+        if target is not None:
+            item = self.peer.latest() if target == 0 else self.peer.snapshot(target)
+            if item.kind == 'imported' and not self.cfg['allow_imported_rollback']:
+                raise RuntimeError(f'#{item.id} 是 PB 导入记录：请先独立导出，核对存档根目录和保留规则，再启用 allow_imported_rollback')
+            self.confirm(source, '回滚', item)
+            target = item.id
+            op = f'rollback {target}'
+            self.preflight()
+        else:
+            raw = note.encode()
+            if len(raw) > 4096:
+                raise ValueError('备注超过 4096 UTF-8 字节')
+            op = 'backup-strict'
+            if automatic or raw:
+                op += ' ' + ('automatic' if automatic else 'manual') + ' ' + (raw.hex() or '-')
+        with self.cv:
+            generation = self.generation
+            activity = self.activity
+            pid = self.server.get_server_pid()
+            self.assert_game(generation, pid)
+            if pid is None and (automatic or self.last_exit != 0):
+                raise RuntimeError('当前无在线服务器，且未观测到可用于该操作的正常停服事件')
+            if pid is not None and not self.server.is_server_startup():
+                raise RuntimeError('请等待游戏启动完成')
+        rec = self.record(op, pid is not None)
+        self.journal.save(rec, 'prepare')
+        if target is None and pid is not None:
+            self.acknowledged(generation, pid, 'save-off', 'save_off')
+            self.acknowledged(generation, pid, 'save-all flush', 'saved')
+        elif target is not None and pid is not None:
+            self.stop_cleanly(generation, pid)
+            generation += 1
+        expected_pid = None if target is not None else pid
+        def guard():
+            self.assert_game(generation, expected_pid)
+        value = self.result(rec, 'saved' if target is None else 'stopped', guard)
+        if target is None:
+            summary = '备份完成 #' + str(positive(value))
+        else:
+            match = re.fullmatch(r'target=([0-9]+) protection=([0-9]+)', value)
+            if not match or positive(match[1]) != target or positive(match[2]) <= target:
+                raise ValueError('回滚目标或保护快照回执无效')
+            summary = f'已回滚到 #{target}，回滚前的世界保存在 #{match[2]}'
+        self.journal.save(rec, 'callback')
+        guard()
+        if pid is not None:
+            if target is None:
+                self.acknowledged(generation, pid, 'save-on', 'save_on')
+            elif not self.server.start():
+                raise RuntimeError('回滚已完成，游戏启动失败')
+        self.journal.save(rec, 'release')
+        state, _ = self.call(rec, self.check_open, 'release')
+        if state != 'released':
+            raise ValueError('缺少释放回执')
+        self.journal.clear()
+        if target is None:
+            with self.cv:
+                self.saved_activity = activity
+                self.interval_start = time.monotonic()
+        return self.server.broadcast, summary
+
+    def maintenance(self, source, target=None):
+        self.preflight()
+        op = 'verify'
+        if target is not None:
+            self.confirm(source, '删除', self.peer.snapshot(target))
+            self.preflight()
+            op = f'delete {target}'
+        rec = self.record(op, self.server.is_server_running())
+        result = self.result(rec, None, self.check_open)
+        if (target is None and not re.fullmatch(r'snapshots=[0-9]+ objects=[0-9]+', result)
+                or target is not None and result != '1'):
+            raise ValueError('维护操作回执无效：' + result)
+        self.journal.clear()
+        return source.reply, f'{op} 完成 {result}'
+
+    def schedule(self):
+        seconds = self.cfg['interval_minutes'] * 60
+        if not seconds:
+            return
+        def loop():
+            while not self.closed.wait(max(1, self.interval_start + seconds - time.monotonic())):
+                if time.monotonic() < self.interval_start + seconds:
+                    continue
+                self.interval_start = time.monotonic()
+                if self.server.is_server_startup() and self.want_scheduled_backup():
+                    source = self.server.get_plugin_command_source()
+                    self.launch(source, '定时备份', lambda: self.world(source, automatic=True), quiet=True)
+        threading.Thread(target=loop, daemon=True, name='AnvilVault-timer').start()

@@ -1,0 +1,166 @@
+"""Run with MCDR's Python. Exercises a packed plugin, real MCDR and a real vault daemon.
+
+The disposable game subprocess speaks vanilla stdin/stdout. No Minecraft jar is needed.
+"""
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from ruamel.yaml import YAML
+
+
+GAME = '''import json, sys
+from pathlib import Path
+
+def log(msg): print('[12:34:56] [Server thread/INFO]: ' + msg, flush=True)
+log('Starting minecraft server version 1.20.4')
+log('Done (0.200s)! For help, type "help"')
+for line in sys.stdin:
+    cmd = line.strip().removeprefix('execute at @p run ')
+    if cmd == 'save-off': log('Automatic saving is now disabled')
+    elif cmd == 'save-all flush':
+        log('<Alex> Saved the game')
+        log('await-flush')
+    elif cmd == 'ack-flush': log('Saved the game')
+    elif cmd == 'save-on': log('Automatic saving is now enabled')
+    elif cmd == 'stop': break
+    elif cmd.startswith('tellraw '): log('tellraw ' + str(json.loads(cmd.split(' ', 2)[2])))
+    elif cmd.startswith('player '): log('<Alex> ' + cmd[7:])
+'''
+
+
+def run(root, exe, package):
+    def cli(*args):
+        return subprocess.check_output([exe, *args], cwd=root, encoding='utf8', timeout=15).strip()
+    def ctl(*args):
+        return cli('ctl', repo, *args)
+    repo = root / 'r'
+    game = root / 'server'
+    world = game / 'world'
+    world.mkdir(parents=True)
+    data = world / 'example.dat'
+    data.write_bytes(b'original')
+    (game / 'game.py').write_text(GAME, encoding='utf8')
+    cli('init', repo)
+    subprocess.run([sys.executable, '-m', 'mcdreforged', 'init'], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    yaml = YAML()
+    config_path = root / 'config.yml'
+    conf = yaml.load(config_path)
+    conf.update({'advanced_console': False, 'check_update': False, 'disable_console_color': True,
+                 'start_command': [sys.executable, '-u', 'game.py']})
+    with config_path.open('w', encoding='utf8') as f:
+        yaml.dump(conf, f)
+    shutil.copy(package, root / 'plugins')
+    plugin = root / 'config' / 'anvil_vault'
+    plugin.mkdir(parents=True)
+    with subprocess.Popen([exe, 'serve', repo, world, '--allow-rollback'], stdout=subprocess.PIPE) as daemon:
+        try:
+            assert b'ready' in daemon.stdout.readline()
+            inst = ctl('world-info').split('\t')[1]
+            (plugin / 'config.json').write_text(json.dumps({'executable': str(exe), 'repository': str(repo),
+                'instance': inst, 'countdown_seconds': 1, 'save_timeout_seconds': 10}), encoding='utf8')
+            proc = subprocess.Popen([sys.executable, '-u', '-m', 'mcdreforged', 'start'], cwd=root,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding='utf8', errors='replace', bufsize=1,
+                                    env=dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8'))
+            logs = queue.Queue()
+            thread = threading.Thread(target=lambda: [logs.put(s.rstrip()) for s in proc.stdout], daemon=True)
+            thread.start()
+            def send(s):
+                proc.stdin.write(s + '\n')
+                proc.stdin.flush()
+            def expect(text):
+                end = time.monotonic() + 18
+                seen = []
+                while time.monotonic() < end:
+                    try:
+                        line = logs.get(timeout=.3)
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    seen.append(line)
+                    if text in line:
+                        return line
+                raise AssertionError(f'missing {text!r} in ' + '\n'.join(seen))
+            def terminal():
+                assert ctl('world-info').endswith('\t-')
+                assert not (plugin / 'pending.json').exists()
+            try:
+                expect('Done (0.200s)')
+                send('!!av make example 中文')
+                expect('await-flush')
+                assert ctl('world-list', inst, '0', '10').endswith('\tdone\t-')
+                send('!!av make duplicate')
+                expect('已有任务')
+                send('ack-flush')
+                expect('备份完成 #1')
+                terminal()
+                send('!!av list')
+                expect('共 1 份备份')
+                expect('example 中文')
+                send('!!av show #1')
+                expect('example 中文')
+                send('player !!av delete 1')
+                expect('权限不足')
+                send('!!av delete 1')
+                expect('删除 目标 #1')
+                send('!!av abort')
+                expect('已取消')
+                data.write_bytes(b'before rollback')
+                send('!!av back')
+                expect('回滚 目标 #1')
+                send('!!av confirm')
+                expect('已回滚到 #1，回滚前的世界保存在 #2')
+                terminal()
+                assert data.read_bytes() == b'original'
+                assert 'rollback-protection' in ctl('world-snapshot', inst, '2')
+                send('!!av list --all')
+                expect('共 2 份备份')
+                expect('rollback-protection')
+                send('!!av back')
+                expect('回滚 目标 #1')
+                send('!!av abort')
+                expect('已取消')
+                send('!!av database validate')
+                expect('verify 完成 snapshots=2')
+                send('!!av delete 2')
+                expect('删除 目标 #2')
+                send('!!av confirm')
+                expect('delete 2 完成')
+                terminal()
+                send('stop')
+                assert proc.wait(timeout=20) == 0
+            finally:
+                if proc.poll() is None:
+                    try:
+                        send('!!MCDR server stop')
+                        send('!!MCDR exit')
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc.kill()
+                        proc.wait()
+                thread.join(3)
+                proc.stdin.close()
+                proc.stdout.close()
+        finally:
+            if daemon.poll() is None:
+                try:
+                    ctl('submit', 'smoke-stop', 'stop')
+                    daemon.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    daemon.kill()
+                    daemon.wait()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='avm') as directory:
+        run(Path(directory), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    print('MCDR packed-plugin smoke passed')

@@ -1,0 +1,154 @@
+"""Failure-path regressions for the MCDR/AVP2 lifecycle. Run with MCDR's Python."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcdr'))
+from anvil_vault.peer import Peer, Snapshot, TransportError
+from anvil_vault.runtime import DEFAULTS, Runtime
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.game = Mock()
+        self.game.get_data_folder.return_value = self.tmp.name
+        self.game.get_plugin_instance.return_value = None
+        self.game.get_server_pid.return_value = 42
+        self.game.is_server_running.return_value = self.game.is_server_startup.return_value = True
+        self.cfg = dict(DEFAULTS, instance='a' * 32, save_timeout_seconds=1, countdown_seconds=0)
+        self.rt = Runtime(self.game, self.cfg)
+        self.rt.peer = Mock(instance=self.cfg['instance'], repo='/repo')
+        self.rt.peer.active.return_value = '-'
+        self.rt.peer.snapshot.return_value = Snapshot(1, 100, 'manual', '')
+        self.rt.confirm = Mock()
+        self.game.execute.side_effect = self.ack
+        self.src = Mock()
+
+    def ack(self, cmd):
+        text = {'save-off': 'Automatic saving is now disabled', 'save-all flush': 'Saved the game',
+                'save-on': 'Automatic saving is now enabled'}[cmd]
+        self.rt.info(SimpleNamespace(is_from_server=True, is_user=False, content=text))
+
+    def stop(self, code):
+        self.game.is_server_running.return_value = False
+        self.game.get_server_pid.return_value = None
+        self.rt.lifecycle(code)
+        return True
+
+    def test_save_timeout_and_reload(self):
+        def chat(cmd):
+            if cmd == 'save-off':
+                self.ack(cmd)
+            else:
+                self.rt.info(SimpleNamespace(is_from_server=True, is_user=True, content='Saved the game'))
+        self.game.execute.side_effect = chat
+        with self.assertRaisesRegex(RuntimeError, '未收到'):
+            self.rt.world(self.src)
+        self.rt.peer.message.assert_not_called()
+        self.rt.close()
+        fresh = Runtime(self.game, self.cfg)
+        rejected = Mock()
+        fresh.launch(self.src, '备份', rejected)
+        rejected.assert_not_called()
+        self.src.reply.assert_called_once()
+        self.assertEqual(json.loads(fresh.journal.path.read_text())['phase'], 'prepare')
+
+    def test_submit_and_release_lost_keep_uuid_and_single_callback(self):
+        self.rt.peer.message.side_effect = [TransportError(), ('running', ''), ('done', '7'),
+                                            TransportError(), ('released', '7')]
+        self.rt.world(self.src, automatic=True)
+        calls = [c.args for c in self.rt.peer.message.call_args_list]
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[-2], calls[-1])
+        self.assertEqual({c[0] for c in calls}, {calls[0][0]})
+        self.assertEqual(calls[0][1], 'backup-strict automatic -')
+        self.assertEqual([c.args[0] for c in self.game.execute.call_args_list], ['save-off', 'save-all flush', 'save-on'])
+        self.assertFalse(self.rt.journal.path.exists())
+
+    def test_wrong_terminal_receipt_holds_world(self):
+        self.rt.peer.message.return_value = ('uncertain', 'check disk')
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'):
+            self.rt.world(self.src)
+        self.assertEqual(self.game.execute.call_count, 2)
+        self.assertTrue(self.rt.journal.path.exists())
+        self.assertEqual(self.rt.peer.message.call_count, 1)
+
+    def test_nonzero_stop_never_submits(self):
+        self.game.stop.side_effect = lambda: self.stop(9)
+        with self.assertRaisesRegex(RuntimeError, '退出码 9'):
+            self.rt.world(self.src, target=1)
+        self.rt.peer.message.assert_not_called()
+        self.game.start.assert_not_called()
+
+    def test_wrong_rollback_target_does_not_restart(self):
+        self.game.stop.side_effect = lambda: self.stop(0)
+        self.rt.peer.message.return_value = ('done', 'target=2 protection=3')
+        with self.assertRaises(ValueError):
+            self.rt.world(self.src, target=1)
+        self.game.start.assert_not_called()
+        self.assertTrue(self.rt.journal.path.exists())
+
+    def test_stopped_stays_stopped(self):
+        self.stop(0)
+        self.rt.peer.message.side_effect = [('done', 'target=1 protection=2'), ('released', '')]
+        self.rt.world(self.src, target=1)
+        self.game.stop.assert_not_called()
+        self.game.start.assert_not_called()
+
+    def test_offline_manual_after_clean_shutdown(self):
+        self.stop(0)
+        self.rt.peer.message.side_effect = [('done', '5'), ('released', '')]
+        self.rt.world(self.src)
+        self.game.execute.assert_not_called()
+        self.game.start.assert_not_called()
+
+    def test_foreign_confirm_rejected(self):
+        self.rt.prompt = {'state': 'open', 'owner': self.src}
+        self.rt.decision(Mock(), 'confirm')
+        self.assertEqual(self.rt.prompt['state'], 'open')
+        self.rt.decision(self.src, 'confirm')
+        self.assertEqual(self.rt.prompt['state'], 'confirmed')
+
+    def test_latest_page_skips_protection_and_holes(self):
+        peer = Peer(self.cfg)
+        rows = [Snapshot(2 * i, 100, 'manual', '') for i in range(1, 22)]
+        rows.append(Snapshot(50, 100, 'rollback-protection', ''))
+        peer.snapshots = lambda: iter(rows)
+        peer.snapshot = lambda sid: next(s for s in rows if s.id == sid)
+        self.assertEqual(peer.latest().id, 42)
+        self.assertEqual(peer.page(3, False), ([rows[0]], 21))
+        self.assertEqual(peer.page(1, True)[0][0].id, 50)
+
+    def test_time_order_and_import_guard(self):
+        peer = Peer(self.cfg)
+        rows = [Snapshot(1, 500, 'imported', 'newer'), Snapshot(2, 100, 'manual', 'older')]
+        peer.snapshots = lambda: iter(rows)
+        self.assertEqual(peer.latest(), rows[0])
+        self.assertEqual(peer.page(1, False)[0], rows)
+        self.rt.peer.latest.return_value = rows[0]
+        with self.assertRaisesRegex(RuntimeError, 'allow_imported_rollback'):
+            self.rt.world(self.src, target=0)
+        self.game.stop.assert_not_called()
+        self.assertFalse(self.rt.journal.path.exists())
+
+    def test_idle_last_player_and_reload(self):
+        self.cfg['require_player_activity'] = True
+        self.assertTrue(self.rt.want_scheduled_backup())  # 热加载时人数未知
+        self.rt.lifecycle(None)
+        self.assertFalse(self.rt.want_scheduled_backup())
+        self.rt.player('alex', True)
+        self.rt.player('alex', False)
+        self.assertTrue(self.rt.want_scheduled_backup())
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        self.rt.world(self.src, automatic=True)
+        self.assertFalse(self.rt.want_scheduled_backup())
+
+
+if __name__ == '__main__':
+    unittest.main()

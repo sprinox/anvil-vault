@@ -1,0 +1,9 @@
+{
+  "id": "anvil_vault",
+  "name": "Anvil Vault",
+  "version": "0.1.0",
+  "description": {"zh_cn": "通过本机 Anvil Vault 服务备份和回滚世界", "en_us": "Minecraft world backups and rollbacks via a local Anvil Vault daemon"},
+  "author": "Anvil Vault contributors",
+  "dependencies": {"mcdreforged": ">=2.12.2"},
+  "archive_name": "AnvilVault-v{version}.mcdr"
+}
