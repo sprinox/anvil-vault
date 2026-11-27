@@ -264,6 +264,7 @@ public final class VaultPeer {
     public AdminStatus restoreSnapshot(String job, long snapshotId, boolean durable) throws Exception {
         return submitMaintenance(job, durable ? "restore-durable" : "restore", Long.toString(snapshotId));
     }
+    public AdminStatus rebuildIndex(String job) throws Exception { return submitMaintenance(job, "rebuild-index"); }
     public AdminStatus compactRepository(String job) throws Exception { return submitMaintenance(job, "compact"); }
     private static long positive(String s) throws IOException {
         try { long n = Long.parseLong(s); if (n > 0 && Long.toString(n).equals(s)) return n; }

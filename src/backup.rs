@@ -295,7 +295,7 @@ fn try_region(
 }
 
 fn whole_regions_enabled(version: i32, cfg: Options) -> bool {
-    version == 2
+    version == 3
         && cfg.region_workers > 0
         && cfg.mca
         && cfg.mode != crate::codec::CompressionMode::Store
@@ -437,6 +437,7 @@ fn tracked_inner(
         !repo.starts_with(&src) && !src.starts_with(&repo),
         "source and repository must be disjoint"
     );
+    crate::volume::prepare_append(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(imported) = publication.prime_import
         && let Some(existing) = store::prime_import_status(
@@ -561,7 +562,7 @@ fn tracked_inner(
     }
     tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE scan; DROP TABLE prior;")?;
     let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
-    tx.commit()?;
+    crate::volume::commit(tx)?;
     if let Some(t) = tracker {
         t.committed(id, root);
     }

@@ -257,6 +257,11 @@ fn anchors_survive_deleted_snapshots_and_full_disk() -> Result<()> {
         *byte = state as u8;
     }
     fs::write(&path, &data)?;
+    // The index now stores only locations. Force index growth with distinct
+    // small objects instead of increasing the payload length.
+    for n in 0..400 {
+        fs::write(src.join(format!("tiny-{n}")), n.to_string())?;
+    }
     let failure = backup::run(&mut db, &repo, &src, Options::default()).unwrap_err();
     assert!(format!("{failure:#}").contains("full"));
     drop(db);
@@ -326,7 +331,7 @@ fn region_chains_roll_over_and_survive_gc() -> Result<()> {
         let mut root = tree::Builder::new(tree::DIR, cfg);
         root.push(&tx, Some("sample.mca"), key)?;
         store::publish(&tx, root.finish(&tx)?)?;
-        tx.commit()?;
+        volume::commit(tx)?;
         previous = Some(key);
     }
     let last = store::MAX_REGION_DELTAS as i64 + 3;
@@ -504,37 +509,25 @@ fn unchanged_size_and_timestamp_do_not_mask_changed_bytes() -> Result<()> {
 }
 
 #[test]
-fn old_snapshot_metadata_migrates_atomically_and_verify_detects_damage() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let (repo, world) = (temp.path().join("repo"), temp.path().join("world"));
+fn changed_snapshot_metadata_is_rejected() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let world = tmp.path().join("world");
     fs::create_dir(&world)?;
     store::init(&repo)?;
     let mut db = store::open(&repo)?;
-    for _ in 0..3 {
-        backup::run(&mut db, &repo, &world, Options::default())?;
-    }
-    store::receipt(&db, "instance:job:protection", "2")?;
-    store::record_prime_import(&db, "source", &[7; 32], 20, 12345, 3)?;
-    let seal: store::Key =
-        db.query_one("SELECT seal FROM snapshots WHERE id=3", [], |r| r.get(0))?;
-    db.execute_batch("DROP TRIGGER require_snapshot_metadata; ALTER TABLE snapshots DROP COLUMN metadata_seal; ALTER TABLE snapshots DROP COLUMN note; ALTER TABLE snapshots DROP COLUMN kind; UPDATE snapshots SET seal=zeroblob(32) WHERE id=3")?;
+    let id = backup::run(&mut db, &repo, &world, Options::default())?;
+    db.execute("UPDATE snapshots SET note='changed' WHERE id=?", [id])?;
+    assert!(store::snapshot_info(&db, id).is_err());
+    assert!(maintenance::verify(&mut db).is_err());
     drop(db);
     assert!(store::open(&repo).is_err());
-    let db = rusqlite::Connection::open(repo.join("vault.db"))?;
-    assert!(
-        !db.prepare("SELECT 1 FROM pragma_table_info('snapshots') WHERE name='kind'")?
-            .exists([])?
+    volume::rebuild(&repo)?;
+    assert_eq!(
+        store::snapshot_info(&store::open(&repo)?, id)?
+            .metadata
+            .note,
+        ""
     );
-    db.execute("UPDATE snapshots SET seal=? WHERE id=3", [seal])?;
-    drop(db);
-    let mut db = store::open(&repo)?;
-    for (id, kind) in [(1, "legacy"), (2, "rollback-protection"), (3, "imported")] {
-        assert_eq!(store::snapshot_info(&db, id)?.metadata.kind.as_str(), kind);
-    }
-    assert_eq!(maintenance::verify(&mut db)?.0, 3);
-    let fresh = backup::run(&mut db, &repo, &world, Options::default())?;
-    db.execute("UPDATE snapshots SET note='changed' WHERE id=?", [fresh])?;
-    assert!(store::snapshot_info(&db, fresh).is_err());
-    assert!(maintenance::verify(&mut db).is_err());
     Ok(())
 }

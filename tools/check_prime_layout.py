@@ -50,7 +50,7 @@ def check(exe, source, history, temp):
             roots = list(db.execute('SELECT root FROM snapshots ORDER BY id'))
             frames = list(db.execute('SELECT key,seal FROM objects JOIN frames USING(id) ORDER BY key'))
             print(repo.name, 'db_bytes', path.stat().st_size, 'objects', len(frames), 'payload_bytes',
-                  db.execute('SELECT sum(length(data)) FROM frames').fetchone()[0], flush=True)
+                  db.execute('SELECT sum(len) FROM frames').fetchone()[0], flush=True)
             return roots, frames
 
     assert layout(imported) == layout(native), 'native snapshots or encoded frames differ'

@@ -105,7 +105,8 @@ pub fn delete_request(
     if let Some(req) = request {
         store::receipt(&tx, req, &count.to_string())?;
     }
-    tx.commit()?;
+    crate::volume::finish_delete(tx)?;
+    crate::volume::reclaim_after_delete(db)?;
     Ok(count)
 }
 pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
@@ -148,7 +149,7 @@ fn plan_region_reads(db: &Connection, reachable_only: bool) -> Result<()> {
     };
     let mut links = db.prepare(&format!(
         "SELECT s.id,p.id FROM {scope} s CROSS JOIN frames f ON f.id=s.id
-         JOIN objects p ON p.key=substr(f.data,1,32) AND p.id<s.id
+         JOIN objects p ON p.key=f.base AND p.id<s.id
          WHERE f.codec IN (11,12) ORDER BY s.id"
     ))?;
     let mut mark_parent = db.prepare(
@@ -170,7 +171,7 @@ fn plan_region_reads(db: &Connection, reachable_only: bool) -> Result<()> {
 #[test]
 fn read_plan_groups_interleaved_chains_without_expanding_scope() -> Result<()> {
     let db = Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE objects(id INTEGER PRIMARY KEY,key BLOB UNIQUE); CREATE TABLE frames(id INTEGER PRIMARY KEY,codec INTEGER,data BLOB); CREATE TABLE verify_data(id INTEGER PRIMARY KEY); INSERT INTO verify_data VALUES(1),(3),(5)")?;
+    db.execute_batch("CREATE TABLE objects(id INTEGER PRIMARY KEY,key BLOB UNIQUE); CREATE TABLE frames(id INTEGER PRIMARY KEY,codec INTEGER,base BLOB); CREATE TABLE verify_data(id INTEGER PRIMARY KEY); INSERT INTO verify_data VALUES(1),(3),(5)")?;
     for (id, parent) in [(1u8, 0), (2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (7, 99)] {
         db.execute("INSERT INTO objects VALUES(?,?)", params![id, [id; 32]])?;
         db.execute(
@@ -229,7 +230,11 @@ pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
         } else {
             db.prepare_cached("INSERT OR IGNORE INTO verify_data(id) VALUES(?)")?
                 .execute([id])?;
-            let parent:Option<Key>=db.prepare_cached("SELECT CASE WHEN codec IN (8,11,12) THEN substr(data,1,32) END FROM frames WHERE id=?")?.query_row([id],|r|r.get(0))?;
+            let parent: Option<Key> = db
+                .prepare_cached(
+                    "SELECT CASE WHEN codec IN (8,11,12) THEN base END FROM frames WHERE id=?",
+                )?
+                .query_row([id], |r| r.get(0))?;
             if let Some(k) = parent {
                 let cid = edge(db, id, DATA, k)?;
                 db.prepare_cached("INSERT OR IGNORE INTO pending_verify VALUES(?)")?
@@ -346,7 +351,10 @@ fn verify_lanes(
     Ok(workers)
 }
 
-fn audit(tx: &Connection, resources: Option<crate::resources::WorkerBudget>) -> Result<(u64, u64)> {
+pub(crate) fn audit(
+    tx: &Connection,
+    resources: Option<crate::resources::WorkerBudget>,
+) -> Result<(u64, u64)> {
     let payloads = resources.is_some();
     let cache_bytes = resources.map_or(0, |r| r.verify_cache());
     let progress = payloads && std::env::var_os("ANVIL_VERIFY_PROGRESS").is_some();

@@ -110,8 +110,14 @@ impl Service {
         }
         let writes = op.starts_with("backup")
             || op.starts_with("delete")
-            || matches!(op, "compact" | "rollback");
+            || matches!(op, "compact" | "rebuild-index" | "rollback");
         let _lock = store::job_lock(&self.repo, writes)?;
+        if op == "rebuild-index" {
+            self.tracker.reset();
+            self.parents = store::RegionParents::for_service();
+            crate::volume::rebuild(&self.repo)?;
+            return Ok("rebuilt and verified".into());
+        }
         let mut db = store::open(&self.repo)?;
         let request = format!("{}:{id}", self.instance);
         if op.starts_with("backup") {
@@ -180,7 +186,7 @@ impl Service {
                 Ok(format!("snapshots={s} objects={o}"))
             }
             ["compact"] => {
-                db.execute_batch("VACUUM")?;
+                crate::volume::compact(&mut db)?;
                 Ok("compacted".into())
             }
             ["delete", n] | ["delete-range", n, _] => {

@@ -189,6 +189,8 @@ def repository_metrics(repo: Path) -> dict[str, int | float]:
             "snapshot_count": snapshots,
             "object_count": objects,
             "vault_database_bytes": database.stat().st_size,
+            "pack_count": len(list((repo / "packs").glob("*.avp"))),
+            "pack_bytes": sum(p.stat().st_size for p in (repo / "packs").glob("*.avp")),
         }
     )
     return result

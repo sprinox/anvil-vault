@@ -1007,6 +1007,7 @@ where
 
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
     let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
+    crate::volume::prepare_append(db)?;
     let mut chunks = ChunkCache::default();
     let parents = store::RegionParents::with_region_budget(resources.cache_bytes);
     let mut loose = LooseParents::new(&source_root, &hash_method);
@@ -1097,7 +1098,7 @@ where
         );
         let snapshot_id = store::publish_at_with_metadata(&tx, root, created, &metadata)?;
         store::record_prime_import(&tx, &source, &fingerprint, source_id, created, snapshot_id)?;
-        tx.commit()?;
+        crate::volume::commit(tx)?;
         emit(&ImportEvent {
             index: index + 1,
             total,

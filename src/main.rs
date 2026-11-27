@@ -1,4 +1,3 @@
-mod archive;
 mod backup;
 mod codec;
 mod daemon;
@@ -11,9 +10,10 @@ mod restore;
 mod store;
 mod tracking;
 mod tree;
+mod volume;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault compact REPO\nanvil-vault export-packs REPO ARCHIVE\nanvil-vault packed-list|packed-verify ARCHIVE\nanvil-vault packed-restore ARCHIVE ID NEW_FOLDER [--durable]\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault compact REPO\nanvil-vault rebuild-index REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -49,9 +49,6 @@ fn main() -> Result<()> {
     }
     let cmd = args[0].to_str().context("invalid command")?;
     let repo = Path::new(args.get(1).context(USAGE)?);
-    if cmd.starts_with("packed-") {
-        return archive::command(cmd, repo, &args[2..]);
-    }
     if matches!(cmd, "start" | "serve" | "ctl") {
         return daemon::command(cmd, repo, &args[2..]);
     }
@@ -71,14 +68,17 @@ fn main() -> Result<()> {
                     | "compact"
                     | "prime-import"
                     | "prime-import-db"
+                    | "rebuild-index"
                     | "prime-import-status"
             ),
         )?
     };
+    if cmd == "rebuild-index" && args.len() == 2 {
+        return volume::rebuild(repo);
+    }
     let mut db = store::open(repo)?;
     let number = |i: usize| -> Result<i64> { Ok(args[i].to_str().context("invalid id")?.parse()?) };
     match (cmd, args.len()) {
-        ("export-packs", 3) => archive::export(&mut db, repo, Path::new(&args[2]))?,
         ("prime-import-status", 6) => {
             let source = Path::new(&args[2])
                 .canonicalize()?
@@ -243,7 +243,7 @@ fn main() -> Result<()> {
             )?;
             println!("verified {s} snapshots, {o} objects");
         }
-        ("compact", 2) => db.execute_batch("VACUUM")?,
+        ("compact", 2) => volume::compact(&mut db)?,
         _ => bail!(USAGE),
     }
     if metrics::enabled() {

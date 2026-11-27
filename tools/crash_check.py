@@ -42,9 +42,12 @@ def main():
         with payload.open("wb") as f:
             for _ in range(128):
                 f.write(os.urandom(1 << 20))
-        db, journal = repo / "vault.db", repo / "vault.db-journal"
-        start = db.stat().st_size
-        kill_when(["backup", repo, world], lambda: db.stat().st_size > start + (8 << 20))
+        journal = repo / "vault.db-journal"
+        def pack_bytes():
+            return sum(p.stat().st_size for p in (repo / "packs").glob("*.avp"))
+
+        start = pack_bytes()
+        kill_when(["backup", repo, world], lambda: pack_bytes() > start + (8 << 20))
         assert len(run("list", repo).splitlines()) == 1
         run("verify", repo)
         run("restore", repo, "1", work / "first")

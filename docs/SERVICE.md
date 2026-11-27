@@ -44,7 +44,7 @@ ctl REPO world-release INSTANCE OTHER_ID
 
 每个快照都有 `id`、`created`（Unix 秒）、`kind` 和 `note`。自动任务在 Java 中指定 `AUTOMATIC`，用户操作指定 `MANUAL`。回滚时 Rust 创建 `rollback-protection` 快照，并在备注记录目标快照号和请求号。新导入的 Prime 快照标为 `imported`，直接导入保留原时间（秒）和 `comment`。备注上限为 4096 个 UTF-8 字节，允许空字符串、中文、制表符和换行。超限会报错，原文不会被截短。
 
-首次打开旧库时，Rust 在一个 SQLite 事务中校验原快照记录，保留编号、时间和内容根，再补齐元数据。可由旧回执或导入映射识别的快照分别标为 `rollback-protection` 或 `imported`，其余显示为 `legacy`，原库没有记录的备注为空。升级前请排空旧服务并保留仓库副本，升级后所有写入方使用新版。备份元数据、快照及服务回执随同一个仓库事务提交。详情、列表、恢复和全库 `verify` 都核对快照元数据的校验值。
+v3 将快照元数据、服务回执和快照根一起发布。详情、列表、恢复和全库 `verify` 都核对快照元数据的校验值。运维人员可停服后运行 `rebuild-index REPO` 从目录和分卷恢复索引，见 [v3 仓库说明](ARCHIVE.md)。
 
 ```java
 // 首次部署可用 VaultPeer.initialize / startBackend / discoverInstance，随后保存实例号。
@@ -68,7 +68,7 @@ if (!audit.state().equals("done")) throw new java.io.IOException(audit.result())
 | --- | --- |
 | `backup`、`rollback`、`step` | 协调保存、停服和恢复。需要依赖时，向 `backup` 或 `rollback` 的重载传入前置请求 ID。 |
 | `listSnapshots`、`getSnapshot` | 立即读取已提交元数据。遇到独占作业返回 busy，可重试。同一页按 ID 递增，翻页期间新增或删除版本会影响后续页。 |
-| `verifyDatabase`、`restoreSnapshot`、`deleteSnapshot`、`compactRepository` | 返回持久任务状态和请求号。`restoreSnapshot` 导出到新目录，切换正在使用的世界请调用 `rollback`。 |
+| `verifyDatabase`、`restoreSnapshot`、`deleteSnapshot`、`compactRepository`、`rebuildIndex` | 返回持久任务状态和请求号。`restoreSnapshot` 导出到新目录，切换正在使用的世界请调用 `rollback`。 |
 | `submitMaintenance`、`submitAfter`、`stepMaintenance` | 提交维护命令或带前置条件的任务，并按 ID 等待结果。支持 `delete-range`、`watch`、`stop` 等原有操作。管理器重启后可以用原请求号查询。 |
 | `health`、`jobs`、`cancel` | 检查服务和回滚栅栏、列出最近 128 个请求、取消队列中的任务。终态和执行中的任务遵循原有取消规则。 |
 | `activeWorldJob`、`inspectWorldJob`、`releaseHandledWorldJob`、`resolveRollback` | 用于管理器重启后的人工接管。只有运维确认实际世界状态后才释放任务或解除栅栏。 |
@@ -93,7 +93,7 @@ admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
 
 ## 其他任务
 
-`ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。
+`ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`rebuild-index` 独占重建索引，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。
 
 作业按提交顺序串行；`--after` 只能引用已存在、最终成功的前置任务，否则跳过。运行中的作业不可取消。服务离线时队列可能仍能接受请求，但不会执行它。已生成的保护快照是可独立列出、恢复和验证的正式版本，不是临时目录；它仍可被显式删除。不要在未核实恢复结果前执行覆盖保护版本的清理策略。
 

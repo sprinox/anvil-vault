@@ -1,5 +1,7 @@
 # AVLT v1 存储格式
 
+> 当前仓库采用 [v3 分卷格式](ARCHIVE.md)。下文记录旧实验格式及沿用的对象编码。
+
 ## 文件与身份
 
 `vault.db` 是 SQLite 3 文件，`application_id=0x41564c54`，`user_version=1`。动态数据均由数据库事务管理。`vault.conf` 只影响后续备份。默认 DELETE 回滚日志、`synchronous=EXTRA`、macOS `fullfsync=ON`。一个写入者可并发于一致性读事务，锁等待超时会以失败退出。

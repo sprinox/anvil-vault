@@ -1,5 +1,5 @@
 use crate::{
-    codec::{BLOCK, Frame, Options},
+    codec::{Frame, Options},
     tree,
 };
 use anyhow::{Context, Result, ensure};
@@ -7,30 +7,39 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{collections::VecDeque, fs, path::Path, time::Duration};
 
 pub type Key = [u8; 32];
-const APP_ID: i32 = 0x41564c54;
+pub(crate) const APP_ID: i32 = 0x41564c54;
 const DB: &str = "vault.db";
-pub const DEFAULT_CONFIG: &str = "# Anvil Vault v2\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
+pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
 const MAX_PARENT_BYTES: usize = 32 << 20;
-const SCHEMA:&str="
- CREATE TABLE objects(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE CHECK(length(key)=32), refs INTEGER NOT NULL CHECK(refs>=0), kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 4)) STRICT;
+pub(crate) const SCHEMA:&str="
+ CREATE TABLE objects(id INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL UNIQUE CHECK(length(key)=32), refs INTEGER NOT NULL CHECK(refs>=0), kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 4)) STRICT;
  CREATE TABLE hints(path TEXT PRIMARY KEY, root BLOB NOT NULL) WITHOUT ROWID;
  CREATE INDEX unused ON objects(id) WHERE refs=0;
- CREATE TABLE frames(id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE, size INTEGER NOT NULL, codec INTEGER NOT NULL, inner_size INTEGER NOT NULL, seal BLOB NOT NULL, data BLOB NOT NULL) STRICT;
- CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL, root BLOB NOT NULL REFERENCES objects(key), seal BLOB NOT NULL) STRICT; CREATE INDEX snapshot_roots ON snapshots(root);
+ CREATE TABLE packs(id INTEGER PRIMARY KEY AUTOINCREMENT, bytes INTEGER NOT NULL CHECK(bytes>=0)) STRICT;
+ CREATE TABLE service_receipts(request TEXT PRIMARY KEY,result TEXT NOT NULL) WITHOUT ROWID;
+ CREATE TABLE frames(id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE, size INTEGER NOT NULL, codec INTEGER NOT NULL, inner_size INTEGER NOT NULL, seal BLOB NOT NULL, pack INTEGER NOT NULL REFERENCES packs(id), pos INTEGER NOT NULL, len INTEGER NOT NULL, base BLOB) STRICT;
+ CREATE INDEX frame_pack ON frames(pack,pos);
+ CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL, root BLOB NOT NULL REFERENCES objects(key), seal BLOB NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL, metadata_seal BLOB NOT NULL) STRICT; CREATE INDEX snapshot_roots ON snapshots(root);
  CREATE TABLE prime_import_sources(source TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)) STRICT, WITHOUT ROWID;
  CREATE TABLE prime_imports(source TEXT NOT NULL REFERENCES prime_import_sources(source), source_id INTEGER NOT NULL CHECK(source_id>0), source_created INTEGER NOT NULL, snapshot INTEGER UNIQUE REFERENCES snapshots(id), PRIMARY KEY(source,source_id)) STRICT, WITHOUT ROWID;";
 const PRIME_IMPORT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS prime_import_sources(source TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)) STRICT, WITHOUT ROWID; CREATE TABLE IF NOT EXISTS prime_imports(source TEXT NOT NULL REFERENCES prime_import_sources(source), source_id INTEGER NOT NULL CHECK(source_id>0), source_created INTEGER NOT NULL, snapshot INTEGER UNIQUE REFERENCES snapshots(id), PRIMARY KEY(source,source_id)) STRICT, WITHOUT ROWID;";
 pub fn init(path: &Path) -> Result<()> {
     fs::create_dir(path).context("init requires a new repository directory")?;
     fs::write(path.join("vault.conf"), DEFAULT_CONFIG)?;
+    fs::create_dir(path.join("packs"))?;
     let mut db = Connection::open(path.join(DB))?;
-    settings(&db)?;
+    initialize_index(&mut db)?;
+    let tx = db.transaction()?;
+    crate::volume::commit(tx)
+}
+pub(crate) fn initialize_index(db: &mut Connection) -> Result<()> {
+    db.pragma_update(None, "page_size", 2048)?;
+    settings(db)?;
     let tx = db.transaction()?;
     tx.pragma_update(None, "application_id", APP_ID)?;
-    tx.pragma_update(None, "user_version", 2)?;
+    tx.pragma_update(None, "user_version", 3)?;
     tx.execute_batch(SCHEMA)?;
-    install_metadata(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -40,90 +49,26 @@ fn settings(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn open(root: &Path) -> Result<Connection> {
-    let mut db = Connection::open_with_flags(root.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let db = Connection::open_with_flags(root.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     settings(&db)?;
     let app: i32 = db.query_one("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == APP_ID && matches!(version, 1 | 2),
+        app == APP_ID && version == 3,
         "unsupported repository format"
     );
     let journal: String = db.query_one("PRAGMA journal_mode", [], |r| r.get(0))?;
     ensure!(journal == "delete", "unexpected journal mode");
-    migrate_snapshot_metadata(&mut db)?;
+    crate::volume::check_catalog(&db)?;
     Ok(db)
-}
-
-fn has_metadata(db: &Connection) -> Result<bool> {
-    Ok(db
-        .prepare_cached("SELECT 1 FROM pragma_table_info('snapshots') WHERE name='metadata_seal'")?
-        .exists([])?)
-}
-fn install_metadata(db: &Connection) -> Result<()> {
-    db.execute_batch("ALTER TABLE snapshots ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy' CHECK(kind IN ('automatic','manual','rollback-protection','imported','legacy'));
-        ALTER TABLE snapshots ADD COLUMN note TEXT NOT NULL DEFAULT '';
-        ALTER TABLE snapshots ADD COLUMN metadata_seal BLOB NOT NULL DEFAULT x'';
-        CREATE TRIGGER require_snapshot_metadata BEFORE INSERT ON snapshots WHEN NEW.kind='legacy'
-        BEGIN SELECT RAISE(ABORT,'upgrade writer to publish snapshot metadata'); END;")?;
-    Ok(())
-}
-fn migrate_snapshot_metadata(db: &mut Connection) -> Result<()> {
-    if has_metadata(db)? {
-        return Ok(());
-    }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if has_metadata(&tx)? {
-        return Ok(());
-    } // A concurrent opener completed migration.
-    install_metadata(&tx)?;
-    let has_table = |name| {
-        tx.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")?
-            .exists([name])
-    };
-    if has_table("prime_imports")? {
-        tx.execute_batch(
-            "UPDATE snapshots SET kind='imported' WHERE id IN (SELECT snapshot FROM prime_imports)",
-        )?;
-    }
-    if has_table("service_receipts")? {
-        tx.execute_batch("UPDATE snapshots SET kind='rollback-protection' WHERE id IN (SELECT CAST(result AS INTEGER) FROM service_receipts WHERE request LIKE '%:protection')")?;
-    }
-    // Check the original content seal before binding any new metadata to an old row.
-    let mut cursor = 0i64;
-    loop {
-        let next = tx
-            .prepare_cached(
-                "SELECT id,created,root,seal,kind FROM snapshots WHERE id>? ORDER BY id LIMIT 1",
-            )?
-            .query_row([cursor], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, Key>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .optional()?;
-        let Some((id, created, root, old_seal, kind)) = next else {
-            break;
-        };
-        ensure!(
-            old_seal == snapshot_seal(id, created, &root),
-            "damaged snapshot {id}"
-        );
-        let metadata = SnapshotMetadata::new(SnapshotKind::parse(&kind)?, "")?;
-        tx.prepare_cached("UPDATE snapshots SET metadata_seal=? WHERE id=?")?
-            .execute(params![metadata_seal(id, created, &root, &metadata), id])?;
-        cursor = id;
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 /// A separate, permanent inode: do not lock the database file or unlink a live lock.
 pub fn job_lock(root: &Path, writer: bool) -> Result<fs::File> {
-    ensure!(root.join(DB).is_file(), "repository database not found");
+    ensure!(
+        root.join("packs").is_dir(),
+        "expected a v3 repository with a packs directory"
+    );
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -158,7 +103,7 @@ pub fn receipt(db: &Connection, request: &str, result: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn frame_seal(key: &Key, size: usize, f: &Frame) -> Key {
+pub(crate) fn frame_seal(key: &Key, size: usize, f: &Frame) -> Key {
     let mut h = blake3::Hasher::new();
     h.update(b"AV1:frame");
     h.update(key);
@@ -194,15 +139,7 @@ pub fn insert(db: &Connection, key: Key, kind: u8, size: usize, f: Frame) -> Res
         if let Some(base) = f.base()? {
             adjust(db, &base, 1)?;
         }
-        db.prepare_cached("INSERT INTO frames VALUES(?,?,?,?,?,?)")?
-            .execute(params![
-                id,
-                size,
-                f.tag,
-                f.inner,
-                frame_seal(&key, size, &f),
-                f.bytes
-            ])?;
+        crate::volume::append(db, id, key, kind, size, &f)?;
     }
     Ok(())
 }
@@ -219,28 +156,7 @@ pub fn stored(db: &Connection, key: &Key) -> Result<(u8, usize, Frame)> {
     Ok((kind, size, frame))
 }
 pub(crate) fn stored_sealed(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
-    let sql = "SELECT kind,size,seal,codec,inner_size,data FROM objects JOIN frames USING(id)
-             WHERE key=?1 AND length(data)<=CASE WHEN kind=0 AND codec BETWEEN 9 AND 14 THEN ?3 ELSE ?2 END";
-    let (kind, size, seal, frame): (u8, usize, Key, Frame) = db
-        .prepare_cached(sql)?
-        .query_row(params![key, BLOCK, crate::region::MAX_REGION], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                Frame {
-                    tag: r.get(3)?,
-                    inner: r.get(4)?,
-                    bytes: r.get(5)?,
-                },
-            ))
-        })
-        .context("missing or invalid object frame")?;
-    ensure!(
-        frame_seal(key, size, &frame) == seal,
-        "damaged stored frame"
-    );
-    Ok((kind, size, frame, seal))
+    crate::volume::read(db, key)
 }
 fn decode_full(key: &Key, kind: u8, size: usize, f: Frame) -> Result<Vec<u8>> {
     let bytes = f.decode(size)?;
@@ -304,7 +220,7 @@ impl DecodeJob {
         let _t = crate::metrics::time(&crate::metrics::PARENT_READ_US);
         let mut cursor = key;
         let mut total = 0usize;
-        let mut meta = db.prepare_cached("SELECT codec,length(data),CASE WHEN codec IN (11,12) THEN substr(data,1,32) END FROM objects JOIN frames USING(id) WHERE key=? AND kind=0")?;
+        let mut meta = db.prepare_cached("SELECT codec,len,CASE WHEN codec IN (11,12) THEN base END FROM objects JOIN frames USING(id) WHERE key=? AND kind=0")?;
         for _ in 0..MAX_REGION_DELTAS {
             let (tag, len, base): (u8, usize, Option<Key>) =
                 meta.query_row([cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -773,7 +689,7 @@ impl SnapshotInfo {
     }
 }
 
-fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {
+pub(crate) fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {
     let mut h = blake3::Hasher::new();
     h.update(b"AV1:snapshot");
     h.update(&id.to_le_bytes());
@@ -781,7 +697,7 @@ fn snapshot_seal(id: i64, time: i64, root: &Key) -> Key {
     h.update(root);
     *h.finalize().as_bytes()
 }
-fn metadata_seal(id: i64, time: i64, root: &Key, metadata: &SnapshotMetadata) -> Key {
+pub(crate) fn metadata_seal(id: i64, time: i64, root: &Key, metadata: &SnapshotMetadata) -> Key {
     let mut h = blake3::Hasher::new();
     h.update(b"AV1:snapshot-metadata");
     h.update(&id.to_le_bytes());
@@ -1020,8 +936,7 @@ mod region_parent_tests {
             inner: updated.len(),
             bytes: updated,
         };
-        db.execute("UPDATE frames SET codec=?,inner_size=?,data=?,seal=? WHERE id=(SELECT id FROM objects WHERE key=?)",
-            params![bad.tag,bad.inner,bad.bytes,frame_seal(&anchor,raw.len(),&bad),anchor])?;
+        crate::volume::replace_for_test(&db, anchor, raw.len(), &bad)?;
         assert!(
             load_tip()
                 .unwrap_err()
@@ -1068,10 +983,7 @@ mod region_parent_tests {
             inner: old.len(),
             bytes: new,
         };
-        db.execute(
-            "UPDATE frames SET data=?,seal=? WHERE id=(SELECT id FROM objects WHERE key=?)",
-            params![bad.bytes, frame_seal(&anchor, old.len(), &bad), anchor],
-        )?;
+        crate::volume::replace_for_test(&db, anchor, old.len(), &bad)?;
         assert!(
             load(tip)
                 .unwrap_err()
