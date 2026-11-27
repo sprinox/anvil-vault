@@ -576,7 +576,6 @@ fn loose_blob_reader(
 struct ImportWriter<'a, 'source> {
     db: &'a Connection,
     prime: PrimeSource<'a>,
-    version: i32,
     chunks: &'a mut ChunkCache,
     parents: &'a store::RegionParents,
     loose: &'a mut LooseParents<'source>,
@@ -593,7 +592,7 @@ impl ImportWriter<'_, '_> {
     ) -> Result<Key> {
         let native: PathBuf = Path::new(path).components().collect();
         let rel = native.to_str().context("invalid Prime path")?;
-        let whole = backup::region_eligible(self.version, &native, blob.raw_size, cfg);
+        let whole = backup::region_eligible(&native, blob.raw_size, cfg);
         let cached: Option<(u64, Key)> = self
             .db
             .prepare_cached("SELECT size,node FROM temp.pb_files WHERE hash=? AND whole=?")?
@@ -998,7 +997,6 @@ where
     let (source_db, hash_method) = source_database(&source_root, fingerprint)?;
     let source = source_root.to_string_lossy().into_owned();
     let backups = backups(&source_db)?;
-    store::ensure_prime_import_schema(db)?;
     let total = backups.len();
     let has_comments = source_db
         .prepare("SELECT 1 FROM pragma_table_info('backup') WHERE name='comment'")?
@@ -1006,7 +1004,6 @@ where
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
 
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
-    let format_version = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     crate::volume::prepare_append(db)?;
     let mut chunks = ChunkCache::default();
     let parents = store::RegionParents::with_region_budget(resources.cache_bytes);
@@ -1075,7 +1072,6 @@ where
                     root: &source_root,
                     hash_method: &hash_method,
                 },
-                version: format_version,
                 chunks: &mut chunks,
                 parents: &parents,
                 loose: &mut loose,

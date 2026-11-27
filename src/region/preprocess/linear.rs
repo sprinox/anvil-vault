@@ -27,7 +27,7 @@ fn descriptor(old: Option<&AnvilInput>, slot: usize) -> [u8; 5] {
     [0; 5]
 }
 
-// Slots have already passed Region::ranges. Physical order can differ from slot order.
+// 同一槽在两版中可以搬到不同扇区。描述符按槽号预测，空隙必须按物理偏移遍历。
 pub(super) fn gaps(slots: &[Option<Range<usize>>], size: usize) -> Vec<Range<usize>> {
     let mut occupied: Vec<_> = slots.iter().flatten().collect();
     occupied.sort_unstable_by_key(|r| r.start);

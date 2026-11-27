@@ -189,62 +189,62 @@ fn index_frame(
         ])?;
     Ok(())
 }
+// SQL 先约束卷的已提交边界，再将索引与磁盘上独立解析的记录逐项核对。
+struct FrameIndex {
+    id: i64,
+    kind: u8,
+    size: usize,
+    tag: u8,
+    inner: usize,
+    seal: Key,
+    pack: i64,
+    pos: u64,
+    len: usize,
+    base: Option<Key>,
+}
 pub fn read(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
     let sql = "SELECT id,kind,size,codec,inner_size,seal,pack,pos,len,base
                FROM objects JOIN frames USING(id) WHERE key=?1 AND len>=0 AND pos>=0
                AND pos<=(SELECT bytes FROM packs WHERE packs.id=frames.pack)-len-?2";
-    let (id, kind, size, tag, inner, seal, pack, pos, len, base): (
-        i64,
-        u8,
-        usize,
-        u8,
-        usize,
-        Key,
-        i64,
-        u64,
-        usize,
-        Option<Key>,
-    ) = db
+    let idx = db
         .prepare_cached(sql)?
         .query_row(params![key, HEADER], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
+            Ok(FrameIndex {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                size: r.get(2)?,
+                tag: r.get(3)?,
+                inner: r.get(4)?,
+                seal: r.get(5)?,
+                pack: r.get(6)?,
+                pos: r.get(7)?,
+                len: r.get(8)?,
+                base: r.get(9)?,
+            })
         })
         .context("missing or invalid object frame")?;
     ensure!(
-        len <= crate::region::MAX_REGION && pos < LIMIT,
+        idx.len <= crate::region::MAX_REGION && idx.pos < LIMIT,
         "invalid frame location"
     );
-    let mut file =
-        File::open(pack_path(root(db)?, pack)).with_context(|| format!("open pack {pack}"))?;
-    file.seek(SeekFrom::Start(pos))?;
-    let r = record(&mut file, (HEADER + len) as u64)
-        .with_context(|| format!("pack {pack} offset {pos}"))?;
+    let mut file = File::open(pack_path(root(db)?, idx.pack))
+        .with_context(|| format!("open pack {}", idx.pack))?;
+    file.seek(SeekFrom::Start(idx.pos))?;
+    let r = record(&mut file, (HEADER + idx.len) as u64)
+        .with_context(|| format!("pack {} offset {}", idx.pack, idx.pos))?;
     ensure!(
-        (
-            r.id,
-            r.kind,
-            r.key,
-            r.size,
-            r.frame.tag,
-            r.frame.inner,
-            r.frame.bytes.len(),
-            r.frame.base()?
-        ) == (id, kind, *key, size, tag, inner, len, base)
-            && store::frame_seal(key, size, &r.frame) == seal,
+        r.id == idx.id
+            && r.key == *key
+            && r.kind == idx.kind
+            && r.size == idx.size
+            && r.frame.tag == idx.tag
+            && r.frame.inner == idx.inner
+            && r.frame.bytes.len() == idx.len
+            && r.frame.base()? == idx.base
+            && store::frame_seal(key, r.size, &r.frame) == idx.seal,
         "damaged stored frame"
     );
-    Ok((kind, size, r.frame, seal))
+    Ok((r.kind, r.size, r.frame, idx.seal))
 }
 
 #[derive(Default, Serialize, Deserialize, PartialEq, Debug)]
@@ -414,6 +414,7 @@ pub fn commit(tx: Transaction<'_>) -> Result<()> {
         .into_temp_path();
     fs::copy(&tmp, &mirror)?;
     OpenOptions::new().write(true).open(&mirror)?.sync_all()?;
+    // 分卷和两份待发布目录均已落盘。SQLite 先提交，CURRENT 替换成功才发布新一代。
     checkpoint("before-index");
     tx.commit()?;
     checkpoint("after-index");
@@ -487,15 +488,16 @@ pub fn finish_delete(tx: Transaction<'_>) -> Result<()> {
         .context("deletion committed; retry compact to reclaim space")
 }
 fn reclaim_mixed(db: &mut Connection) -> Result<()> {
-    let candidates = rows(
-        db,
-        "SELECT p.id FROM packs p LEFT JOIN frames f ON p.id=f.pack GROUP BY p.id HAVING p.bytes<>coalesce(sum(f.len+70),0) ORDER BY p.id",
-        |r| r.get::<_, i64>(0),
-    )?;
+    let candidates = db
+        .prepare(
+            "SELECT p.id FROM packs p LEFT JOIN frames f ON p.id=f.pack
+                  GROUP BY p.id HAVING p.bytes<>coalesce(sum(f.len+?1),0) ORDER BY p.id",
+        )?
+        .query_map([HEADER], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for old in candidates {
         let tx = db.transaction()?;
-        // Stream one live frame at a time through a stable keyset cursor. Keep the
-        // old pack until CURRENT references all copies and no longer names it.
+        // 按旧卷偏移逐帧搬运，更新索引后回读新位置。CURRENT 提交前旧卷仍须完整保留。
         let mut cursor = -1i64;
         loop {
             let item = tx
@@ -605,8 +607,8 @@ fn restore_metadata(tx: &Connection, cat: &Catalog) -> Result<()> {
             params![s, n],
         )?;
     }
-    // Object IDs are topological: one descending pass follows every reachable
-    // edge, including delta dependencies whose owning snapshot was deleted.
+    // 创建对象时依赖已存在，因此每条边均指向更小的 ID。从根按 ID 倒序访问一次，
+    // 即可累计所有直接入边，包括原快照已删除、但仍用于恢复后续版本的差分父对象。
     let mut end = i64::MAX;
     loop {
         let next = tx

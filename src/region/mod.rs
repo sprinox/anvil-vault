@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 
 mod preprocess;
 mod spans;
-pub use preprocess::{pack_experimental as pack, unpack};
+pub use preprocess::{pack, unpack};
 pub const MAX_REGION: usize = 16 << 20;
 pub const MAX_WIRE: usize = 64 << 20;
 pub fn valid(data: &[u8]) -> bool {
@@ -67,7 +67,7 @@ impl Patch {
     }
 }
 
-// Ranges cover only the payload. Lengths, codec bytes and all unallocated bytes stay in the template.
+// 这里只返回活跃载荷的范围。长度、压缩类型、未分配扇区和文件尾均由布局编码保存。
 struct Region {
     slots: Vec<Option<Range<usize>>>,
 }
@@ -139,11 +139,6 @@ fn exact_recipe(payload: &[u8]) -> Option<(u8, Vec<u8>)> {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Head {
-    Anvil(Patch),
-    AnvilWithResidue(Patch, Vec<u16>),
-}
-#[derive(Serialize, Deserialize)]
 enum Record {
     Same,
     Stored(Vec<u8>),
@@ -157,15 +152,6 @@ enum Record {
 
     Times(u8, Vec<preprocess::times::TimeEdit>),
 }
-#[derive(Clone, Copy, PartialEq)]
-pub enum Method {
-    Old,
-
-    Bytes,
-
-    Timed,
-}
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Predictor {
     Empty,
@@ -222,36 +208,12 @@ fn predict_template(old: Option<&AnvilInput>, stale: &[u16]) -> Result<Vec<u8>> 
     }
     Ok(template)
 }
-fn region_head(new: &AnvilInput, old: Option<&AnvilInput>) -> Result<Head> {
-    let template = new.masked_template();
-    // Relocation can leave the previous compressed record in a newly free sector.
-    let mut stale = Vec::new();
-    if let Some(prior) = old {
-        for (slot, range) in prior.region.slots.iter().enumerate() {
-            if let Some(r) = range
-                && !r.is_empty()
-                && prior.data[r.clone()].iter().any(|&b| b != 0)
-                && template.get(r.clone()) == Some(&prior.data[r.clone()])
-            {
-                stale.push(slot as u16);
-            }
-        }
-    }
-    let predicted = predict_template(old, &stale)?;
-    let patch = Patch::new(&predicted, &template, true);
-    Ok(if stale.is_empty() {
-        Head::Anvil(patch)
-    } else {
-        Head::AnvilWithResidue(patch, stale)
-    })
-}
-// Only recipe discovery is independent. Predictors, field dictionaries and wire records
-// still advance in slot order. One bounded handoff per helper limits inflated buffers.
+// 只有精确 zlib 配方可以并行试算。预测缓冲区和字段池必须按槽号推进，
+// 所以每个工作线程按有界通道交付结果，主线程仍按原槽序消费。
 fn visit_records(
     new: &AnvilInput,
     old: Option<&AnvilInput>,
     workers: usize,
-    method: Method,
     fresh: impl FnMut(u8, &[u8]) -> Option<Record>,
     emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
@@ -260,7 +222,7 @@ fn visit_records(
     }
     let serial = |payload: &[u8]| Ok(exact_recipe(payload));
     if workers <= 1 {
-        return encode_records(new, old, method, serial, fresh, emit);
+        return encode_records(new, old, serial, fresh, emit);
     }
     let inputs: Vec<_> = (0..new.region.slots.len())
         .filter_map(|slot| {
@@ -274,7 +236,7 @@ fn visit_records(
         .collect();
     let lanes = workers.min(inputs.len().div_ceil(8));
     if lanes < 2 {
-        return encode_records(new, old, method, serial, fresh, emit);
+        return encode_records(new, old, serial, fresh, emit);
     }
     if crate::metrics::enabled() {
         crate::metrics::RECIPE_LANES_PEAK
@@ -298,7 +260,6 @@ fn visit_records(
         encode_records(
             new,
             old,
-            method,
             |payload| {
                 let lane = index % lanes;
                 index += 1;
@@ -316,7 +277,6 @@ fn visit_records(
 fn encode_records(
     new: &AnvilInput,
     old: Option<&AnvilInput>,
-    _method: Method,
     mut recipe: impl FnMut(&[u8]) -> Result<Option<(u8, Vec<u8>)>>,
     mut fresh: impl FnMut(u8, &[u8]) -> Option<Record>,
     mut emit: impl FnMut(Record) -> Result<()>,
@@ -327,6 +287,7 @@ fn encode_records(
             continue;
         };
         let prior = old.and_then(|o| o.payload(slot));
+        // 描述符另行保存。Same 只比较压缩载荷，Same 和 Stored 均不改写 neighbor。
         let record = if prior.is_some_and(|(_, p)| p == payload) {
             Record::Same
         } else if let Some((k, raw)) = (codec == 2).then(|| recipe(payload)).transpose()?.flatten()
@@ -340,10 +301,9 @@ fn encode_records(
             }
             let temporal = prior.and_then(|(c, p)| (c == 2).then(|| inflate(p)).flatten());
 
-            if _method == Method::Timed
-                && let Some(edits) = temporal
-                    .as_deref()
-                    .and_then(|b| preprocess::times::detect(b, &raw))
+            if let Some(edits) = temporal
+                .as_deref()
+                .and_then(|b| preprocess::times::detect(b, &raw))
             {
                 neighbor = raw;
                 emit(Record::Times(k, edits))?;
@@ -370,8 +330,7 @@ fn encode_records(
             }
             let record = Record::Recipe(k, pred, best);
 
-            let record = if _method != Method::Old
-                && let Some(base) = temporal.as_deref()
+            let record = if let Some(base) = temporal.as_deref()
                 && let Some(spans) = super::region::spans::candidate(base, &raw)
             {
                 let candidate = Record::TemporalSpans(k, spans);
@@ -394,13 +353,6 @@ fn encode_records(
     Ok(())
 }
 
-fn restore_template(head: Head, old: Option<&AnvilInput>) -> Result<Vec<u8>> {
-    let (patch, stale) = match head {
-        Head::Anvil(p) => (p, Vec::new()),
-        Head::AnvilWithResidue(p, s) => (p, s),
-    };
-    patch.apply(&predict_template(old, &stale)?)
-}
 fn restore_slots(
     mut data: Vec<u8>,
     old: Option<&AnvilInput>,
@@ -513,15 +465,7 @@ fn parallel_recipes_preserve_wire_order_and_stop_on_error() -> Result<()> {
         assert_eq!(unpack(&wire, prior)?, new);
     }
     let parsed = AnvilInput::new(&new).unwrap();
-    let err = visit_records(
-        &parsed,
-        None,
-        8,
-        Method::Timed,
-        |_, _| None,
-        |_| anyhow::bail!("stop"),
-    )
-    .unwrap_err();
+    let err = visit_records(&parsed, None, 8, |_, _| None, |_| anyhow::bail!("stop")).unwrap_err();
     assert_eq!(err.to_string(), "stop");
     Ok(())
 }

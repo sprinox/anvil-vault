@@ -12,18 +12,8 @@ const DB: &str = "vault.db";
 pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
 const MAX_PARENT_BYTES: usize = 32 << 20;
-pub(crate) const SCHEMA:&str="
- CREATE TABLE objects(id INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL UNIQUE CHECK(length(key)=32), refs INTEGER NOT NULL CHECK(refs>=0), kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 4)) STRICT;
- CREATE TABLE hints(path TEXT PRIMARY KEY, root BLOB NOT NULL) WITHOUT ROWID;
- CREATE INDEX unused ON objects(id) WHERE refs=0;
- CREATE TABLE packs(id INTEGER PRIMARY KEY AUTOINCREMENT, bytes INTEGER NOT NULL CHECK(bytes>=0)) STRICT;
- CREATE TABLE service_receipts(request TEXT PRIMARY KEY,result TEXT NOT NULL) WITHOUT ROWID;
- CREATE TABLE frames(id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE, size INTEGER NOT NULL, codec INTEGER NOT NULL, inner_size INTEGER NOT NULL, seal BLOB NOT NULL, pack INTEGER NOT NULL REFERENCES packs(id), pos INTEGER NOT NULL, len INTEGER NOT NULL, base BLOB) STRICT;
- CREATE INDEX frame_pack ON frames(pack,pos);
- CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL, root BLOB NOT NULL REFERENCES objects(key), seal BLOB NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL, metadata_seal BLOB NOT NULL) STRICT; CREATE INDEX snapshot_roots ON snapshots(root);
- CREATE TABLE prime_import_sources(source TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)) STRICT, WITHOUT ROWID;
- CREATE TABLE prime_imports(source TEXT NOT NULL REFERENCES prime_import_sources(source), source_id INTEGER NOT NULL CHECK(source_id>0), source_created INTEGER NOT NULL, snapshot INTEGER UNIQUE REFERENCES snapshots(id), PRIMARY KEY(source,source_id)) STRICT, WITHOUT ROWID;";
-const PRIME_IMPORT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS prime_import_sources(source TEXT PRIMARY KEY, fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)) STRICT, WITHOUT ROWID; CREATE TABLE IF NOT EXISTS prime_imports(source TEXT NOT NULL REFERENCES prime_import_sources(source), source_id INTEGER NOT NULL CHECK(source_id>0), source_created INTEGER NOT NULL, snapshot INTEGER UNIQUE REFERENCES snapshots(id), PRIMARY KEY(source,source_id)) STRICT, WITHOUT ROWID;";
+const SCHEMA: &str = include_str!("schema.sql");
+
 pub fn init(path: &Path) -> Result<()> {
     fs::create_dir(path).context("init requires a new repository directory")?;
     fs::write(path.join("vault.conf"), DEFAULT_CONFIG)?;
@@ -96,7 +86,6 @@ pub fn digest(kind: u8, raw: &[u8]) -> Key {
     *h.finalize().as_bytes()
 }
 pub fn receipt(db: &Connection, request: &str, result: &str) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS service_receipts(request TEXT PRIMARY KEY,result TEXT NOT NULL) WITHOUT ROWID")?;
     db.execute(
         "INSERT INTO service_receipts VALUES(?,?)",
         [request, result],
@@ -277,6 +266,7 @@ impl DecodeJob {
         }
         Ok(Self { layers })
     }
+    // layers 已含独立基帧。再加一帧后，差分层数等于当前 layers.len()。
     pub fn can_extend(&self) -> bool {
         self.layers.len() <= MAX_REGION_DELTAS
             && self
@@ -742,11 +732,6 @@ pub fn publish_at_with_metadata(
     Ok(id)
 }
 
-pub fn ensure_prime_import_schema(db: &Connection) -> Result<()> {
-    db.execute_batch(PRIME_IMPORT_SCHEMA)?;
-    Ok(())
-}
-
 fn check_prime_source(db: &Connection, source: &str, fingerprint: &Key) -> Result<()> {
     let found: Option<Key> = db
         .query_row(
@@ -771,7 +756,6 @@ pub fn prime_import_status(
     source_id: i64,
     source_created: i64,
 ) -> Result<Option<i64>> {
-    ensure_prime_import_schema(db)?;
     check_prime_source(db, source, fingerprint)?;
     let known_source: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM prime_import_sources WHERE source=?)",
@@ -819,7 +803,6 @@ pub fn record_prime_import(
     source_created: i64,
     snapshot_id: i64,
 ) -> Result<()> {
-    ensure_prime_import_schema(db)?;
     check_prime_source(db, source, fingerprint)?;
     db.execute(
         "INSERT INTO prime_import_sources(source,fingerprint) VALUES(?,?) ON CONFLICT(source) DO NOTHING",

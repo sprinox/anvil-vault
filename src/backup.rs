@@ -294,15 +294,12 @@ fn try_region(
     Ok(key)
 }
 
-fn whole_regions_enabled(version: i32, cfg: Options) -> bool {
-    version == 3
-        && cfg.region_workers > 0
-        && cfg.mca
-        && cfg.mode != crate::codec::CompressionMode::Store
+fn whole_regions_enabled(cfg: Options) -> bool {
+    cfg.region_workers > 0 && cfg.mca && cfg.mode != crate::codec::CompressionMode::Store
 }
 
-pub(crate) fn region_eligible(version: i32, path: &Path, size: u64, cfg: Options) -> bool {
-    whole_regions_enabled(version, cfg)
+pub(crate) fn region_eligible(path: &Path, size: u64, cfg: Options) -> bool {
+    whole_regions_enabled(cfg)
         && (8192..=crate::region::MAX_REGION as u64).contains(&size)
         && path
             .extension()
@@ -321,6 +318,7 @@ pub(crate) fn region_bytes(
     if store::exists(db, &key)? || pending.iter().any(|j| j.key == key) {
         return Ok(key);
     }
+    // 扩展名只筛选候选文件。布局不合法时从同一份原始字节走普通分块路径。
     if !crate::region::valid(&raw) {
         let size = raw.len() as u64;
         crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
@@ -459,8 +457,7 @@ fn tracked_inner(
         scan(&tx, &src, Path::new(""), 0, 0, live_world)?
     };
     let fitted = cfg.fit(bytes);
-    let version: i32 = tx.query_one("PRAGMA user_version", [], |r| r.get(0))?;
-    let persistent_regions = parents.is_some() && whole_regions_enabled(version, fitted);
+    let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
     let budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
     if let Some(cache) = parents.as_deref_mut() {
         cache.resize(budget.cache_bytes);
@@ -475,7 +472,7 @@ fn tracked_inner(
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
             let (size, mtime) = (r.get(2)?, r.get(3)?);
-            let eligible = region_eligible(version, &path, size, cfg);
+            let eligible = region_eligible(&path, size, cfg);
             let (src_file, proof) = match tracker.as_deref().and_then(|t| t.probe(&path)) {
                 Some((f, revision)) => (f, Some(revision)),
                 None => (

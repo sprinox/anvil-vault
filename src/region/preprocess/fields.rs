@@ -37,6 +37,7 @@ pub(super) struct Builder {
 
 // Expand the padded big-endian long array to one local palette index per cell.
 // XOR each XZ layer with the layer below. Nonzero unused bits stay on the raw path.
+#[cfg(test)]
 fn layers(raw: &[u8], bits: usize) -> Option<Vec<u8>> {
     let per_word = 64 / bits;
     if raw.len() != 4096usize.div_ceil(per_word) * 8 {
@@ -77,13 +78,12 @@ fn append_words(cells: &[u8], bits: usize, out: &mut Vec<u8>) -> Result<()> {
 }
 
 impl Builder {
-    pub fn split(&mut self, raw: &[u8], dedup: bool, predict_layers: bool) -> Option<Plan> {
+    pub fn split(&mut self, raw: &[u8]) -> Option<Plan> {
         if self.bytes >= super::MAX_WIRE || self.index.len() >= 100_000 {
             return None;
         }
         let fields = palette::terrain_fields(raw)?;
-        // Each packed word array expands by at most 2x. Charge shell, control
-        // records and the maximum size of new pool entries before mutating the pool.
+        // 写入前给壳、控制记录和新增字段预留保守预算。超限时仍可使用通用字节差分。
         if self.bytes + raw.len() * 2 + fields.len() * 128 > super::MAX_WIRE {
             return None;
         }
@@ -92,28 +92,17 @@ impl Builder {
         let mut pieces = Vec::with_capacity(fields.len());
         let mut end = 0;
         for field in fields {
-            let mut lane = field.lane;
+            let lane = field.lane;
             let value = &raw[field.range.clone()];
-            let encoded = if predict_layers && lane >= BLOCKS {
-                layers(value, 4 + lane - BLOCKS)
-            } else {
-                None
-            };
-            if lane >= BLOCKS && encoded.is_none() {
-                lane = PACKED;
-            }
-            let value = encoded.as_deref().unwrap_or(value);
             let items = &mut self.pool.lanes[lane];
-            let key = dedup.then(|| (lane as u8, blake3::hash(value)));
-            let id = match key.as_ref().and_then(|k| self.index.get(k)) {
+            let key = (lane as u8, blake3::hash(value));
+            let id = match self.index.get(&key) {
                 Some(&id) if items[id as usize] == value => id,
                 _ => {
                     let id = items.len() as u32;
                     self.bytes += value.len();
                     items.push(value.to_vec());
-                    if let Some(key) = key {
-                        self.index.insert(key, id);
-                    }
+                    self.index.insert(key, id);
                     id
                 }
             };

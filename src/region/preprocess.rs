@@ -165,15 +165,11 @@ enum Format {
     Columns,
     Linear,
     Fields,
-    FieldLanes,
     Experimental,
 }
 
-pub fn pack_experimental(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>> {
-    pack_impl(input, base, Format::Experimental, workers)
-}
-
-fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) -> Result<Vec<u8>> {
+// 当前写端按实际使用的控制记录选 AMCP3/4/5。枚举的序号属于历史 wire 格式。
+pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>> {
     ensure!(
         input.len() <= MAX_MCA && base.is_none_or(|b| b.len() <= MAX_MCA),
         "MCA exceeds filter limit"
@@ -189,22 +185,7 @@ fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) 
             &region,
             prior.as_ref(),
             workers,
-            if format == Format::Experimental {
-                Method::Timed
-            } else {
-                Method::Bytes
-            },
-            |k, raw| {
-                if !matches!(
-                    format,
-                    Format::Fields | Format::FieldLanes | Format::Experimental
-                ) {
-                    return None;
-                }
-                fields
-                    .split(raw, format != Format::FieldLanes, format == Format::Fields)
-                    .map(|plan| Record::Fields(k, plan))
-            },
+            |k, raw| fields.split(raw).map(|plan| Record::Fields(k, plan)),
             |record| {
                 let control = match record {
                     Record::Fields(k, plan) => {
@@ -240,7 +221,9 @@ fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) 
                             len: s.literals.len(),
                         }
                     }
-                    Record::StableRecipe(..) => anyhow::bail!("stable record in AMCP1 encoder"),
+                    Record::StableRecipe(..) => {
+                        anyhow::bail!("unexpected palette-stable record in current encoder")
+                    }
                 };
                 ensure!(
                     c.text.len() + c.xor.len() + c.opaque.len() + total <= MAX_WIRE,
@@ -250,41 +233,19 @@ fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) 
                 Ok(())
             },
         )?;
-        let stale = if format == Format::Experimental && base.is_none() {
+        let stale = if base.is_none() {
             stale::collect(&mut region)
         } else {
             Vec::new()
         };
+        let layout = Box::new(linear::LinearLayout::pack(&region, prior.as_ref(), base));
+        let lanes = Box::new(c);
         if timed || !stale.is_empty() {
-            Body::Experimental(
-                Box::new(linear::LinearLayout::pack(&region, prior.as_ref(), base)),
-                Box::new(c),
-                grouped.then(|| Box::new(fields.pool)),
-                stale,
-            )
+            Body::Experimental(layout, lanes, grouped.then(|| Box::new(fields.pool)), stale)
         } else if grouped {
-            Body::Fields(
-                Box::new(linear::LinearLayout::pack(&region, prior.as_ref(), base)),
-                Box::new(c),
-                Box::new(fields.pool),
-            )
-        } else if format != Format::Columns {
-            Body::Linear(
-                Box::new(linear::LinearLayout::pack(&region, prior.as_ref(), base)),
-                Box::new(c),
-            )
+            Body::Fields(layout, lanes, Box::new(fields.pool))
         } else {
-            let (p, stale) = match region_head(&region, prior.as_ref())? {
-                Head::Anvil(p) => (p, Vec::new()),
-                Head::AnvilWithResidue(p, s) => (p, s),
-            };
-            Body::Region(Box::new(Columns {
-                prefix: p.prefix,
-                suffix: p.suffix,
-                stale,
-                layout: Layout::pack(p.middle),
-                lanes: c,
-            }))
+            Body::Linear(layout, lanes)
         }
     } else {
         Body::Literal(input.to_vec())
@@ -295,11 +256,10 @@ fn pack_impl(input: &[u8], base: Option<&[u8]>, format: Format, workers: usize) 
         base: base.map(|b| *blake3::hash(b).as_bytes()),
         body,
     };
-    let mut out = match format {
-        Format::Columns => MAGIC,
-        _ if matches!(frame.body, Body::Experimental(..)) => EXPERIMENT_MAGIC,
-        _ if matches!(frame.body, Body::Fields(..)) => FIELD_MAGIC,
-        Format::Linear | Format::Fields | Format::FieldLanes | Format::Experimental => LINEAR_MAGIC,
+    let mut out = match frame.body {
+        Body::Experimental(..) => EXPERIMENT_MAGIC,
+        Body::Fields(..) => FIELD_MAGIC,
+        _ => LINEAR_MAGIC,
     }
     .to_vec();
     let options = bincode::DefaultOptions::new()
@@ -366,12 +326,8 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                         xor: true,
                         middle: c.layout.unpack(middle_len)?,
                     };
-                    let head = if c.stale.is_empty() {
-                        Head::Anvil(p)
-                    } else {
-                        Head::AnvilWithResidue(p, c.stale)
-                    };
-                    (restore_template(head, prior.as_ref())?, c.lanes, None)
+                    let template = p.apply(&predict_template(prior.as_ref(), &c.stale)?)?;
+                    (template, c.lanes, None)
                 }
                 Body::Linear(layout, lanes) if format == Format::Linear => {
                     (layout.unpack(f.size, prior.as_ref(), base)?, *lanes, None)
@@ -496,4 +452,46 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
         "restored MCA checksum mismatch"
     );
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn relocated_slot_keeps_original_layout_and_chooses_required_wire_version() -> Result<()> {
+    fn sample(sector: usize, time: i64, with_fields: bool) -> Result<Vec<u8>> {
+        let mut nbt = b"\x0a\0\0\x04\0\x0aLastUpdate".to_vec();
+        nbt.extend_from_slice(&time.to_be_bytes());
+        if with_fields {
+            nbt.extend_from_slice(
+                b"\x09\0\x08sections\x0a\0\0\0\x01\x07\0\x0aBlockLight\0\0\0\x03abc\0",
+            );
+        }
+        nbt.push(0);
+        let payload = deflate(&nbt, 6)?;
+        let mut region = vec![0; 4 * 4096 + 9];
+        region[..4].copy_from_slice(&((sector as u32) << 8 | 1).to_be_bytes());
+        region[4096..4100].copy_from_slice(&(time as u32).to_be_bytes());
+        let pos = sector * 4096;
+        region[pos..pos + 4].copy_from_slice(&(payload.len() as u32 + 1).to_be_bytes());
+        region[pos + 4] = 2;
+        region[pos + 5..pos + 5 + payload.len()].copy_from_slice(&payload);
+        region[2 * 4096 + 999] = 0xfc;
+        region[4 * 4096..].copy_from_slice(b"tail data");
+        Ok(region)
+    }
+    let plain = sample(2, 100, false)?;
+    let parent = sample(2, 100, true)?;
+    let moved = sample(3, 101, true)?;
+    for (raw, base, magic) in [
+        (&plain, None, LINEAR_MAGIC),
+        (&parent, None, FIELD_MAGIC),
+        (&moved, Some(parent.as_slice()), EXPERIMENT_MAGIC),
+    ] {
+        let wire = pack(raw, base, 1)?;
+        assert!(wire.starts_with(magic));
+        assert_eq!(unpack(&wire, base)?, *raw);
+        if base.is_some() {
+            assert!(unpack(&wire, Some(&plain)).is_err());
+        }
+    }
+    Ok(())
 }

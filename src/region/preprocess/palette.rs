@@ -585,7 +585,7 @@ pub(super) fn coordinates(raw: &[u8]) -> Option<(i32, i32)> {
 
 // Ranges refer to the original NBT wire bytes.
 pub(super) fn terrain_fields(raw: &[u8]) -> Option<Vec<super::fields::Field>> {
-    use super::fields::{BIOMES, BLOCKS, Field, HEIGHTMAPS, LIGHT, PACKED, PALETTE};
+    use super::fields::{BIOMES, Field, HEIGHTMAPS, LIGHT, PACKED, PALETTE};
     let root = bounded_root(raw)?;
     let sections = child(&root, b"sections")?;
     if sections.id != 9 || sections.list_type != 10 {
@@ -606,13 +606,11 @@ pub(super) fn terrain_fields(raw: &[u8]) -> Option<Vec<super::fields::Field>> {
                         lane: PALETTE,
                     });
                     if let Some(range) = child(tag, b"data").and_then(|t| t.array_values.clone()) {
-                        let bits = bit_width(pal.items.len(), 4);
-                        let lane = if (4..=8).contains(&bits) {
-                            BLOCKS + bits - 4
-                        } else {
-                            PACKED
-                        };
-                        fields.push(Field { range, lane });
+                        // 当前写端保留原始大端数组。已有帧的分层索引仍由 Pool::join 解码。
+                        fields.push(Field {
+                            range,
+                            lane: PACKED,
+                        });
                     }
                     continue;
                 }

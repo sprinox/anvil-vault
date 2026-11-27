@@ -28,14 +28,6 @@ fn setting(db: &Connection, k: &str) -> Result<String> {
     Ok(db.query_row("SELECT v FROM settings WHERE k=?", [k], |r| r.get(0))?)
 }
 fn read_receipt(db: &Connection, request: &str) -> Result<Option<String>> {
-    if !db
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='service_receipts'",
-        )?
-        .exists([])?
-    {
-        return Ok(None);
-    }
     Ok(db
         .query_row(
             "SELECT result FROM service_receipts WHERE request=?",
