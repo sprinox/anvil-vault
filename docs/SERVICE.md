@@ -11,7 +11,16 @@ anvil-vault ctl REPO world-info
 anvil-vault ctl REPO health
 ```
 
-`start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve REPO WORLD [--allow-rollback]`。回滚默认禁用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 用 `ProcessBuilder` 参数数组调用 `ctl`，从 stdout 读一行，stderr 只用于诊断。没有 socket、JNI 或 FastIPC。Java 不直接打开数据库；Rust 通过 `service-v2.db` 维护持久任务队列。仓库目录的 OS 权限是信任边界：能写仓库或替管理器提交请求的进程必须可信。
+`start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve REPO WORLD [--allow-rollback]`。回滚默认禁用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 和 `ctl` 通过本地 Unix Domain Socket `REPO/service.sock` 向常驻 Rust 服务发送命令。Java 示例使用 JDK 17 的 `SocketChannel`，启动和离线恢复使用本地 CLI。`service-v2.db` 持久保存任务、依赖和释放状态。
+
+### 套接字协议
+
+使用文件系统路径的 `AF_UNIX/SOCK_STREAM`。一个连接发送一个请求，读取一个响应后关闭。两种帧均由 4 字节大端无符号长度和等长正文组成。请求正文是按顺序排列的 UTF-8 参数，参数间用一个零字节分隔，末尾没有额外分隔符。请求 1 至 65536 字节，最多 32 项。例如 `world-info` 的请求头为 `00 00 00 0A`，后接这十个 ASCII 字节。响应长度包含一个状态字节，最大 4 MiB。`00` 后接下文定义的 UTF-8 AVP2 或 AV1 文本，`01` 后接 UTF-8 错误说明。读取时须按长度读满，提前 EOF 表示响应不完整。
+
+每次等待上限 30000 毫秒，长任务可重复查询。服务允许最多 32 个连接同时处理，备份和回滚依旧按持久队列串行执行。连接中断时沿用原请求号和参数重试。服务离线期间，新请求须等重新连接后提交。`ctl health/jobs/status/wait` 在独占服务锁后可离线读取已保存的状态，`ctl resolve-rollback` 仅在离线时执行。离线 `wait` 立即返回当前状态。
+
+Linux 和 macOS 使用私有仓库目录，并将套接字权限设为 `0600`。Windows 须使用支持 AF_UNIX 的本地文件系统和系统版本，由仓库目录的 ACL 限制连接者。服务信任具备端点访问权限的进程。套接字路径受系统字节数限制，建议选短的仓库绝对路径。启动时在服务独占锁内检查并清理上次意外退出留下的套接字，遇到同名普通文件或符号链接则停止。外部归档可排除 `service.sock`。
+
 
 先用 `world-info` 获取并在管理器配置中固定 32 位十六进制仓库实例号 `INSTANCE`。响应结果为当前尚未释放的请求号，无则为 `-`。一个管理器的 I/O 线程串行处理用户请求；不要阻塞游戏 tick 线程。业务请求使用全新 UUID，在准备世界之前由管理器记录。重试沿用原实例、原 ID、原操作和参数。
 
@@ -95,7 +104,7 @@ admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
 
 `ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`rebuild-index` 独占重建索引，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。
 
-作业按提交顺序串行；`--after` 只能引用已存在、最终成功的前置任务，否则跳过。运行中的作业不可取消。服务离线时队列可能仍能接受请求，但不会执行它。已生成的保护快照是可独立列出、恢复和验证的正式版本，不是临时目录；它仍可被显式删除。不要在未核实恢复结果前执行覆盖保护版本的清理策略。
+作业按提交顺序串行；`--after` 只能引用已存在、最终成功的前置任务，否则跳过。运行中的作业不可取消。已受理的任务可在服务重启后按回执恢复。已生成的保护快照是可独立列出、恢复和验证的正式版本，不是临时目录；它仍可被显式删除。不要在未核实恢复结果前执行覆盖保护版本的清理策略。
 
 ## 故障与升级
 

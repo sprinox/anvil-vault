@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::io::Write;
 use std::{
     path::Path,
     thread,
@@ -134,10 +135,12 @@ fn line(db: &Connection, id: &str) -> Result<(String, String)> {
     .optional()?
     .context("unknown request id")
 }
-fn emit(id: &str, state: &str, result: &str) {
-    println!("AV1\t{id}\t{state}\t{}", escape(result));
+fn emit(out: &mut dyn Write, id: &str, state: &str, result: &str) -> Result<()> {
+    writeln!(out, "AV1\t{id}\t{state}\t{}", escape(result))?;
+    Ok(())
 }
 pub fn submit(
+    out: &mut dyn Write,
     db: &mut Connection,
     id: &str,
     args: &[&str],
@@ -145,9 +148,9 @@ pub fn submit(
 ) -> Result<()> {
     let (_, state, result) = enqueue(db, id, args, ready)?;
     if let Some((inst, _)) = ready {
-        super::peer::report(db, inst, id, 0)?;
+        super::peer::report(out, db, inst, id, 0)?;
     } else {
-        emit(id, &state, &result);
+        emit(out, id, &state, &result)?;
     }
     Ok(())
 }
@@ -229,12 +232,12 @@ pub fn enqueue(
     tx.commit()?;
     Ok((op, s, r))
 }
-pub fn control(db: &mut Connection, args: &[&str]) -> Result<()> {
+pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Result<()> {
     match args {
-        ["submit", id, rest @ ..] => submit(db, id, rest, None),
+        ["submit", id, rest @ ..] => submit(out, db, id, rest, None),
         ["status", id] => {
             let (s, r) = line(db, id)?;
-            emit(id, &s, &r);
+            emit(out, id, &s, &r)?;
             Ok(())
         }
         ["wait", id] | ["wait", id, _] => {
@@ -243,15 +246,16 @@ pub fn control(db: &mut Connection, args: &[&str]) -> Result<()> {
                 .map(|v| v.parse::<u64>())
                 .transpose()?
                 .unwrap_or(30000);
+            ensure!(ms <= 30000, "maximum wait is 30000 ms");
             let start = Instant::now();
             loop {
                 let (s, r) = line(db, id)?;
                 if !matches!(s.as_str(), "queued" | "waiting" | "running") {
-                    emit(id, &s, &r);
+                    emit(out, id, &s, &r)?;
                     return Ok(());
                 }
                 if start.elapsed() >= Duration::from_millis(ms) {
-                    emit(id, &s, &r);
+                    emit(out, id, &s, &r)?;
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -266,7 +270,7 @@ pub fn control(db: &mut Connection, args: &[&str]) -> Result<()> {
                 changed == 1,
                 "only queued or waiting non-stop jobs can be cancelled"
             );
-            emit(id, "cancelled", "");
+            emit(out, id, "cancelled", "")?;
             Ok(())
         }
         ["jobs"] => {
@@ -274,10 +278,11 @@ pub fn control(db: &mut Connection, args: &[&str]) -> Result<()> {
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
                 emit(
+                    out,
                     r.get_ref(0)?.as_str()?,
                     r.get_ref(1)?.as_str()?,
                     r.get_ref(2)?.as_str()?,
-                );
+                )?;
             }
             Ok(())
         }

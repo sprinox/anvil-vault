@@ -1,3 +1,4 @@
+mod ipc;
 mod peer;
 mod queue;
 use crate::{backup, codec::Options, maintenance, restore, store, tracking::Tracker};
@@ -275,9 +276,8 @@ impl Service {
         }
     }
 }
-fn resolve(repo: &Path, id: &str) -> Result<()> {
+fn resolve_locked(repo: &Path, id: &str) -> Result<()> {
     queue::valid_id(id)?;
-    let _owner = singleton(repo)?;
     let mut db = queue::open(repo, false)?;
     ensure!(
         peer::fence(&db)?.as_deref() == Some(id),
@@ -293,7 +293,6 @@ fn resolve(repo: &Path, id: &str) -> Result<()> {
     ensure!(tx.execute("UPDATE jobs SET state='uncertain',result=result || '; operator selected world; verify before retry' WHERE req=?", [id])? == 1, "missing rollback job");
     peer::clear(&tx, id)?;
     tx.commit()?;
-    println!("AV1\t{id}\tresolved\toperator-confirmed world");
     Ok(())
 }
 #[cfg(windows)]
@@ -355,6 +354,52 @@ fn start(repo: &Path, args: &[OsString]) -> Result<()> {
     print!("{ready}");
     Ok(())
 }
+fn offline_command(args: &[&str]) -> bool {
+    let args = match args {
+        ["admin", _, tail @ ..] => tail,
+        _ => args,
+    };
+    matches!(
+        args,
+        ["health" | "jobs"] | ["resolve-rollback" | "status", _] | ["wait", _, ..]
+    )
+}
+fn dispatch(repo: &Path, args: &[&str], out: &mut dyn Write, online: bool) -> Result<()> {
+    let mut db = queue::open(repo, false)?;
+    let args = if let ["admin", inst, operation @ ..] = args {
+        peer::instance(&db, inst)?;
+        ensure!(
+            matches!(
+                operation,
+                ["jobs" | "health"] | ["cancel" | "resolve-rollback", _]
+            ),
+            "invalid admin control"
+        );
+        operation
+    } else {
+        args
+    };
+    match args {
+        ["resolve-rollback", id] => {
+            ensure!(!online, "stop daemon before resolving rollback");
+            resolve_locked(repo, id)?;
+            writeln!(out, "AV1\t{id}\tresolved\toperator-confirmed world")?;
+            Ok(())
+        }
+        ["health"] => {
+            let state = if online { "online" } else { "offline" };
+            writeln!(
+                out,
+                "AV1\t-\t{state}\trollback_fence={}",
+                peer::fence(&db)?.as_deref().unwrap_or("-")
+            )?;
+            Ok(())
+        }
+        [x, ..] if x.starts_with("world-") => peer::control(out, &mut db, repo, args),
+        ["wait", id, ..] if !online => queue::control(out, &mut db, &["status", id]),
+        _ => queue::control(out, &mut db, args),
+    }
+}
 pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     let repo = repo.canonicalize()?;
     if cmd == "start" {
@@ -365,43 +410,28 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         .map(|x| x.to_str().context("expected UTF-8 argument"))
         .collect::<Result<Vec<_>>>()?;
     if cmd == "ctl" {
-        let mut args = text.as_slice();
-        // Scope administrative controls to the configured instance, including destructive recovery.
-        if let ["admin", inst, operation @ ..] = args {
-            peer::instance(&queue::open(&repo, false)?, inst)?;
-            ensure!(
-                matches!(
-                    operation,
-                    ["jobs" | "health"] | ["cancel" | "resolve-rollback", _]
-                ),
-                "invalid admin control"
-            );
-            args = operation;
+        let mut out = std::io::stdout().lock();
+        // 只有确认服务已停止并持有独占锁时，才能直接检查持久回执或解除回滚阻断。
+        if offline_command(&text)
+            && let Ok(_lock) = singleton(&repo)
+        {
+            return dispatch(&repo, &text, &mut out, false);
         }
-        return match args {
-            ["resolve-rollback", id] => resolve(&repo, id),
-            [x, ..] if x.starts_with("world-") => {
-                peer::control(&mut queue::open(&repo, false)?, &repo, &text)
+        return match ipc::call(&repo, &text) {
+            Ok(reply) => Ok(out.write_all(&reply)?),
+            Err(err)
+                if offline_command(&text) && err.downcast_ref::<std::io::Error>().is_some() =>
+            {
+                // stop 已持久提交时监听器可能刚关闭，等服务释放锁再读终态。
+                for _ in 0..25 {
+                    if let Ok(_lock) = singleton(&repo) {
+                        return dispatch(&repo, &text, &mut out, false);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err)
             }
-            ["health"] => {
-                let f = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(repo.join("service.lock"))?;
-                let state = match f.try_lock() {
-                    Ok(()) => "offline",
-                    Err(std::fs::TryLockError::WouldBlock) => "online",
-                    Err(e) => return Err(e.into()),
-                };
-                println!(
-                    "AV1\t-\t{state}\trollback_fence={}",
-                    peer::fence(&queue::open(&repo, false)?)?
-                        .as_deref()
-                        .unwrap_or("-")
-                );
-                Ok(())
-            }
-            _ => queue::control(&mut queue::open(&repo, false)?, args),
+            Err(err) => Err(err),
         };
     }
     ensure!(
@@ -445,6 +475,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         instance,
         allow_rollback: text.len() == 2,
     };
+    let _ipc = ipc::Server::start(&s.repo)?;
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {

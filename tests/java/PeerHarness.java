@@ -54,6 +54,10 @@ public final class PeerHarness implements VaultPeer.World {
             for (String line; (line = input.readLine()) != null;) {
                 String[] f = line.split(" ");
                 switch (f[0]) {
+                    case "offline-poll" -> {
+                        try { peer.step(0); throw new AssertionError("offline wait succeeded"); }
+                        catch (IOException expected) { System.out.println("disconnected"); continue; }
+                    }
                     case "backup" -> peer.backup(f[1], f[2]);
                     case "annotated" -> peer.backup(f[1], "backup", VaultPeer.BackupKind.AUTOMATIC, NOTE);
                     case "metadata-check" -> {

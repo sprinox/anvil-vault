@@ -40,10 +40,48 @@ public final class VaultPeer {
     /** Pin the instance printed by ctl REPO world-info in the manager's configuration. */
     public VaultPeer(Path exe, Path repo, String instance, World world) {
         this(instance, world, args -> {
-            var argv = new ArrayList<>(List.of(exe.toAbsolutePath().toString(), "ctl", repo.toAbsolutePath().toString()));
-            argv.addAll(List.of(args));
-            return execute(argv);
+            // 解除回滚阻断需要独占已停止的服务，只在本机恢复工具里执行。
+            if (args.length == 4 && args[0].equals("admin") && args[2].equals("resolve-rollback")) {
+                return execute(List.of(exe.toString(), "ctl", repo.toString(), args[0], args[1], args[2], args[3]));
+            }
+            try { return socketCall(repo, args); }
+            catch (java.net.ConnectException e) {
+                if (args.length == 3 && args[0].equals("admin") && args[2].equals("health"))
+                    return execute(List.of(exe.toString(), "ctl", repo.toString(), args[0], args[1], args[2]));
+                throw e;
+            }
         });
+    }
+    private static String socketCall(Path repo, String... args) throws Exception {
+        for (String arg : args) if (arg.indexOf(0) >= 0) throw new IOException("NUL in IPC argument");
+        byte[] request = String.join("\0", args).getBytes(StandardCharsets.UTF_8);
+        if (request.length == 0 || request.length > 65536) throw new IOException("invalid IPC request size");
+        var address = java.net.UnixDomainSocketAddress.of(repo.toAbsolutePath().normalize().resolve("service.sock"));
+        try (var channel = java.nio.channels.SocketChannel.open(java.net.StandardProtocolFamily.UNIX)) {
+            var task = new FutureTask<String>(() -> {
+                channel.connect(address);
+                var out = new java.io.DataOutputStream(java.nio.channels.Channels.newOutputStream(channel));
+                out.writeInt(request.length);
+                out.write(request);
+                var in = new java.io.DataInputStream(java.nio.channels.Channels.newInputStream(channel));
+                int size = in.readInt();
+                if (size < 1 || size > (4 << 20)) throw new IOException("invalid IPC reply size");
+                int status = in.readUnsignedByte();
+                byte[] data = new byte[size - 1];
+                in.readFully(data);
+                String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
+                if (status != 0) throw new IOException(status == 1 ? text : "invalid IPC status");
+                return text;
+            });
+            var thread = new Thread(task, "anvil-uds");
+            thread.setDaemon(true);
+            thread.start();
+            try { return task.get(45, TimeUnit.SECONDS); }
+            catch (java.util.concurrent.ExecutionException e) {
+                if (e.getCause() instanceof Exception cause) throw cause;
+                throw e;
+            }
+        }
     }
     private static String execute(List<String> argv) throws Exception {
         var process = new ProcessBuilder(argv).redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -70,7 +108,7 @@ public final class VaultPeer {
     }
     /** Read once at setup, then persist the chosen instance in manager configuration. */
     public static String discoverInstance(Path exe, Path repo) throws Exception {
-        String line = execute(List.of(exe.toAbsolutePath().toString(), "ctl", repo.toAbsolutePath().toString(), "world-info"));
+        String line = socketCall(repo, "world-info");
         String[] f = line.stripTrailing().split("\t", -1);
         if (f.length != 6 || !f[0].equals("AVP2") || !f[1].matches("[0-9a-f]{32}")
                 || !f[2].equals("-") || !f[3].equals("info") || !f[4].equals("info")) throw new IOException("invalid instance reply");

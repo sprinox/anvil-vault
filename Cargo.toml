@@ -19,6 +19,7 @@ sha2 = "0.10"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.13"
 tempfile = "3"
+socket2 = "0.6"
 
 [profile.release]
 lto = "thin"

@@ -65,5 +65,5 @@ Linux 全静态目标使用 `x86_64-unknown-linux-musl` 和 musl C 工具链。A
 
 - [存储格式与事务](docs/FORMAT.md)
 - [Prime Backup 全历史导入](docs/PRIME_IMPORT.md)
-- [Java 主动备份、无 socket 通信与回滚前保护快照](docs/SERVICE.md)
+- [Java 主动备份、Unix Domain Socket 通信与回滚前保护快照](docs/SERVICE.md)
 - [基准、故障注入与验证边界](docs/VALIDATION.md)

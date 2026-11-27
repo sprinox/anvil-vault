@@ -3,6 +3,7 @@ use super::{queue, setting};
 use crate::{maintenance, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::io::Write;
 use std::{
     thread,
     time::{Duration, Instant},
@@ -34,18 +35,35 @@ pub fn clear(q: &Connection, id: &str) -> Result<()> {
     );
     Ok(())
 }
-fn emit(inst: &str, id: &str, op: &str, state: &str, result: &str) {
-    println!(
+fn emit(
+    out: &mut dyn Write,
+    inst: &str,
+    id: &str,
+    op: &str,
+    state: &str,
+    result: &str,
+) -> Result<()> {
+    writeln!(
+        out,
         "AVP2\t{inst}\t{id}\t{op}\t{state}\t{}",
         queue::escape(result)
-    );
+    )?;
+    Ok(())
 }
-pub fn report(q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
-    report_job(q, inst, id, ms, true)
+pub fn report(out: &mut dyn Write, q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
+    report_job(out, q, inst, id, ms, true)
 }
-fn report_job(q: &Connection, inst: &str, id: &str, ms: u64, world: bool) -> Result<()> {
+fn report_job(
+    out: &mut dyn Write,
+    q: &Connection,
+    inst: &str,
+    id: &str,
+    ms: u64,
+    world: bool,
+) -> Result<()> {
     instance(q, inst)?;
     queue::valid_id(id)?;
+    ensure!(ms <= 30000, "maximum wait is 30000 ms");
     let since = Instant::now();
     let mut query = q.prepare(if world {
         "SELECT op,CASE WHEN released=1 THEN 'released' ELSE state END,result FROM jobs JOIN world_jobs USING(req) WHERE req=?"
@@ -66,13 +84,18 @@ fn report_job(q: &Connection, inst: &str, id: &str, ms: u64, world: bool) -> Res
         if !matches!(state.as_str(), "queued" | "waiting" | "running")
             || since.elapsed() >= Duration::from_millis(ms)
         {
-            emit(inst, id, &op, &state, &result);
+            emit(out, inst, id, &op, &state, &result)?;
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
 }
-pub fn control(q: &mut Connection, repo: &std::path::Path, args: &[&str]) -> Result<()> {
+pub fn control(
+    out: &mut dyn Write,
+    q: &mut Connection,
+    repo: &std::path::Path,
+    args: &[&str],
+) -> Result<()> {
     match args {
         ["world-info"] => {
             let active: Option<String> = q
@@ -81,30 +104,33 @@ pub fn control(q: &mut Connection, repo: &std::path::Path, args: &[&str]) -> Res
                 })
                 .optional()?;
             emit(
+                out,
                 &setting(q, "instance")?,
                 "-",
                 "info",
                 "info",
                 active.as_deref().unwrap_or("-"),
-            );
+            )?;
             Ok(())
         }
-        ["world-submit", inst, id, phase, op @ ..] => queue::submit(q, id, op, Some((inst, phase))),
-        ["world-wait", inst, id, ms] => report(q, inst, id, ms.parse()?),
+        ["world-submit", inst, id, phase, op @ ..] => {
+            queue::submit(out, q, id, op, Some((inst, phase)))
+        }
+        ["world-wait", inst, id, ms] => report(out, q, inst, id, ms.parse()?),
         ["world-admin-submit", inst, id, op @ ..] => {
             instance(q, inst)?;
             let (op, state, result) = queue::enqueue(q, id, op, None)?;
-            emit(inst, id, &op, &state, &result);
+            emit(out, inst, id, &op, &state, &result)?;
             Ok(())
         }
-        ["world-admin-wait", inst, id, ms] => report_job(q, inst, id, ms.parse()?, false),
+        ["world-admin-wait", inst, id, ms] => report_job(out, q, inst, id, ms.parse()?, false),
         ["world-snapshot", inst, id] => {
             instance(q, inst)?;
             let id_num = queue::number(id)?;
             let _lock = store::job_lock(repo, false)?;
             let db = store::open(repo)?;
             let info = store::snapshot_info(&db, id_num)?;
-            emit(inst, id, "snapshot", "done", &info.record());
+            emit(out, inst, id, "snapshot", "done", &info.record())?;
             Ok(())
         }
         ["world-list", inst, cursor, limit] => {
@@ -133,7 +159,7 @@ pub fn control(q: &mut Connection, repo: &std::path::Path, args: &[&str]) -> Res
                 result.push('\n');
                 result.push_str(&record);
             }
-            emit(inst, cursor, "list", "done", &result);
+            emit(out, inst, cursor, "list", "done", &result)?;
             Ok(())
         }
         ["world-release", inst, id] => {
@@ -143,7 +169,7 @@ pub fn control(q: &mut Connection, repo: &std::path::Path, args: &[&str]) -> Res
             ensure!(fence(&tx)?.is_none(), "unresolved rollback");
             ensure!(tx.execute("UPDATE world_jobs SET released=1 WHERE req=? AND EXISTS(SELECT 1 FROM jobs WHERE req=world_jobs.req AND state IN ('done','failed','cancelled','skipped','uncertain'))", [id])? == 1, "unknown or unfinished world request");
             tx.commit()?;
-            report(q, inst, id, 0)
+            report(out, q, inst, id, 0)
         }
         _ => bail!("invalid world command; see docs/SERVICE.md"),
     }

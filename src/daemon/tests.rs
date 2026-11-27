@@ -104,13 +104,13 @@ fn recover_at_publication_boundaries() -> Result<()> {
                 assert_eq!(fs::read(old.join("level.dat"))?, b"newer");
                 if point == "between-renames" {
                     assert!(!world.exists());
-                    assert!(resolve(&repo, "job").is_err());
+                    assert!(resolve_locked(&repo, "job").is_err());
                     restore::rename_new(
                         &world.with_file_name(format!(".anvil-stage-{inst}-job")),
                         &world,
                     )?;
                 }
-                resolve(&repo, "job")?;
+                resolve_locked(&repo, "job")?;
                 assert_eq!(
                     q.query_one("SELECT state FROM jobs WHERE req='job'", [], |r| r
                         .get::<_, String>(0))?,

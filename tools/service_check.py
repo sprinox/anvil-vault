@@ -154,15 +154,19 @@ def check(exe, tmp, region):
         (world/'empty').mkdir(); (world/'extra').write_bytes(b'extra'); compare('create')
         (world/'empty').rmdir(); (world/'extra').unlink(); compare('delete-file')
 
-        # With the worker down, submit persists, but a wait timeout grants no write permission.
-        daemon.kill(); daemon.wait(timeout=5); daemon.stdout.close()
+        # Java remains paused when the daemon dies before it receives the receipt.
         java('backup replay backup', 'paused:saved')
-        java('poll 0', 'pending')
+        daemon.kill(); daemon.wait(timeout=5); daemon.stdout.close()
+        java('offline-poll', 'disconnected')
         java('dirty forbidden', 'paused:saved')
         ctl('world-submit', inst, 'racing', 'saved', 'backup', ok=False)
         ctl('world-release', inst, 'replay', ok=False)
         daemon = serve()
-        n = done('replay'); java('poll 1000', f'done {n} 0')
+        jvm.stdin.write('poll 5000\n'); jvm.stdin.flush()
+        receipt = jvm.stdout.readline().strip()
+        n = done('replay')
+        if receipt == 'pending': java('poll 5000', f'done {n} 0')
+        else: assert receipt == f'done {n} 0', receipt
         submit('post-restart-watch', 'watch')
         assert 'last_reused_bytes=0 ' in done('post-restart-watch')
 
