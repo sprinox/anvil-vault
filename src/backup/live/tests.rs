@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 thread_local! { static HOT: Cell<usize> = const { Cell::new(0) }; static COLD: Cell<usize> = const { Cell::new(0) }; }
 struct Fixture {
+    io: LiveIo,
     _tmp: tempfile::TempDir,
     repo: PathBuf,
     world: PathBuf,
@@ -23,6 +24,7 @@ impl Fixture {
         fs::write(world.join("cold.dat"), b"fixed")?;
         let db = store::open(&repo)?;
         Ok(Self {
+            io: LiveIo::default(),
             _tmp: tmp,
             repo,
             world,
@@ -39,6 +41,7 @@ impl Fixture {
                 ..Options::default()
             },
             Tracking {
+                io: Some(&self.io),
                 live_world: true,
                 request: Some("test-job"),
                 ..Tracking::default()
@@ -98,6 +101,14 @@ fn only_the_changed_file_retries_and_the_new_bytes_restore() -> Result<()> {
     }));
     let id = f.run()?;
     assert_eq!((HOT.get(), COLD.get()), (2, 1));
+    assert_eq!(f.io.capture.get(), 13); // hot 4 字节两次，cold 5 字节一次。
+    assert_eq!(f.io.retries.get(), 1);
+    #[cfg(windows)]
+    {
+        assert_eq!(f.io.compare.get(), 8);
+        assert_eq!(f.io.final_read.get(), 4);
+        assert_eq!(f.io.discarded.get(), 8);
+    }
     assert_eq!(f.restored(id, "hot.dat")?, b"BBBB");
     Ok(())
 }
@@ -151,6 +162,8 @@ fn independent_file_preserves_captured_bytes_after_a_late_write() -> Result<()> 
     }));
     let id = f.run()?;
     assert_eq!(f.restored(id, "hot.dat")?, original);
+    assert_eq!(f.io.spool_read.get(), 2 * original.len() as u64);
+    assert_eq!(f.io.spool_write.get(), original.len() as u64);
     Ok(())
 }
 #[test]

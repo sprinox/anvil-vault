@@ -335,7 +335,18 @@ class Runtime:
             with self.cv:
                 self.saved_activity = activity
                 self.interval_start = time.monotonic()
-        return self.server.broadcast, summary
+        return self.server.broadcast, self.with_warning(rec, summary)
+
+    def with_warning(self, rec, summary):
+        # 许可和 release 已处理完。告警查询失败不能扣住 save-on，也不能重放回调。
+        try:
+            warning = self.peer.warning(rec['id'])
+        except (TransportError, ValueError, KeyError) as exc:
+            warning = f'未能查询维护告警：{exc}'
+        if warning:
+            self.server.logger.warning(f"{rec['id']}: {warning}")
+            return f'{summary}；维护提示：{warning}'
+        return summary
 
     def maintenance(self, source, target=None):
         self.preflight()
@@ -350,7 +361,7 @@ class Runtime:
                 or target is not None and result != '1'):
             raise ValueError('维护操作回执无效：' + result)
         self.journal.clear()
-        return source.reply, f'{op} 完成 {result}'
+        return source.reply, self.with_warning(rec, f'{op} 完成 {result}')
 
     def schedule(self):
         seconds = self.cfg['interval_minutes'] * 60

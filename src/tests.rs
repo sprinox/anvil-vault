@@ -571,3 +571,39 @@ fn changed_snapshot_metadata_is_rejected() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn verify_identifies_legacy_overdeep_root_without_blocking_rebuild_or_prune() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("vault");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let tx = db.transaction()?;
+    let cfg = Options::default();
+    let mut key = store::put_page(&tx, crate::tree::DIR, &[], cfg)?;
+    for _ in 0..crate::tree::MAX_DIR_DEPTH {
+        let mut dir = crate::tree::Builder::new(crate::tree::DIR, cfg);
+        dir.push(&tx, Some("a"), key)?;
+        key = dir.finish(&tx)?;
+    }
+    store::publish(&tx, key)?;
+    // 分页边不占层；两个快照共享同一棵 128 层子树。
+    let mut page = crate::tree::Builder::new(crate::tree::DIR, cfg);
+    page.push(&tx, Some("one_more"), key)?;
+    let leaf = page.finish(&tx)?;
+    let root = store::put_page(&tx, crate::tree::DIR_INDEX, &leaf, cfg)?;
+    store::publish(&tx, root)?;
+    crate::volume::commit(tx)?;
+    drop(db);
+    crate::volume::rebuild(&repo)?;
+    let mut db = store::open(&repo)?;
+    let error = maintenance::verify(&mut db).unwrap_err();
+    assert!(format!("{error:#}").contains(
+        "snapshot 2 is outside the restore depth limit: directory nesting 129 exceeds 128"
+    ));
+    let out = tmp.path().join("out");
+    assert!(restore::run(&mut db, &repo, 2, &out).is_err() && !out.exists());
+    maintenance::delete(&mut db, 2, 2)?;
+    assert_eq!(maintenance::verify(&mut db)?.0, 1);
+    Ok(())
+}

@@ -73,6 +73,12 @@ class Peer:
             raise ValueError('world-info 回执无效')
         return value
 
+    def warning(self, job):
+        state, value = self.message(job, 'warning', 'world-warning', self.instance, job)
+        if state != 'info':
+            raise ValueError('维护告警回执无效')
+        return value
+
     def snapshot(self, sid):
         state, row = self.message(str(sid), 'snapshot', 'world-snapshot', self.instance, str(sid))
         item = Snapshot.parse(row)

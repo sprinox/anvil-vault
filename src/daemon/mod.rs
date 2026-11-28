@@ -37,17 +37,92 @@ fn read_receipt(db: &Connection, request: &str) -> Result<Option<String>> {
         )
         .optional()?)
 }
+
+#[derive(Debug)]
+struct Unconfirmed;
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("publication unconfirmed; inspect CURRENT and rebuild-index before retrying")
+    }
+}
+
+fn finish_mutation<T: ToString>(
+    db: &Connection,
+    repo: &Path,
+    request: &str,
+    result: Result<T>,
+    warning: &mut Option<String>,
+) -> Result<String> {
+    let error = match result {
+        Ok(value) => return Ok(value.to_string()),
+        Err(error) => error,
+    };
+    // 仍持有原写锁。SQLite 可能先于 CURRENT 提交；可读到目录也不能替代失败的目录落盘。
+    let confirmed = || -> Result<Option<String>> {
+        crate::volume::check_catalog(db)?;
+        let record = read_receipt(db, request)?;
+        if record.is_some() {
+            restore::sync_directory(repo)?;
+        }
+        Ok(record)
+    };
+    match confirmed() {
+        Ok(Some(value)) => {
+            *warning = Some(format!(
+                "published; maintenance requires attention: {error:#}"
+            ));
+            Ok(value)
+        }
+        Ok(None) => Err(error),
+        Err(check) => Err(check.context(format!("{error:#}")).context(Unconfirmed)),
+    }
+}
+
+fn warn(q: &Connection, id: &str, warning: &str) -> Result<()> {
+    q.execute(
+        "INSERT OR IGNORE INTO job_warnings VALUES(?,?)",
+        [id, warning],
+    )?;
+    eprintln!("request {id}: {warning}");
+    Ok(())
+}
 fn reconcile(q: &Connection, repo: &Path, instance: &str) -> Result<()> {
     let _lock = store::job_lock(repo, false)?;
     let db = store::open(repo)?;
-    let mut st = q.prepare("SELECT req,op FROM jobs WHERE state='running'")?;
+    let mut st = q.prepare("SELECT req,op,state FROM jobs WHERE state='running' OR (state IN ('uncertain','failed') AND (op LIKE 'backup%' OR op LIKE 'delete%'))")?;
     let jobs = st
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, op) in jobs {
+    let mirror_warning = std::sync::OnceLock::new();
+    for (id, op, state) in jobs {
         let record = read_receipt(&db, &format!("{instance}:{id}"))?;
         if let Some(r) = record {
-            queue::finish(q, &id, "done", &r)?;
+            restore::sync_directory(repo)?;
+            let mirror = mirror_warning.get_or_init(|| crate::volume::check_mirror(repo).err());
+            let tx = q.unchecked_transaction()?;
+            if let Some(err) = mirror {
+                warn(
+                    &tx,
+                    &id,
+                    &format!("published; metadata mirror needs repair: {err:#}"),
+                )?;
+            } else if state != "running" || op.starts_with("delete") {
+                warn(
+                    &tx,
+                    &id,
+                    "published receipt recovered; inspect prior maintenance failure; use compact for pending reclamation",
+                )?;
+            }
+            queue::finish(&tx, &id, "done", &r)?;
+            tx.commit()?;
+        } else if state == "failed" {
+            continue; // 既有的发布前失败保留原始诊断，不重放请求或依赖任务。
         } else if op.starts_with("rollback ") {
             // serve checks the switch fence first. Java keeps the server stopped.
             queue::finish(
@@ -70,6 +145,7 @@ fn reconcile(q: &Connection, repo: &Path, instance: &str) -> Result<()> {
     Ok(())
 }
 struct Service {
+    last_io: backup::LiveIo,
     repo: PathBuf,
     world: PathBuf,
     instance: String,
@@ -82,20 +158,27 @@ impl Service {
         self.world
             .with_file_name(format!(".anvil-{tag}-{}-{id}", self.instance))
     }
-    fn run(&mut self, q: &Connection, id: &str, command: &str) -> Result<String> {
+    fn run(
+        &mut self,
+        q: &Connection,
+        id: &str,
+        command: &str,
+        warning: &mut Option<String>,
+    ) -> Result<String> {
         let args: Vec<_> = command.split(' ').collect();
         let op = args[0];
         if op == "watch" {
             let (cache_bytes, cache_hits) = self.parents.resident_stats();
             return Ok(format!(
-                "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={} mca_cache_bytes={cache_bytes} mca_cache_hits={cache_hits}",
+                "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={} mca_cache_bytes={cache_bytes} mca_cache_hits={cache_hits} {}",
                 self.tracker.mode(),
                 self.tracker.listening(),
                 self.tracker.batches,
                 self.tracker.live(),
                 self.tracker.read_bytes,
                 self.tracker.reused_bytes,
-                self.tracker.reused_files
+                self.tracker.reused_files,
+                self.last_io
             ));
         }
         if op == "stop" {
@@ -103,7 +186,10 @@ impl Service {
         }
         let writes = op.starts_with("backup")
             || op.starts_with("delete")
-            || matches!(op, "compact" | "rebuild-index" | "rollback");
+            || matches!(
+                op,
+                "compact" | "repair-mirror" | "rebuild-index" | "rollback"
+            );
         let _lock = store::job_lock(&self.repo, writes)?;
         if op == "rebuild-index" {
             self.tracker.reset();
@@ -114,6 +200,7 @@ impl Service {
         let mut db = store::open(&self.repo)?;
         let request = format!("{}:{id}", self.instance);
         if op.starts_with("backup") {
+            self.last_io = backup::LiveIo::default();
             ensure!(
                 args.len() == 1 || args.len() == 3,
                 "invalid backup metadata arguments"
@@ -132,26 +219,25 @@ impl Service {
             if op.contains("full") {
                 self.tracker.reset();
             }
-            return match backup::tracked(
+            let result = backup::tracked(
                 &mut db,
                 &self.repo,
                 &self.world,
                 cfg,
                 backup::Tracking {
+                    io: Some(&self.last_io),
                     tracker: Some(&mut self.tracker),
                     parents: Some(&mut self.parents),
                     request: Some(&request),
                     live_world: true,
                 },
                 metadata,
-            ) {
-                Ok(n) => Ok(n.to_string()),
-                Err(e) => {
-                    self.parents = store::RegionParents::for_service();
-                    self.tracker.reset();
-                    Err(e)
-                }
-            };
+            );
+            if result.is_err() {
+                self.parents = store::RegionParents::for_service();
+                self.tracker.reset();
+            }
+            return finish_mutation(&db, &self.repo, &request, result, warning);
         }
         if matches!(
             op,
@@ -182,6 +268,11 @@ impl Service {
                 crate::volume::compact(&mut db)?;
                 Ok("compacted".into())
             }
+            ["repair-mirror"] => {
+                crate::volume::repair_mirror(&db)?;
+                Ok("mirror repaired".into())
+            }
+            ["space"] => crate::volume::space(&db),
             ["delete", n] | ["delete-range", n, _] => {
                 let lo = queue::number(n)?;
                 let hi = args
@@ -189,9 +280,9 @@ impl Service {
                     .map(|v| queue::number(v))
                     .transpose()?
                     .unwrap_or(lo);
-                let n = maintenance::delete_request(&mut db, lo, hi, Some(&request))?;
                 self.tracker.reset();
-                Ok(n.to_string())
+                let result = maintenance::delete_request(&mut db, lo, hi, Some(&request));
+                finish_mutation(&db, &self.repo, &request, result, warning)
             }
             ["restore" | "restore-durable", n] => {
                 let out = self.output("out", id);
@@ -468,6 +559,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     reconcile(&q, &repo, &instance)?;
     q.execute("INSERT OR REPLACE INTO settings VALUES('accepting',CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE op='stop' AND state='queued') THEN '0' ELSE '1' END)",[])?;
     let mut s = Service {
+        last_io: backup::LiveIo::default(),
         tracker: Tracker::open(&world),
         parents: store::RegionParents::for_service(),
         repo,
@@ -481,11 +573,15 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     loop {
         s.tracker.poll();
         if let Some((id, op)) = queue::claim(&mut q)? {
-            match s.run(&q, &id, &op) {
+            let mut warning = None;
+            match s.run(&q, &id, &op, &mut warning) {
                 Ok(result) => {
                     #[cfg(test)]
                     tests::checkpoint("before-job-result");
                     let tx = q.transaction()?;
+                    if let Some(warning) = warning {
+                        warn(&tx, &id, &warning)?;
+                    }
                     queue::finish(&tx, &id, "done", &result)?;
                     if op.starts_with("rollback ") {
                         peer::clear(&tx, &id)?;
@@ -497,7 +593,9 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                         queue::finish(&q, &id, "uncertain", &format!("{e:#}"))?;
                         return Err(e.context("rollback fenced; no reload permission issued"));
                     }
-                    let state = if op.starts_with("restore") && s.output("out", &id).try_exists()? {
+                    let state = if e.is::<Unconfirmed>()
+                        || (op.starts_with("restore") && s.output("out", &id).try_exists()?)
+                    {
                         "uncertain"
                     } else {
                         "failed"

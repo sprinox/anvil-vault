@@ -304,6 +304,13 @@ public final class VaultPeer {
     }
     public AdminStatus rebuildIndex(String job) throws Exception { return submitMaintenance(job, "rebuild-index"); }
     public AdminStatus compactRepository(String job) throws Exception { return submitMaintenance(job, "compact"); }
+    public AdminStatus repairMirror(String job) throws Exception { return submitMaintenance(job, "repair-mirror"); }
+    /** Historical diagnostic only; never a grant to resume writes or restart. */
+    public String jobWarning(String job) throws Exception {
+        String[] m = message(job, "warning", "world-warning", instance, job);
+        if (!m[4].equals("info")) throw new IOException("invalid job warning");
+        return m[5];
+    }
     private static long positive(String s) throws IOException {
         try { long n = Long.parseLong(s); if (n > 0 && Long.toString(n).equals(s)) return n; }
         catch (NumberFormatException ignored) { }

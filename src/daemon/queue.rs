@@ -37,6 +37,7 @@ pub fn open(repo: &Path, create: bool) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS jobs(seq INTEGER PRIMARY KEY,req TEXT NOT NULL UNIQUE,op TEXT NOT NULL,dep TEXT REFERENCES jobs(req),state TEXT NOT NULL,result TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS waiting ON jobs(seq) WHERE state='queued'; COMMIT;")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS world_jobs(req TEXT PRIMARY KEY REFERENCES jobs(req), released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))) WITHOUT ROWID; CREATE UNIQUE INDEX IF NOT EXISTS one_world_request ON world_jobs(released) WHERE released=0;")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS job_warnings(req TEXT PRIMARY KEY REFERENCES jobs(req), warning TEXT NOT NULL) WITHOUT ROWID;")?;
     }
     Ok(db)
 }
@@ -82,8 +83,8 @@ fn operation(args: &[&str]) -> Result<String> {
     let s = match args {
         [
             op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"
-            | "backup-live-strict" | "verify" | "compact" | "rebuild-index" | "watch"
-            | "stop"),
+            | "backup-live-strict" | "verify" | "compact" | "repair-mirror" | "rebuild-index"
+            | "space" | "watch" | "stop"),
         ] => op.to_string(),
         [
             op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"

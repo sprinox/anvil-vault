@@ -873,6 +873,9 @@ fn build_tree(
         let mut pending = backup::RegionQueue::new(scope, cfg, Some(parents), Some(loose));
         for (path, file) in &files {
             let parts = path_parts(path)?;
+            // PB 允许隐式父目录，不能只对显式目录记录计数。
+            crate::tree::check_dir_depth(parts.len() - usize::from(file.kind != DIRECTORY))
+                .with_context(|| format!("Prime path {path:?}"))?;
             for n in 1..parts.len() {
                 directories.insert(parts[..n].join("/"));
             }

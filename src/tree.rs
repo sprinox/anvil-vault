@@ -12,6 +12,15 @@ pub const FILE_INDEX: u8 = 2;
 pub const DIR: u8 = 3;
 pub const DIR_INDEX: u8 = 4;
 const FANOUT: usize = 128;
+// 快照根为第 0 层；仅具名子目录增加深度，文件名和分页索引均不占一层。
+pub const MAX_DIR_DEPTH: usize = 128;
+pub fn check_dir_depth(depth: usize) -> Result<()> {
+    ensure!(
+        depth <= MAX_DIR_DEPTH,
+        "directory nesting {depth} exceeds {MAX_DIR_DEPTH}"
+    );
+    Ok(())
+}
 pub fn valid_name(name: &str) -> Result<()> {
     let stem = name
         .split('.')

@@ -365,6 +365,26 @@ pub fn check_catalog(db: &Connection) -> Result<()> {
     );
     Ok(())
 }
+
+pub(crate) fn check_mirror(repo: &Path) -> Result<()> {
+    ensure!(
+        Catalog::load_file(&repo.join("MIRROR.avc"))? == Catalog::load(repo)?,
+        "stale metadata mirror"
+    );
+    Ok(())
+}
+
+// 调用者持有仓库写锁。只从已与索引对齐的 CURRENT 重建镜像，不改动发布点或分卷。
+pub(crate) fn repair_mirror(db: &Connection) -> Result<()> {
+    let repo = root(db)?;
+    let cat = Catalog::load(repo)?;
+    ensure!(
+        cat == Catalog::collect(db)?,
+        "index and catalog disagree; run rebuild-index"
+    );
+    let mirror = cat.stage(repo)?;
+    replace(&mirror, &repo.join("MIRROR.avc"))
+}
 fn replace(from: &Path, to: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -552,15 +572,23 @@ fn reclaim_mixed(db: &mut Connection) -> Result<()> {
 pub fn compact(db: &mut Connection) -> Result<()> {
     check_catalog(db)?;
     let tx = db.transaction()?;
-    crate::maintenance::audit(&tx, None)?;
+    crate::maintenance::audit_references(&tx)?;
     tx.commit()?;
     clean_unpublished(root(db)?, &Catalog::load(root(db)?)?)?;
     reclaim_mixed(db)?;
     db.execute_batch("VACUUM")?;
     Ok(())
 }
-pub fn reclaim_after_delete(db: &mut Connection) -> Result<()> {
-    reclaim_mixed(db).context("snapshots deleted; retry compact to finish reclaiming space")
+pub fn space(db: &Connection) -> Result<String> {
+    // 已发布分卷的逻辑字节，不包含未发布尾部、文件系统占用块或 VACUUM 所需空间。
+    let (mixed, dead, live): (u64, u64, u64) = db.query_one(
+        "SELECT count(*),coalesce(sum(bytes-live),0),coalesce(sum(live),0) FROM
+         (SELECT p.bytes,coalesce(sum(f.len+?1),0) AS live FROM packs p LEFT JOIN frames f ON f.pack=p.id GROUP BY p.id) WHERE live<bytes",
+        [HEADER], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    Ok(format!(
+        "mixed_packs={mixed} reclaimable_pack_bytes={dead} relocation_headroom_bytes={}",
+        live.min(LIMIT)
+    ))
 }
 
 fn scan_packs(tx: &Connection, repo: &Path, cat: &Catalog) -> Result<()> {
@@ -691,7 +719,11 @@ pub fn rebuild(repo: &Path) -> Result<()> {
     scan_packs(&tx, repo, &cat)?;
     restore_metadata(&tx, &cat)?;
     tx.commit()?;
-    crate::maintenance::verify(&mut db)?;
+    crate::maintenance::verify_repository(
+        &mut db,
+        crate::resources::WorkerBudget::new(None, None)?,
+        false,
+    )?;
     ensure!(
         Catalog::collect(&db)? == cat,
         "reconstructed catalog differs"
@@ -741,6 +773,7 @@ mod tests {
         let repo = PathBuf::from(path);
         let mut db = store::open(&repo)?;
         maintenance::delete_request(&mut db, 2, 2, Some("instance:delete"))?;
+        compact(&mut db)?;
         anyhow::bail!("fault injection did not fire")
     }
     #[test]

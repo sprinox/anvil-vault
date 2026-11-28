@@ -57,7 +57,7 @@ pub fn delete_request(
 ) -> Result<usize> {
     ensure!(lo > 0 && hi >= lo, "invalid inclusive range");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    audit(&tx, None)?;
+    audit_references(&tx)?;
     // 保留已删除的源版本映射，使断点续传能区分主动删除和从未导入。
     tx.execute(
         "UPDATE prime_imports SET snapshot=NULL WHERE snapshot BETWEEN ? AND ?",
@@ -100,7 +100,6 @@ pub fn delete_request(
         store::receipt(&tx, req, &count.to_string())?;
     }
     crate::volume::finish_delete(tx)?;
-    crate::volume::reclaim_after_delete(db)?;
     Ok(count)
 }
 pub fn verify(db: &mut Connection) -> Result<(u64, u64)> {
@@ -110,13 +109,22 @@ pub fn verify_with_resources(
     db: &mut Connection,
     resources: crate::resources::WorkerBudget,
 ) -> Result<(u64, u64)> {
+    verify_repository(db, resources, true)
+}
+
+// 重建索引不能让某个旧 PB 快照的深度限制妨碍其他快照的抢救；对象和引用仍完整校验。
+pub(crate) fn verify_repository(
+    db: &mut Connection,
+    resources: crate::resources::WorkerBudget,
+    check_restore_depth: bool,
+) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
-    let result = audit(&tx, Some(resources))?;
+    let result = audit_inner(&tx, Some(resources), check_restore_depth)?;
     tx.commit()?;
     Ok(result)
 }
 
-fn edge(db: &Connection, id: i64, kind: u8, child: Key) -> Result<i64> {
+fn edge(db: &Connection, id: i64, kind: u8, child: Key) -> Result<(i64, u8)> {
     let (cid, ck): (i64, u8) = db
         .prepare_cached("SELECT id,kind FROM objects WHERE key=?")?
         .query_row([child], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -129,7 +137,7 @@ fn edge(db: &Connection, id: i64, kind: u8, child: Key) -> Result<i64> {
             },
         "invalid object graph"
     );
-    Ok(cid)
+    Ok((cid, ck))
 }
 
 /// Group region chains for cache locality. Untrusted prefixes may influence order only:
@@ -216,7 +224,7 @@ pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
         if kind != DATA {
             let (_, raw, _) = decoder.load(db, key, false)?;
             tree::children(&raw, kind, |_, child| {
-                let cid = edge(db, id, kind, child)?;
+                let (cid, _) = edge(db, id, kind, child)?;
                 db.prepare_cached("INSERT OR IGNORE INTO pending_verify VALUES(?)")?
                     .execute([cid])?;
                 Ok(())
@@ -230,7 +238,7 @@ pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
                 )?
                 .query_row([id], |r| r.get(0))?;
             if let Some(k) = parent {
-                let cid = edge(db, id, DATA, k)?;
+                let (cid, _) = edge(db, id, DATA, k)?;
                 db.prepare_cached("INSERT OR IGNORE INTO pending_verify VALUES(?)")?
                     .execute([cid])?;
             }
@@ -345,9 +353,13 @@ fn verify_lanes(
     Ok(workers)
 }
 
-pub(crate) fn audit(
+pub(crate) fn audit_references(tx: &Connection) -> Result<(u64, u64)> {
+    audit_inner(tx, None, false)
+}
+fn audit_inner(
     tx: &Connection,
     resources: Option<crate::resources::WorkerBudget>,
+    check_restore_depth: bool,
 ) -> Result<(u64, u64)> {
     let payloads = resources.is_some();
     let cache_bytes = resources.map_or(0, |r| r.verify_cache());
@@ -363,7 +375,7 @@ pub(crate) fn audit(
             "broken foreign key"
         );
     }
-    tx.execute_batch("CREATE TEMP TABLE tally(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);INSERT INTO tally SELECT id,0 FROM objects;")?;
+    tx.execute_batch("CREATE TEMP TABLE tally(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, height INTEGER);INSERT INTO tally(id,n) SELECT id,0 FROM objects;")?;
     if payloads {
         plan_region_reads(tx, false)?;
     }
@@ -444,18 +456,39 @@ pub(crate) fn audit(
                     count_delta(tx, id, base)?;
                 }
             } else {
-                tree::children(&bytes, kind, |_, child| {
-                    let cid = edge(tx, id, kind, child)?;
+                // 清单页按 ID 升序访问，所有子清单都已计算过；共享目录只计算一次。
+                let track_height = check_restore_depth && matches!(kind, DIR | DIR_INDEX);
+                let mut height = 0usize;
+                tree::children(&bytes, kind, |name, child| {
+                    let (cid, ck) = edge(tx, id, kind, child)?;
                     tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=?")?
                         .execute([cid])?;
+                    if track_height && matches!(ck, DIR | DIR_INDEX) {
+                        let h: usize = tx
+                            .prepare_cached("SELECT height FROM tally WHERE id=?")?
+                            .query_row([cid], |r| r.get(0))?;
+                        height = height.max(h + usize::from(name.is_some()));
+                    }
                     Ok(())
                 })?;
+                if track_height {
+                    tx.prepare_cached("UPDATE tally SET height=? WHERE id=?")?
+                        .execute(params![height, id])?;
+                }
             }
         }
         flush_verify(tx, &mut lanes)?;
     }
-    snapshots(tx, 1, i64::MAX, |_, _, root| {
+    snapshots(tx, 1, i64::MAX, |snapshot, _, root| {
         ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND kind IN (?,?))")?.execute(params![root,DIR,DIR_INDEX])?==1,"invalid snapshot root");
+        if check_restore_depth {
+            let height = tx
+                .prepare_cached("SELECT height FROM tally JOIN objects USING(id) WHERE key=?")?
+                .query_row([root], |r| r.get(0))?;
+            tree::check_dir_depth(height).with_context(|| {
+                format!("snapshot {snapshot} is outside the restore depth limit")
+            })?;
+        }
         versions += 1;
         Ok(())
     })?;

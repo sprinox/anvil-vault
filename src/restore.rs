@@ -84,55 +84,84 @@ fn write_file(
         write_file(db, file, child, &bytes, depth + 1, written)
     })
 }
-fn directory(
-    db: &Connection,
-    path: &Path,
+struct DirectoryPage {
+    entries: std::vec::IntoIter<(Option<String>, Key)>,
     kind: u8,
-    page: &[u8],
-    depth: u16,
+    depth: usize,
     page_depth: u8,
-    written: &mut u64,
-) -> Result<()> {
-    ensure!(depth <= 128 && page_depth < 20, "directory too deep");
-    ensure!(matches!(kind, DIR | DIR_INDEX), "expected directory");
+}
+impl DirectoryPage {
+    fn new(kind: u8, bytes: &[u8], depth: usize, page_depth: u8) -> Result<Self> {
+        tree::check_dir_depth(depth)?;
+        ensure!(page_depth < 20, "directory manifest too deep");
+        ensure!(matches!(kind, DIR | DIR_INDEX), "expected directory");
+        let mut entries = Vec::new();
+        tree::children(bytes, kind, |name, key| {
+            entries.push((name.map(str::to_owned), key));
+            Ok(())
+        })?;
+        Ok(Self {
+            entries: entries.into_iter(),
+            kind,
+            depth,
+            page_depth,
+        })
+    }
+}
+fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8]) -> Result<()> {
+    // 每层只保留一个有界清单页。不要在系统栈上嵌套数据库解码、文件 I/O 和目录回调。
+    let mut stack = vec![DirectoryPage::new(kind, page, 0, 0)?];
+    let mut path = path.to_owned();
+    let mut written = 0;
     let mut pending = Vec::new();
-    tree::children(page, kind, |name, key| {
+    while let Some(top) = stack.last_mut() {
+        let Some((name, key)) = top.entries.next() else {
+            if top.depth != 0 && top.page_depth == 0 {
+                path.pop();
+            }
+            stack.pop();
+            continue;
+        };
         let job = store::DecodeJob::read(db, key)?;
-        if let Some(name) = name
+        if let Some(name) = &name
             && job.is_region()
-            && *written >= 256 << 20
+            && written >= 256 << 20
         {
             pending.push((path.join(name), job));
-            let workers = (1 + *written / (256 << 20)).min(4) as usize;
+            let workers = (1 + written / (256 << 20)).min(4) as usize;
             if pending.len() >= workers {
-                flush_regions(&mut pending, written)?;
+                flush_regions(&mut pending, &mut written)?;
             }
-            return Ok(());
+            continue;
         }
-        flush_regions(&mut pending, written)?;
+        flush_regions(&mut pending, &mut written)?;
         let (child, bytes, _) = job.decode()?;
-        ensure!(tree::legal_edge(kind, child), "invalid directory edge");
+        ensure!(tree::legal_edge(top.kind, child), "invalid directory edge");
         if let Some(name) = name {
             let dest = path.join(name);
             match child {
                 DIR | DIR_INDEX => {
-                    fs::create_dir(&dest)?;
-                    directory(db, &dest, child, &bytes, depth + 1, 0, written)
+                    let next = DirectoryPage::new(child, &bytes, top.depth + 1, 0)
+                        .with_context(|| dest.display().to_string())?;
+                    fs::create_dir(&dest).with_context(|| dest.display().to_string())?;
+                    path = dest;
+                    stack.push(next);
                 }
                 DATA | FILE | FILE_INDEX => {
-                    let mut file = File::create_new(&dest)?;
-                    write_file(db, &mut file, child, &bytes, 0, written)?;
+                    let mut file =
+                        File::create_new(&dest).with_context(|| dest.display().to_string())?;
+                    write_file(db, &mut file, child, &bytes, 0, &mut written)
+                        .with_context(|| dest.display().to_string())?;
                     file.flush()?;
-                    Ok(())
                 }
                 _ => bail!("unexpected child type"),
             }
-            .with_context(|| dest.display().to_string())
         } else {
-            directory(db, path, child, &bytes, depth, page_depth + 1, written)
+            let next = DirectoryPage::new(child, &bytes, top.depth, top.page_depth + 1)?;
+            stack.push(next);
         }
-    })?;
-    flush_regions(&mut pending, written)
+    }
+    flush_regions(&mut pending, &mut written)
 }
 pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> {
     restore(db, repo, id, out, false)
@@ -157,19 +186,32 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn sync_tree(path: &Path) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_tree(&entry.path())?;
-        } else {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(entry.path())?
-                .sync_all()
-                .with_context(|| format!("cannot sync restored file {}", entry.path().display()))?;
+    // 后序落盘：每个目录的文件和子目录都先于目录本身同步。
+    let mut path = path.to_owned();
+    let mut dirs = vec![fs::read_dir(&path)?];
+    while let Some(dir) = dirs.last_mut() {
+        match dir.next().transpose()? {
+            Some(entry) if entry.file_type()?.is_dir() => {
+                path.push(entry.file_name());
+                dirs.push(fs::read_dir(&path)?);
+            }
+            Some(entry) => {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())?
+                    .sync_all()
+                    .with_context(|| {
+                        format!("cannot sync restored file {}", entry.path().display())
+                    })?;
+            }
+            None => {
+                dirs.pop();
+                sync_directory(&path)?;
+                path.pop();
+            }
         }
     }
-    sync_directory(path)
+    Ok(())
 }
 
 pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: bool) -> Result<()> {
@@ -193,7 +235,7 @@ pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: b
     let tmp = tempfile::Builder::new()
         .prefix(".anvil-restore-")
         .tempdir_in(&parent)?;
-    directory(&tx, tmp.path(), kind, &page, 0, 0, &mut 0)?;
+    directory(&tx, tmp.path(), kind, &page)?;
     tx.commit()?;
     if durable {
         sync_tree(tmp.path())?;

@@ -13,7 +13,7 @@ mod tree;
 mod volume;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault compact REPO\nanvil-vault rebuild-index REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault space REPO\nanvil-vault compact REPO\nanvil-vault rebuild-index REPO\nanvil-vault repair-mirror REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!(
-            "{USAGE}\nanvil-vault start|serve REPO WORLD [--allow-rollback]\nanvil-vault ctl REPO submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | resolve-rollback ID\nanvil-vault ctl REPO world-info | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-snapshot INSTANCE ID | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS"
+            "{USAGE}\nanvil-vault start|serve REPO WORLD [--allow-rollback]\nanvil-vault ctl REPO submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | resolve-rollback ID\nanvil-vault ctl REPO world-info | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-snapshot INSTANCE ID | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID"
         );
         return Ok(());
     }
@@ -66,6 +66,7 @@ fn main() -> Result<()> {
                     | "delete"
                     | "delete-range"
                     | "compact"
+                    | "repair-mirror"
                     | "prime-import"
                     | "prime-import-db"
                     | "rebuild-index"
@@ -244,6 +245,8 @@ fn main() -> Result<()> {
             println!("verified {s} snapshots, {o} objects");
         }
         ("compact", 2) => volume::compact(&mut db)?,
+        ("repair-mirror", 2) => volume::repair_mirror(&db)?,
+        ("space", 2) => println!("{}", volume::space(&db)?),
         _ => bail!(USAGE),
     }
     if metrics::enabled() {

@@ -25,6 +25,7 @@ class LifecycleTests(unittest.TestCase):
         self.rt = Runtime(self.game, self.cfg)
         self.rt.peer = Mock(instance=self.cfg['instance'], repo='/repo')
         self.rt.peer.active.return_value = '-'
+        self.rt.peer.warning.return_value = ''
         self.rt.peer.snapshot.return_value = Snapshot(1, 100, 'manual', '')
         self.rt.confirm = Mock()
         self.game.execute.side_effect = self.ack
@@ -58,6 +59,15 @@ class LifecycleTests(unittest.TestCase):
         rejected.assert_not_called()
         self.src.reply.assert_called_once()
         self.assertEqual(json.loads(fresh.journal.path.read_text())['phase'], 'prepare')
+
+    def test_mirror_warning_cannot_block_or_repeat_save_on(self):
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        self.rt.peer.warning.return_value = 'metadata mirror needs repair'
+        _, message = self.rt.world(self.src)
+        self.assertIn('mirror needs repair', message)
+        self.assertFalse(self.rt.journal.path.exists())
+        self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
+                         ['save-off', 'save-all flush', 'save-on'])
 
     def test_submit_and_release_lost_keep_uuid_and_single_callback(self):
         self.rt.peer.message.side_effect = [TransportError(), ('running', ''), ('done', '7'),

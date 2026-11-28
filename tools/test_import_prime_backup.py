@@ -124,6 +124,45 @@ class PrimeBackupInventoryTests(unittest.TestCase):
         return db
 
     @unittest.skipUnless(os.environ.get("ANVIL_VAULT_EXE"), "set ANVIL_VAULT_EXE for CLI integration")
+    def test_directory_depth_at_publication(self):
+        exe = Path(os.environ['ANVIL_VAULT_EXE']).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, repo = root / 'prime', root / 'repo'
+            db = self.make_db(source)
+            deepest = '/'.join(['a'] * 128)
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute('DELETE FROM file')
+                conn.execute('UPDATE backup SET file_count=129,file_raw_size_sum=5')
+                conn.execute('UPDATE backup SET file_count=130 WHERE id=9')
+                digest = hashlib.sha256(b'alpha').digest()
+                conn.execute("INSERT INTO file VALUES(1,?,1,33188,NULL,1,1,?,'plain',5,5)",
+                             (deepest + '/note', digest))
+                conn.execute('INSERT INTO file(fileset_id,path,role,mode) VALUES(3,?,3,16877)',
+                             (deepest + '/extra',))
+                conn.commit()
+
+            def cli(cmd, *tail, ok=True):
+                result = subprocess.run([exe, cmd, repo, *tail], capture_output=True,
+                                        encoding='utf-8', timeout=30)
+                self.assertEqual(result.returncode == 0, ok, (cmd, result.stdout, result.stderr))
+                return result
+
+            cli('init')
+            error = cli('prime-import-db', source, fingerprint_database(db), ok=False).stderr
+            self.assertIn('Prime Backup #9', error)
+            self.assertIn(deepest + '/extra', error)
+            self.assertEqual(len(cli('list').stdout.splitlines()), 1)
+            cli('verify')
+            out = root / 'out'
+            cli('restore', '1', out, '--durable')
+            self.assertEqual((out / deepest / 'note').read_bytes(), b'alpha')
+            cli('backup', out, '--strict')
+            (out / deepest / 'extra').mkdir()
+            cli('backup', out, '--strict', ok=False)
+            self.assertEqual(len(cli('list').stdout.splitlines()), 2)
+
+    @unittest.skipUnless(os.environ.get("ANVIL_VAULT_EXE"), "set ANVIL_VAULT_EXE for CLI integration")
     def test_large_packed_region_matches_native_after_resume(self):
         import gzip
         import random

@@ -1,4 +1,5 @@
 mod live;
+pub(crate) use live::LiveIo;
 mod version;
 use crate::{
     codec::{BLOCK, Frame, Options},
@@ -40,50 +41,57 @@ fn stamp(m: &Metadata) -> Result<i64> {
     };
     Ok(ns.try_into()?)
 }
-fn scan(
-    db: &Connection,
-    root: &Path,
-    rel: &Path,
-    parent: i64,
-    depth: usize,
-    live_world: bool,
-) -> Result<u64> {
-    ensure!(depth <= 128, "directory nesting exceeds 128");
-    let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if depth != 0 {
-        tree::valid_name(name)?;
-    }
-    let path = root.join(rel);
-    let m = metadata(&path)?;
-    db.prepare_cached("INSERT INTO scan(parent,name,rel,dir,size,mtime) VALUES(?,?,?,?,?,?)")?
-        .execute(params![
+fn scan(db: &Connection, root: &Path, live_world: bool) -> Result<u64> {
+    let mut size = 0u64;
+    let mut rel = std::path::PathBuf::new();
+    let mut dirs: Vec<(i64, fs::ReadDir)> = Vec::new();
+    let mut insert =
+        db.prepare_cached("INSERT INTO scan(parent,name,rel,dir,size,mtime) VALUES(?,?,?,?,?,?)")?;
+    loop {
+        let (parent, name) = if let Some((id, entries)) = dirs.last_mut() {
+            let Some(entry) = entries.next().transpose()? else {
+                dirs.pop();
+                rel.pop();
+                if dirs.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
+            if live_world && rel.as_os_str().is_empty() && name == "session.lock" {
+                continue;
+            }
+            tree::valid_name(&name)?;
+            rel.push(&name);
+            (*id, name)
+        } else {
+            (0, String::new())
+        };
+        let path = root.join(&rel);
+        let m = metadata(&path)?;
+        if m.is_dir() {
+            tree::check_dir_depth(dirs.len()).with_context(|| path.display().to_string())?;
+        }
+        insert.execute(params![
             parent,
             name,
-            rel.to_str().context("non-UTF-8 path")?,
+            rel.to_str(),
             m.is_dir(),
             m.len(),
             stamp(&m)?
         ])?;
-    let id = db.last_insert_rowid();
-    if m.is_file() {
-        return Ok(m.len());
-    }
-    let mut size = 0u64;
-    for ent in fs::read_dir(path)? {
-        let ent = ent?;
-        if live_world && depth == 0 && ent.file_name() == "session.lock" {
-            continue;
+        if m.is_dir() {
+            dirs.push((db.last_insert_rowid(), fs::read_dir(path)?));
+        } else {
+            size = size.checked_add(m.len()).context("source too large")?;
+            rel.pop();
+            if dirs.is_empty() {
+                break;
+            }
         }
-        size = size
-            .checked_add(scan(
-                db,
-                root,
-                &rel.join(ent.file_name()),
-                id,
-                depth + 1,
-                live_world,
-            )?)
-            .context("source too large")?;
     }
     Ok(size)
 }
@@ -417,6 +425,7 @@ pub struct PrimeImport<'a> {
 
 #[derive(Default)]
 pub struct Tracking<'a> {
+    pub io: Option<&'a LiveIo>,
     pub parents: Option<&'a mut store::RegionParents>,
     pub tracker: Option<&'a mut crate::tracking::Tracker>,
     pub request: Option<&'a str>,
@@ -503,6 +512,7 @@ fn tracked_inner(
     publication: Publication<'_>,
 ) -> Result<i64> {
     let Tracking {
+        io,
         mut tracker,
         mut parents,
         request,
@@ -534,7 +544,7 @@ fn tracked_inner(
     tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
     let bytes = {
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
-        scan(&tx, &src, Path::new(""), 0, 0, live_world)?
+        scan(&tx, &src, live_world)?
     };
     let fitted = cfg.fit(bytes);
     let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
@@ -544,8 +554,11 @@ fn tracked_inner(
     }
     let cfg = budget.encoding_options(fitted);
     let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
+    let scratch_stats = LiveIo::default();
+    let io = io.unwrap_or(&scratch_stats);
     let online = if live_world {
         Some(live::Reader {
+            io,
             db: &tx,
             repo: &repo,
             cfg,
@@ -646,7 +659,7 @@ fn tracked_inner(
             t.validate(&src).context(LiveCaptureFailure)?;
         }
         if let Some(policy) = policy {
-            policy.validate(tx, &src).context(LiveCaptureFailure)?;
+            policy.validate(tx, &src, io).context(LiveCaptureFailure)?;
         }
         drop(check);
         tx.execute_batch("DROP TABLE scan")?;

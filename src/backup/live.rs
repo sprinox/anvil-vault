@@ -8,15 +8,61 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::{self, File},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 const ATTEMPTS: usize = 3;
 const RAM_LIMIT: u64 = 4 << 20;
 const POLICY: &str = "live-independent-files.txt";
+
+#[derive(Default)]
+pub(crate) struct LiveIo {
+    capture: Cell<u64>,
+    compare: Cell<u64>,
+    final_read: Cell<u64>,
+    spool_read: Cell<u64>,
+    spool_write: Cell<u64>,
+    retries: Cell<u64>,
+    discarded: Cell<u64>,
+}
+impl std::fmt::Display for LiveIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "capture_bytes={} compare_bytes={} final_read_bytes={} spool_read_bytes={} spool_write_bytes={} capture_retries={} retried_source_bytes={}",
+            self.capture.get(),
+            self.compare.get(),
+            self.final_read.get(),
+            self.spool_read.get(),
+            self.spool_write.get(),
+            self.retries.get(),
+            self.discarded.get()
+        )
+    }
+}
+// 只统计 read/write 实际返回的字节（含短读和 EOF 探针），不把页缓存命中算成设备 I/O。
+struct Count<'a, T>(T, &'a Cell<u64>);
+impl<T: Read> Read for Count<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.set(self.1.get() + n as u64);
+        Ok(n)
+    }
+}
+impl<T: Write> Write for Count<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1.set(self.1.get() + n as u64);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Policy(HashSet<PathBuf>);
@@ -52,30 +98,45 @@ enum Image {
     Spool(File),
 }
 impl Image {
-    fn capture(src: &mut File, repo: &Path, size: u64, region: bool) -> Result<Option<Self>> {
+    fn capture(
+        src: &mut File,
+        repo: &Path,
+        size: u64,
+        region: bool,
+        io: &LiveIo,
+    ) -> Result<Option<Self>> {
+        let mut src = Count(src, &io.capture);
         // MCA 编码本来就需要这份缓冲；其余大文件只在仓库卷暂存当前一份，不碰世界目录。
         let (image, n) = if region || size <= RAM_LIMIT {
             let mut raw = Vec::with_capacity(size as usize);
-            let n = src.take(size).read_to_end(&mut raw)? as u64;
+            let n = (&mut src).take(size).read_to_end(&mut raw)? as u64;
             (Self::Memory(raw), n)
         } else {
             let mut tmp =
                 tempfile::tempfile_in(repo).context("creating live backup scratch file")?;
-            let n = io::copy(&mut src.take(size), &mut tmp)?;
+            let n = io::copy(
+                &mut (&mut src).take(size),
+                &mut Count(&mut tmp, &io.spool_write),
+            )?;
             tmp.rewind()?;
             (Self::Spool(tmp), n)
         };
         Ok((n == size && src.read(&mut [0])? == 0).then_some(image))
     }
-    fn confirm(&mut self, src: &mut File) -> Result<Option<Key>> {
+    fn confirm(&mut self, src: &mut File, io: &LiveIo) -> Result<Option<Key>> {
         src.rewind()?;
+        let mut src = Count(src, &io.compare);
         let mut memory;
+        let mut spool;
         let scratch: &mut dyn Read = match self {
             Self::Memory(raw) => {
                 memory = raw.as_slice();
                 &mut memory
             }
-            Self::Spool(f) => f,
+            Self::Spool(f) => {
+                spool = Count(f, &io.spool_read);
+                &mut spool
+            }
         };
         let mut a = [0u8; 32 << 10];
         let mut b = [0u8; 32 << 10];
@@ -103,24 +164,32 @@ impl Image {
     }
     fn encode(
         self,
-        db: &Connection,
+        reader: &Reader<'_>,
         path: &Path,
         rel: &str,
-        cfg: Options,
         jobs: &mut RegionQueue<'_, '_>,
         size: u64,
     ) -> Result<Key> {
+        let db = reader.db;
         match self {
-            Self::Memory(raw) if region_eligible(path, size, cfg) => {
+            Self::Memory(raw) if region_eligible(path, size, reader.cfg) => {
                 region_bytes(db, raw, path, rel, jobs)
             }
             Self::Memory(raw) => blocks(db, raw.as_slice(), path, rel, size, jobs.block_options()),
-            Self::Spool(f) => blocks(db, f, path, rel, size, jobs.block_options()),
+            Self::Spool(f) => blocks(
+                db,
+                Count(f, &reader.io.spool_read),
+                path,
+                rel,
+                size,
+                jobs.block_options(),
+            ),
         }
     }
 }
 
 pub(super) struct Reader<'a> {
+    pub io: &'a LiveIo,
     pub db: &'a Connection,
     pub repo: &'a Path,
     pub cfg: Options,
@@ -139,7 +208,16 @@ impl Reader<'_> {
         jobs: &mut RegionQueue<'_, '_>,
     ) -> Result<(Key, Witness)> {
         let independent = self.policy.independent(rel);
-        for _ in 0..ATTEMPTS {
+        let source_bytes = || self.io.capture.get() + self.io.compare.get();
+        let mut start = source_bytes();
+        for attempt in 0..ATTEMPTS {
+            if attempt != 0 {
+                self.io.retries.set(self.io.retries.get() + 1);
+                self.io
+                    .discarded
+                    .set(self.io.discarded.get() + source_bytes() - start);
+                start = source_bytes();
+            }
             // 重试必须重新打开路径、取当前长度，不沿用目录扫描时的过期 size/mtime。
             let probed = tracker
                 .as_deref()
@@ -173,14 +251,15 @@ impl Reader<'_> {
             }
             crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
             let capture = crate::metrics::time(&crate::metrics::LIVE_CAPTURE_US);
-            let Some(mut image) = Image::capture(&mut src, self.repo, size, region)? else {
+            let Some(mut image) = Image::capture(&mut src, self.repo, size, region, self.io)?
+            else {
                 continue;
             };
             #[cfg(test)]
             test_hook(Point::Copied, path);
             let content = if independent || shared_writer {
                 crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
-                let Some(digest) = image.confirm(&mut src)? else {
+                let Some(digest) = image.confirm(&mut src, self.io)? else {
                     continue;
                 };
                 (!independent).then_some(digest)
@@ -193,7 +272,7 @@ impl Reader<'_> {
             if before != after || after != version::named(path)? {
                 continue;
             }
-            let key = image.encode(self.db, path, rel, self.cfg, jobs, size)?;
+            let key = image.encode(self, path, rel, jobs, size)?;
             if let Some(t) = tracker.as_deref_mut() {
                 t.remember(rel.into(), proof, key, region);
             }
@@ -211,7 +290,7 @@ impl Reader<'_> {
     }
 }
 impl Policy {
-    pub fn validate(&self, db: &Connection, root: &Path) -> Result<()> {
+    pub fn validate(&self, db: &Connection, root: &Path, _io: &LiveIo) -> Result<()> {
         #[cfg(test)]
         test_hook(Point::BeforePublish, root);
         let mut stmt =
@@ -232,7 +311,7 @@ impl Policy {
                 let check = || -> Result<bool> {
                     #[cfg(windows)]
                     if !independent {
-                        return confirm_windows(&path, token, r.get(4)?);
+                        return confirm_windows(&path, token, r.get(4)?, _io);
                     }
                     Ok(version::named(&path)?.token(independent) == token)
                 };
@@ -273,7 +352,7 @@ fn members_match(db: &Connection, path: &Path, id: i64, root: bool) -> Result<bo
 
 // 已有写句柄可能推迟 Windows 时间戳更新：只对这些普通文件复读，而非重哈希整棵树。
 #[cfg(windows)]
-fn confirm_windows(path: &Path, token: &[u8], digest: Option<Key>) -> Result<bool> {
+fn confirm_windows(path: &Path, token: &[u8], digest: Option<Key>, io: &LiveIo) -> Result<bool> {
     let (mut f, writer) = version::open(path, false)?;
     let v = version::handle(&f)?;
     if v.token(false) != token {
@@ -284,9 +363,10 @@ fn confirm_windows(path: &Path, token: &[u8], digest: Option<Key>) -> Result<boo
     };
     let mut hash = blake3::Hasher::new();
     crate::metrics::add(&crate::metrics::SOURCE_BYTES, v.size);
-    let n = io::copy(&mut (&mut f).take(v.size), &mut hash)?;
+    let mut src = Count(&mut f, &io.final_read);
+    let n = io::copy(&mut (&mut src).take(v.size), &mut hash)?;
     Ok(n == v.size
-        && f.read(&mut [0])? == 0
+        && src.read(&mut [0])? == 0
         && hash.finalize().as_bytes() == &digest
         && v == version::handle(&f)?)
 }

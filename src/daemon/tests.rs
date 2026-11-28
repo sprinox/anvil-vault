@@ -136,3 +136,31 @@ fn legacy_authorizations_never_transfer() -> Result<()> {
     legacy.execute_batch("DELETE FROM peer;")?;
     queue::check_legacy(tmp.path())
 }
+
+#[test]
+fn sqlite_only_receipt_never_grants_success() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let db = store::open(&repo)?;
+    // 模拟 SQLite commit 成功但替换 CURRENT 之前失败，不能直接相信 DB 中的数字。
+    store::receipt(&db, "instance:request", "1")?;
+    let mut warning = None;
+    let err = finish_mutation(
+        &db,
+        &repo,
+        "instance:request",
+        Err::<i64, _>(anyhow::anyhow!("interrupted publication")),
+        &mut warning,
+    )
+    .unwrap_err();
+    assert!(err.is::<Unconfirmed>() && warning.is_none());
+    assert!(crate::volume::repair_mirror(&db).is_err());
+    drop(db);
+    crate::volume::rebuild(&repo)?;
+    assert_eq!(
+        read_receipt(&store::open(&repo)?, "instance:request")?,
+        None
+    );
+    Ok(())
+}

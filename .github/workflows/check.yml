@@ -15,6 +15,16 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked -- --include-ignored
       - run: cargo build --release --locked
+      - name: Publication and depth regressions
+        shell: bash
+        env:
+          ANVIL_VAULT_EXE: target/release/anvil-vault${{ runner.os == 'Windows' && '.exe' || '' }}
+          PYTHONUTF8: '1'
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" tools/test_publication.py
+          "$py" tools/test_import_prime_backup.py PrimeBackupInventoryTests.test_directory_depth_at_publication
       - if: runner.os == 'Windows'
         run: python tools/service_check.py target/release/anvil-vault.exe
       - if: runner.os != 'Windows'
