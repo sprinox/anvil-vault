@@ -303,6 +303,9 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             self.assertGreaterEqual(profile["available_cores"], 1)
             self.assertLessEqual(profile["block_workers"], profile["available_cores"])
             self.assertEqual(profile["pack_file_opens"], 1)
+            self.assertGreater(profile["commit_us"], 0)
+            for field in ("pb_fileset_us", "pb_input_us", "region_wait_us", "pack_write_us"):
+                self.assertGreaterEqual(profile[field], 0)
             self.assertEqual(profile["parent_cached_layers"], 0)
             self.assertEqual(profile["region_workers"], 0)
             self.assertEqual(

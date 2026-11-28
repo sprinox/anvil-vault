@@ -573,22 +573,20 @@ fn loose_blob_reader(
     )
 }
 
-struct ImportWriter<'a, 'source> {
+struct ImportWriter<'a> {
     db: &'a Connection,
     prime: PrimeSource<'a>,
     chunks: &'a mut ChunkCache,
-    parents: &'a store::RegionParents,
-    loose: &'a mut LooseParents<'source>,
 }
 
-impl ImportWriter<'_, '_> {
+impl ImportWriter<'_> {
     fn file(
         &mut self,
         blob: &Blob,
         path: &str,
         cfg: Options,
         stats: &mut ReadStats,
-        pending: &mut Vec<backup::RegionJob>,
+        pending: &mut backup::RegionQueue<'_, '_>,
     ) -> Result<Key> {
         let native: PathBuf = Path::new(path).components().collect();
         let rel = native.to_str().context("invalid Prime path")?;
@@ -607,6 +605,7 @@ impl ImportWriter<'_, '_> {
             blob.hash.len() == PrimeHasher::output_size(self.prime.hash_method)?,
             "invalid Prime blob hash length"
         );
+        let open = crate::metrics::time(&crate::metrics::PB_INPUT_US);
         let mut input: VerifyingReader<Box<dyn Read + '_>> = match blob.storage {
             1 => {
                 stats.source_storage_bytes_read += blob.stored_size;
@@ -622,15 +621,24 @@ impl ImportWriter<'_, '_> {
             )?,
             method => bail!("unsupported Prime blob storage method {method}"),
         };
+        drop(open);
         let key = if whole {
             let mut raw = vec![0; blob.raw_size as usize];
+            let t = crate::metrics::time(&crate::metrics::PB_INPUT_US);
             input.read_exact(&mut raw)?;
             input.finish()?;
-            let key = backup::region_bytes(self.db, raw, &native, rel, pending, cfg)?;
-            self.loose.register(key, blob);
-            key
+            drop(t);
+            backup::region_bytes(self.db, raw, &native, rel, pending)?
         } else {
-            let key = backup::blocks(self.db, &mut input, &native, rel, blob.raw_size, cfg)?;
+            let key = backup::blocks(
+                self.db,
+                TimedInput(&mut input),
+                &native,
+                rel,
+                blob.raw_size,
+                pending.block_options(),
+            )?;
+            let _t = crate::metrics::time(&crate::metrics::PB_INPUT_US);
             input.finish()?;
             key
         };
@@ -638,6 +646,14 @@ impl ImportWriter<'_, '_> {
             .prepare_cached("INSERT INTO temp.pb_files VALUES(?,?,?,?)")?
             .execute(params![blob.hash, whole, blob.raw_size, key])?;
         Ok(key)
+    }
+}
+
+struct TimedInput<'a>(&'a mut dyn Read);
+impl Read for TimedInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let _t = crate::metrics::time(&crate::metrics::PB_INPUT_US);
+        self.0.read(buf)
     }
 }
 
@@ -680,12 +696,36 @@ fn chunks_for_blob(db: &Connection, blob_id: i64) -> Result<Vec<Chunk>> {
 // Cache verified source bytes only. Pack boundaries never enter a Vault file manifest.
 #[derive(Default)]
 struct ChunkCache {
-    last_pack: Option<(i64, File, u64)>,
+    // 源库离线且分卷只读；缓存句柄，不映射分卷内容。队尾是最近使用的卷。
+    packs: VecDeque<(i64, File, u64)>,
     data: HashMap<Vec<u8>, std::sync::Arc<[u8]>>,
     order: VecDeque<Vec<u8>>,
     used: usize,
 }
 impl ChunkCache {
+    const PACK_LIMIT: usize = 8;
+
+    fn pack(&mut self, root: &Path, id: i64, stats: &mut ReadStats) -> Result<(&mut File, u64)> {
+        if self.packs.back().is_none_or(|p| p.0 != id) {
+            let entry = if let Some(i) = self.packs.iter().position(|p| p.0 == id) {
+                self.packs.remove(i).unwrap()
+            } else {
+                if self.packs.len() == Self::PACK_LIMIT {
+                    self.packs.pop_front();
+                }
+                let path = pack_path(root, id);
+                let file = File::open(&path)
+                    .with_context(|| format!("Prime pack missing: {}", path.display()))?;
+                let size = file.metadata()?.len();
+                stats.pack_file_opens += 1;
+                (id, file, size)
+            };
+            self.packs.push_back(entry);
+        }
+        let (_, file, size) = self.packs.back_mut().unwrap();
+        Ok((file, *size))
+    }
+
     fn insert(&mut self, hash: Vec<u8>, bytes: std::sync::Arc<[u8]>) {
         while self.used + bytes.len() > 32 << 20 || self.order.len() >= 4096 {
             let oldest = self.order.pop_front().unwrap();
@@ -751,25 +791,12 @@ impl<'a> PackStream<'a> {
             self.stats.chunk_cache_hits += 1;
             return Ok(Segment::Cached(Cursor::new(bytes.clone())));
         }
-        if self
-            .cache
-            .last_pack
-            .as_ref()
-            .is_none_or(|p| p.0 != c.pack_id)
-        {
-            let path = pack_path(self.prime.root, c.pack_id);
-            let file = File::open(&path)
-                .with_context(|| format!("Prime pack missing: {}", path.display()))?;
-            let size = file.metadata()?.len();
-            self.cache.last_pack = Some((c.pack_id, file, size));
-            self.stats.pack_file_opens += 1;
-        }
-        let (_, pack, size) = self.cache.last_pack.as_mut().unwrap();
+        let (pack, size) = self.cache.pack(self.prime.root, c.pack_id, self.stats)?;
         let end = c
             .pack_offset
             .checked_add(c.stored_size)
             .context("Prime pack offset overflow")?;
-        ensure!(end <= *size, "Prime chunk outside pack");
+        ensure!(end <= size, "Prime chunk outside pack");
         pack.seek(SeekFrom::Start(c.pack_offset))?;
         self.stats.source_storage_bytes_read += c.stored_size;
         self.stats.raw_bytes_decoded += c.raw_size;
@@ -827,7 +854,9 @@ impl Read for PackStream<'_> {
 
 fn build_tree(
     db: &Connection,
-    writer: &mut ImportWriter<'_, '_>,
+    writer: &mut ImportWriter<'_>,
+    parents: &store::RegionParents,
+    loose: &mut LooseParents<'_>,
     files: BTreeMap<String, FileEntry>,
     cfg: Options,
     stats: &mut ReadStats,
@@ -840,39 +869,29 @@ fn build_tree(
     let mut directories = BTreeSet::from([String::new()]);
     let mut file_nodes = BTreeMap::new();
 
-    let mut pending = Vec::new();
-    for (path, file) in &files {
-        let parts = path_parts(path)?;
-        for n in 1..parts.len() {
-            directories.insert(parts[..n].join("/"));
-        }
-        if file.kind == DIRECTORY {
-            directories.insert(path.clone());
-        } else {
-            let blob = file.blob.as_ref().context("regular file blob missing")?;
-            let node = writer
-                .file(blob, path, cfg, stats, &mut pending)
-                .with_context(|| format!("Prime file {path:?}"))?;
-            stats.region_batch_peak = stats.region_batch_peak.max(pending.len());
-            if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                backup::flush_regions(
-                    db,
-                    &mut pending,
-                    cfg,
-                    Some(writer.parents),
-                    Some(writer.loose),
-                )?;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut pending = backup::RegionQueue::new(scope, cfg, Some(parents), Some(loose));
+        for (path, file) in &files {
+            let parts = path_parts(path)?;
+            for n in 1..parts.len() {
+                directories.insert(parts[..n].join("/"));
             }
-            file_nodes.insert(path.clone(), node);
+            if file.kind == DIRECTORY {
+                directories.insert(path.clone());
+            } else {
+                let blob = file.blob.as_ref().context("regular file blob missing")?;
+                let node = writer
+                    .file(blob, path, cfg, stats, &mut pending)
+                    .with_context(|| format!("Prime file {path:?}"))?;
+                stats.region_batch_peak = stats.region_batch_peak.max(pending.len());
+                if pending.len() > 0 && pending.len() >= cfg.region_workers {
+                    pending.flush(db)?;
+                }
+                file_nodes.insert(path.clone(), node);
+            }
         }
-    }
-    backup::flush_regions(
-        db,
-        &mut pending,
-        cfg,
-        Some(writer.parents),
-        Some(writer.loose),
-    )?;
+        pending.flush(db)
+    })?;
     // Advance bases only once the entire version is encoded; deletion and rollback are atomic.
     db.execute("DELETE FROM hints", [])?;
     for (path, node) in &file_nodes {
@@ -881,6 +900,11 @@ fn build_tree(
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("mca"))
         {
+            // 工作线程只借用上一版的绑定；全部结束后才切换下一版父链，无锁、无跨线程 seek。
+            let blob = files[path].blob.as_ref().context("missing region blob")?;
+            if backup::region_eligible(&native, blob.raw_size, cfg) {
+                loose.register(*node, blob);
+            }
             db.prepare_cached("INSERT INTO hints(path,root) VALUES(?,?)")?
                 .execute(params![native.to_str(), node])?;
         }
@@ -1057,9 +1081,11 @@ where
             store::prime_import_status(&tx, &source, &fingerprint, source_id, created)?.is_none(),
             "Prime import state changed while acquiring repository transaction"
         );
+        let before = crate::metrics::import_counters();
+        let fileset = crate::metrics::time(&crate::metrics::PB_FILESET_US);
         let files = effective_files(&source_db, base_id, delta_id)
             .with_context(|| format!("Prime Backup #{source_id} fileset metadata"))?;
-        let before = crate::metrics::import_counters();
+        drop(fileset);
         crate::metrics::RECIPE_LANES_PEAK.store(0, Ordering::Relaxed);
         let fitted = resources.encoding_options(cfg.fit(expected_size));
         let mut stats = ReadStats::default();
@@ -1073,9 +1099,9 @@ where
                     hash_method: &hash_method,
                 },
                 chunks: &mut chunks,
-                parents: &parents,
-                loose: &mut loose,
             },
+            &parents,
+            &mut loose,
             files,
             fitted,
             &mut stats,
@@ -1092,9 +1118,11 @@ where
             logical_bytes == expected_size,
             "Prime Backup #{source_id} logical size mismatch"
         );
+        let publish = crate::metrics::time(&crate::metrics::COMMIT_US);
         let snapshot_id = store::publish_at_with_metadata(&tx, root, created, &metadata)?;
         store::record_prime_import(&tx, &source, &fingerprint, source_id, created, snapshot_id)?;
         crate::volume::commit(tx)?;
+        drop(publish);
         emit(&ImportEvent {
             index: index + 1,
             total,
@@ -1255,6 +1283,71 @@ mod tests {
             offset += bytes.len() as u64;
         }
         Ok(entries)
+    }
+
+    #[test]
+    fn interleaved_packs_refresh_lru_and_validate_reopened_segments() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let mut cache = ChunkCache::default();
+        let mut stats = ReadStats::default();
+        let limit = ChunkCache::PACK_LIMIT as i64;
+        for id in 1..=limit + 1 {
+            add_chunk_pack(tmp.path(), id, &[&[id as u8]])?;
+        }
+        for id in (1..=limit).chain([1, limit + 1, 1]) {
+            let (f, size) = cache.pack(tmp.path(), id, &mut stats)?;
+            assert_eq!(size, 1);
+            f.rewind()?;
+            let mut b = [0];
+            f.read_exact(&mut b)?;
+            assert_eq!(b, [id as u8]);
+        }
+        assert_eq!(stats.pack_file_opens, (limit + 1) as u64);
+        assert_eq!(cache.packs.len(), ChunkCache::PACK_LIMIT);
+        assert!(!cache.packs.iter().any(|p| p.0 == 2));
+        let chunk = Chunk {
+            offset: 0,
+            hash: blob_hash(&[2]),
+            compression: "plain".into(),
+            raw_size: 1,
+            stored_size: 1,
+            pack_id: 2,
+            pack_offset: 0,
+        };
+        fs::write(pack_path(tmp.path(), 2), [99])?;
+        let mut stream = PackStream {
+            prime: PrimeSource {
+                db: &db,
+                root: tmp.path(),
+                hash_method: "blake3",
+            },
+            chunks: Vec::new().into_iter(),
+            active: None,
+            cache: &mut cache,
+            stats: &mut stats,
+        };
+        assert!(
+            stream
+                .segment(chunk.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("content hash mismatch")
+        );
+        assert!(
+            stream
+                .segment(Chunk {
+                    pack_offset: 1,
+                    ..chunk
+                })
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("outside pack")
+        );
+        assert_eq!(stats.pack_file_opens, (limit + 2) as u64);
+        Ok(())
     }
 
     fn fixture() -> Result<Fixture> {

@@ -297,6 +297,46 @@ fn sample_region(rev: u8) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn region_queue_keeps_duplicate_keys_and_write_order_until_flush() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let tx = db.transaction()?;
+    let cfg = Options {
+        region_workers: 3,
+        recipe_workers: 3,
+        ..Options::default()
+    };
+    let mut ordered = Vec::new();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut q = backup::RegionQueue::new(scope, cfg, None, None);
+        for rev in [0, 1, 0, 1, 2] {
+            let raw = sample_region(rev)?;
+            let key =
+                backup::region_bytes(&tx, raw, std::path::Path::new("r.mca"), "r.mca", &mut q)?;
+            if !ordered.contains(&key) {
+                ordered.push(key);
+            }
+            assert_eq!(q.len(), ordered.len());
+            assert!(!store::exists(&tx, &key)?);
+        }
+        q.flush(&tx)?;
+        assert_eq!(q.len(), 0);
+        Ok(())
+    })?;
+    let stored = tx
+        .prepare("SELECT key FROM objects ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<store::Key>>>()?;
+    assert_eq!(stored, ordered);
+    for (rev, key) in stored.iter().enumerate() {
+        assert_eq!(store::load(&tx, key)?.1, sample_region(rev as u8)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn region_chains_roll_over_and_survive_gc() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("repo");

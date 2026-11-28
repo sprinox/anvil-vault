@@ -217,50 +217,112 @@ pub(crate) fn blocks(
         pages.finish(db)
     }
 }
-pub(crate) struct RegionJob {
+struct RegionJob {
     key: Key,
     raw: Vec<u8>,
     base: Option<(Key, store::DecodeJob)>,
 }
 
-pub(crate) fn flush_regions(
-    db: &Connection,
-    jobs: &mut Vec<RegionJob>,
+// 一个快照一个作用域。前端只保留最后一份待编码输入；更早的任务和输入读取重叠。
+// SQLite 可见性仍按原批次推进，重复键、基线选择和落盘顺序不依赖线程完成顺序。
+pub(crate) struct RegionQueue<'s, 'env> {
+    scope: &'s std::thread::Scope<'s, 'env>,
     cfg: Options,
-    parents: Option<&store::RegionParents>,
-    source: Option<&dyn store::ParentSource>,
-) -> Result<()> {
-    std::thread::scope(|scope| -> Result<()> {
-        let mut pending = Vec::new();
-        let mut cfg = cfg;
-        cfg.recipe_workers = (cfg.recipe_workers / jobs.len().max(1)).max(1);
-        for RegionJob { key, raw, base } in jobs.drain(..) {
-            let n = raw.len();
-            pending.push((
-                key,
-                n,
-                scope.spawn(move || -> Result<Frame> {
-                    if let Some(cache) = parents {
-                        return cache.encode_region(key, raw, base, cfg, source);
-                    }
-                    let base = base
-                        .map(|(k, j)| {
-                            let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
-                            j.decode().map(|(_, b, _)| (k, b))
-                        })
-                        .transpose()?;
-                    Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))
-                }),
-            ));
+    parents: Option<&'s store::RegionParents>,
+    source: Option<&'s dyn store::ParentSource>,
+    staged: Option<RegionJob>,
+    running: Vec<(Key, usize, std::thread::ScopedJoinHandle<'s, Result<Frame>>)>,
+}
+
+impl<'s, 'env> RegionQueue<'s, 'env> {
+    pub(crate) fn new(
+        scope: &'s std::thread::Scope<'s, 'env>,
+        cfg: Options,
+        parents: Option<&'s store::RegionParents>,
+        source: Option<&'s dyn store::ParentSource>,
+    ) -> Self {
+        Self {
+            scope,
+            cfg,
+            parents,
+            source,
+            staged: None,
+            running: Vec::new(),
         }
-        for (key, n, thread) in pending {
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.running.len() + usize::from(self.staged.is_some())
+    }
+
+    fn active(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|(_, _, t)| !t.is_finished())
+            .count()
+    }
+
+    pub(crate) fn block_options(&self) -> Options {
+        // 同一前端可能接着处理普通文件。预算中一个 MCA 槽按 256 MiB、块槽按 32 MiB 估算。
+        let workers = self.cfg.workers.saturating_sub(self.active() * 8).max(1);
+        Options {
+            workers,
+            ..self.cfg
+        }
+    }
+
+    fn contains(&self, key: &Key) -> bool {
+        self.staged.as_ref().is_some_and(|j| j.key == *key)
+            || self.running.iter().any(|(k, ..)| k == key)
+    }
+
+    fn push(&mut self, job: RegionJob) {
+        if let Some(prev) = self.staged.replace(job) {
+            self.start(prev, 1);
+        }
+    }
+
+    fn start(&mut self, RegionJob { key, raw, base }: RegionJob, lanes: usize) {
+        let (parents, source) = (self.parents, self.source);
+        let cfg = Options {
+            recipe_workers: lanes,
+            ..self.cfg
+        };
+        let n = raw.len();
+        self.running.push((
+            key,
+            n,
+            self.scope.spawn(move || -> Result<Frame> {
+                if let Some(cache) = parents {
+                    return cache.encode_region(key, raw, base, cfg, source);
+                }
+                let base = base
+                    .map(|(k, j)| {
+                        let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
+                        j.decode().map(|(_, b, _)| (k, b))
+                    })
+                    .transpose()?;
+                Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))
+            }),
+        ));
+    }
+
+    pub(crate) fn flush(&mut self, db: &Connection) -> Result<()> {
+        if let Some(last) = self.staged.take() {
+            // 零星改动的单个大区仍可独占配方并行度；其余未完成的文件各留一个槽。
+            let active = self.active();
+            self.start(last, self.cfg.recipe_workers.saturating_sub(active).max(1));
+        }
+        for (key, n, thread) in self.running.drain(..) {
+            let wait = crate::metrics::time(&crate::metrics::REGION_WAIT_US);
             let frame = thread
                 .join()
                 .map_err(|_| anyhow::anyhow!("region encoder stopped"))??;
+            drop(wait);
             store::insert(db, key, DATA, n, frame)?;
         }
         Ok(())
-    })
+    }
 }
 
 fn try_region(
@@ -269,8 +331,7 @@ fn try_region(
     rel: &str,
     size: u64,
     mtime: i64,
-    pending: &mut Vec<RegionJob>,
-    cfg: Options,
+    pending: &mut RegionQueue<'_, '_>,
 ) -> Result<Key> {
     let (path, mut src) = input;
     let meta = src.metadata()?;
@@ -288,7 +349,7 @@ fn try_region(
         path.display()
     );
     drop(timing);
-    let key = region_bytes(db, raw, path, rel, pending, cfg)?;
+    let key = region_bytes(db, raw, path, rel, pending)?;
     ensure!(
         stamp(&src.metadata()?)? == mtime,
         "source changed during backup"
@@ -313,18 +374,17 @@ pub(crate) fn region_bytes(
     raw: Vec<u8>,
     path: &Path,
     rel: &str,
-    pending: &mut Vec<RegionJob>,
-    cfg: Options,
+    pending: &mut RegionQueue<'_, '_>,
 ) -> Result<Key> {
     let key = store::digest(DATA, &raw);
-    if store::exists(db, &key)? || pending.iter().any(|j| j.key == key) {
+    if store::exists(db, &key)? || pending.contains(&key) {
         return Ok(key);
     }
     // 扩展名只筛选候选文件。布局不合法时从同一份原始字节走普通分块路径。
     if !crate::region::valid(&raw) {
         let size = raw.len() as u64;
         crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
-        return blocks(db, raw.as_slice(), path, rel, size, cfg);
+        return blocks(db, raw.as_slice(), path, rel, size, pending.block_options());
     }
     let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=? AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([rel], |r| r.get(0)).optional()?;
     let base = prior
@@ -494,8 +554,8 @@ fn tracked_inner(
     } else {
         None
     };
-    {
-        let mut pending = Vec::new();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut pending = RegionQueue::new(scope, cfg, parents, None);
         let mut files = tx.prepare("SELECT id,rel,size,mtime FROM scan WHERE dir=0 ORDER BY id")?;
         let mut rows = files.query([])?;
         while let Some(r) = rows.next()? {
@@ -512,21 +572,21 @@ fn tracked_inner(
                 let f = File::open(&path).with_context(|| path.display().to_string())?;
                 crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
                 let key = if region_eligible(&path, size, cfg) {
-                    try_region(&tx, (&path, f), &rel, size, mtime, &mut pending, cfg)
+                    try_region(&tx, (&path, f), &rel, size, mtime, &mut pending)
                 } else {
-                    file(&tx, f, &path, &rel, size, mtime, cfg)
+                    file(&tx, f, &path, &rel, size, mtime, pending.block_options())
                 }
                 .with_context(|| path.display().to_string())?;
                 (key, None, None)
             };
-            if !pending.is_empty() && pending.len() >= cfg.region_workers {
-                flush_regions(&tx, &mut pending, cfg, parents, None)?;
+            if pending.len() > 0 && pending.len() >= cfg.region_workers {
+                pending.flush(&tx)?;
             }
             tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
                 .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
         }
-        flush_regions(&tx, &mut pending, cfg, parents, None)?;
-    }
+        pending.flush(&tx)
+    })?;
     {
         let mut dirs = tx.prepare("SELECT id,rel,mtime FROM scan WHERE dir=1 ORDER BY id DESC")?;
         let mut rows = dirs.query([])?;
@@ -581,12 +641,14 @@ fn tracked_inner(
     let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
     let policy = online.map(|r| r.policy);
     crate::volume::commit_checked(tx, |tx| {
+        let check = crate::metrics::time(&crate::metrics::SOURCE_RECHECK_US);
         if let Some(t) = tracker.as_deref_mut() {
             t.validate(&src).context(LiveCaptureFailure)?;
         }
         if let Some(policy) = policy {
             policy.validate(tx, &src).context(LiveCaptureFailure)?;
         }
+        drop(check);
         tx.execute_batch("DROP TABLE scan")?;
         Ok(())
     })?;

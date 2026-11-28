@@ -21,6 +21,12 @@ macro_rules! counters {
 }
 counters!(
     SCAN_US,
+    PB_FILESET_US,
+    PB_INPUT_US,
+    REGION_WAIT_US,
+    PACK_WRITE_US,
+    SOURCE_RECHECK_US,
+    LIVE_CAPTURE_US,
     SOURCE_BYTES,
     SOURCE_READ_HASH_US,
     PARENT_READ_US,
@@ -58,10 +64,15 @@ impl Drop for Timer {
 }
 
 // Counters are sampled between snapshots, after all encoder workers have joined.
-pub type ImportCounters = [(&'static str, u64); 7];
+pub type ImportCounters = [(&'static str, u64); 12];
 pub fn import_counters() -> Option<ImportCounters> {
     enabled().then(|| {
         [
+            ("pb_fileset_us", &PB_FILESET_US),
+            ("pb_input_us", &PB_INPUT_US),
+            ("region_wait_us", &REGION_WAIT_US),
+            ("pack_write_us", &PACK_WRITE_US),
+            ("commit_us", &COMMIT_US),
             ("parent_read_us", &PARENT_READ_US),
             ("parent_decode_us", &PARENT_DECODE_US),
             ("parent_cached_layers", &PARENT_CACHED_LAYERS),

@@ -1,5 +1,5 @@
 //! `save-all flush` 是启动信号，不是文件系统快照。先捕获、再入库；仅源变化可重试。
-use super::{RegionJob, blocks, region_bytes, region_eligible, version};
+use super::{RegionQueue, blocks, region_bytes, region_eligible, version};
 use crate::{
     codec::Options,
     store::{self, Key},
@@ -107,15 +107,15 @@ impl Image {
         path: &Path,
         rel: &str,
         cfg: Options,
-        jobs: &mut Vec<RegionJob>,
+        jobs: &mut RegionQueue<'_, '_>,
         size: u64,
     ) -> Result<Key> {
         match self {
             Self::Memory(raw) if region_eligible(path, size, cfg) => {
-                region_bytes(db, raw, path, rel, jobs, cfg)
+                region_bytes(db, raw, path, rel, jobs)
             }
-            Self::Memory(raw) => blocks(db, raw.as_slice(), path, rel, size, cfg),
-            Self::Spool(f) => blocks(db, f, path, rel, size, cfg),
+            Self::Memory(raw) => blocks(db, raw.as_slice(), path, rel, size, jobs.block_options()),
+            Self::Spool(f) => blocks(db, f, path, rel, size, jobs.block_options()),
         }
     }
 }
@@ -136,7 +136,7 @@ impl Reader<'_> {
         path: &Path,
         rel: &str,
         mut tracker: Option<&mut Tracker>,
-        jobs: &mut Vec<RegionJob>,
+        jobs: &mut RegionQueue<'_, '_>,
     ) -> Result<(Key, Witness)> {
         let independent = self.policy.independent(rel);
         for _ in 0..ATTEMPTS {
@@ -172,6 +172,7 @@ impl Reader<'_> {
                 ));
             }
             crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
+            let capture = crate::metrics::time(&crate::metrics::LIVE_CAPTURE_US);
             let Some(mut image) = Image::capture(&mut src, self.repo, size, region)? else {
                 continue;
             };
@@ -187,6 +188,7 @@ impl Reader<'_> {
                 None
             };
             let after = version::handle(&src)?;
+            drop(capture);
             drop(src); // NTFS probe 可能独占，先释放再按路径查 ID，识别 rename 替换。
             if before != after || after != version::named(path)? {
                 continue;

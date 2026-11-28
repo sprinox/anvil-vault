@@ -153,8 +153,10 @@ fn place(
         db.execute("INSERT INTO packs VALUES(?,0)", [pack])?;
         (pack, 0, file)
     };
+    let writes = crate::metrics::time(&crate::metrics::PACK_WRITE_US);
     file.write_all(&head)?;
     file.write_all(&f.bytes)?;
+    drop(writes);
     db.prepare_cached("UPDATE packs SET bytes=? WHERE id=?")?
         .execute(params![pos + need, pack])?;
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS dirty_packs(id INTEGER PRIMARY KEY)")?;
