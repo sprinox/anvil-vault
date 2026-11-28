@@ -72,11 +72,18 @@ impl Layout {
     fn pack(v: Vec<u8>) -> Self {
         let mut mask = vec![0; v.len().div_ceil(BLOCK * 8)];
         let mut values = Vec::new();
-        for (i, block) in v.chunks(BLOCK).enumerate() {
-            if block.iter().any(|&b| b != 0) {
+        // 固定宽度的等值比较便于编译器向量化；尾块只读有效字节。
+        let (blocks, tail) = v.as_chunks::<BLOCK>();
+        for (i, block) in blocks.iter().enumerate() {
+            if block != &[0; BLOCK] {
                 mask[i / 8] |= 1 << (i % 8);
                 values.extend_from_slice(block);
             }
+        }
+        if tail.iter().any(|&b| b != 0) {
+            let i = blocks.len();
+            mask[i / 8] |= 1 << (i % 8);
+            values.extend_from_slice(tail);
         }
         if mask.len() + values.len() + 8 < v.len() {
             Self::Sparse {
@@ -111,6 +118,42 @@ impl Layout {
             }
         }
     }
+}
+
+#[test]
+fn sparse_mask_matches_bytewise_reference() -> Result<()> {
+    for len in [0, 1, 63, 64, 65, 127, 128, 511, 512, 513, 579] {
+        for pos in 0..=len {
+            let mut data = vec![0; len];
+            if pos < len {
+                data[pos] = 1;
+            }
+            let mut mask = vec![0; len.div_ceil(512)];
+            let mut values = Vec::new();
+            for (i, block) in data.chunks(64).enumerate() {
+                if block.iter().any(|&b| b != 0) {
+                    mask[i / 8] |= 1 << (i % 8);
+                    values.extend_from_slice(block);
+                }
+            }
+            let expected = if mask.len() + values.len() + 8 < len {
+                Layout::Sparse {
+                    size: len,
+                    mask,
+                    values,
+                }
+            } else {
+                Layout::Dense(data.clone())
+            };
+            let encoded = Layout::pack(data.clone());
+            assert_eq!(
+                bincode::serialize(&encoded)?,
+                bincode::serialize(&expected)?
+            );
+            assert_eq!(encoded.unpack(len)?, data);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]

@@ -25,12 +25,11 @@ pub(crate) fn detect(base: &[u8], new: &[u8]) -> Option<Vec<TimeEdit>> {
     let mut edits = Vec::new();
     let mut seen = [false; 2];
     let mut cursor = 0;
-    while let Some(diff) = base[cursor..]
-        .iter()
-        .zip(&new[cursor..])
-        .position(|(a, b)| a != b)
-    {
-        let first = cursor + diff;
+    while cursor < base.len() {
+        let first = cursor + byte_scan::prefix(&base[cursor..], &new[cursor..]);
+        if first == base.len() {
+            break;
+        }
         let (offset, tag) = (cursor.max(first.saturating_sub(7))..=first)
             .find_map(|i| tag_at(base, i).map(|tag| (i, tag)))?;
         if seen[tag] {

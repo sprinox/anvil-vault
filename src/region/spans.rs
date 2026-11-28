@@ -64,17 +64,8 @@ pub fn candidate(base: &[u8], new: &[u8]) -> Option<Spans> {
         let i = hits.partition_point(|&off| off < p);
         let mut best = (0, 0, 0);
         for &off in &hits[i.saturating_sub(1)..(i + 1).min(hits.len())] {
-            let back = base[..off]
-                .iter()
-                .rev()
-                .zip(new[end..p].iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let more = base[off + 8..]
-                .iter()
-                .zip(&new[p + 8..])
-                .take_while(|(a, b)| a == b)
-                .count();
+            let back = super::byte_scan::suffix(&base[..off], &new[end..p]);
+            let more = super::byte_scan::prefix(&base[off + 8..], &new[p + 8..]);
             let len = back + 8 + more;
             if len > best.2 {
                 best = (p - back, off - back, len);

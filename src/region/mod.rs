@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 
+mod byte_scan;
 mod preprocess;
+#[cfg(test)]
+mod simd_bench;
 mod spans;
 pub use preprocess::{pack, unpack};
 pub const MAX_REGION: usize = 16 << 20;
@@ -24,14 +27,7 @@ struct Patch {
 }
 
 impl Patch {
-    fn new(base: &[u8], data: &[u8], xor: bool) -> Self {
-        let prefix = base.iter().zip(data).take_while(|(a, b)| a == b).count();
-        let suffix = base[prefix..]
-            .iter()
-            .rev()
-            .zip(data[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+    fn from_bounds(base: &[u8], data: &[u8], prefix: usize, suffix: usize, xor: bool) -> Self {
         let mut middle = data[prefix..data.len() - suffix].to_vec();
         if xor {
             for (x, y) in middle.iter_mut().zip(&base[prefix..base.len() - suffix]) {
@@ -309,7 +305,7 @@ fn encode_records(
                 emit(Record::Times(k, edits))?;
                 continue;
             }
-            let mut best = Patch::new(&[], &raw, false);
+            let mut best = Patch::from_bounds(&[], &raw, 0, 0, false);
             let mut size = score(&best.middle)?;
             let mut pred = Predictor::Empty;
             for (which, base) in [
@@ -317,8 +313,11 @@ fn encode_records(
                 (Predictor::Temporal, temporal.as_deref()),
             ] {
                 if let Some(b) = base.filter(|b| !b.is_empty()) {
+                    // 两种候选仅中段编码不同，公共边界只找一次，且不能重叠。
+                    let prefix = byte_scan::prefix(b, &raw);
+                    let suffix = byte_scan::suffix(&b[prefix..], &raw[prefix..]);
                     for xor in [false, true] {
-                        let p = Patch::new(b, &raw, xor);
+                        let p = Patch::from_bounds(b, &raw, prefix, suffix, xor);
                         let s = score(&p.middle)?;
                         if s < size {
                             best = p;
