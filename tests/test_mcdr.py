@@ -116,6 +116,16 @@ class LifecycleTests(unittest.TestCase):
         self.game.start.assert_not_called()
         self.assertTrue(self.rt.journal.path.exists())
 
+    def test_rollback_completion_is_logged_without_writing_to_starting_jvm(self):
+        self.game.stop.side_effect = lambda: self.stop(0)
+        self.rt.peer.message.side_effect = [('done', 'target=1 protection=2'), ('released', '')]
+        notify, message = self.rt.world(self.src, target=1)
+        notify(message)
+        self.game.start.assert_called_once()
+        self.game.logger.info.assert_called_once_with('已回滚到 #1，回滚前的世界保存在 #2')
+        self.game.broadcast.assert_not_called()
+        self.assertFalse(self.rt.journal.path.exists())
+
     def test_stopped_stays_stopped(self):
         self.stop(0)
         self.rt.peer.message.side_effect = [('done', 'target=1 protection=2'), ('released', '')]

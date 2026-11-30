@@ -335,7 +335,9 @@ class Runtime:
             with self.cv:
                 self.saved_activity = activity
                 self.interval_start = time.monotonic()
-        return self.server.broadcast, self.with_warning(rec, summary)
+        # 回滚会断开所有玩家。此时新 JVM 可能仍在启动，回执只写 MCDR 控制台。
+        notify = self.server.broadcast if target is None else self.server.logger.info
+        return notify, self.with_warning(rec, summary)
 
     def with_warning(self, rec, summary):
         # 许可和 release 已处理完。告警查询失败不能扣住 save-on，也不能重放回调。
