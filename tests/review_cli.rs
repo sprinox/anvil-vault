@@ -75,3 +75,99 @@ fn delete_leaves_a_mixed_pack_unchanged_until_compact() -> Result<()> {
     assert_eq!(fs::read_dir(repo.join("packs"))?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn retired_indexes_are_never_opened_or_upgraded() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let world = tmp.path().join("world");
+    fs::create_dir(&world)?;
+    for version in [1, 2] {
+        let repo = tmp.path().join(format!("v{version}"));
+        fs::create_dir(&repo)?;
+        let index = repo.join("vault.db");
+        let db = rusqlite::Connection::open(&index)?;
+        db.pragma_update(None, "application_id", 0x41564c54)?;
+        db.pragma_update(None, "user_version", version)?;
+        db.execute_batch("CREATE TABLE sentinel(value); INSERT INTO sentinel VALUES(42);")?;
+        drop(db);
+        let before = fs::read(&index)?;
+        for (cmd, args) in [
+            ("list", vec![]),
+            ("backup", vec![world.as_path()]),
+            ("verify", vec![]),
+            ("compact", vec![]),
+            ("rebuild-index", vec![]),
+            ("init", vec![]),
+            ("start", vec![world.as_path()]),
+            ("serve", vec![world.as_path()]),
+            ("ctl", vec![Path::new("health")]),
+        ] {
+            let out = cli(&[cmd], &repo, &args)?;
+            assert!(
+                !out.status.success(),
+                "unexpected success: {cmd} on v{version}"
+            );
+            assert_eq!(
+                fs::read_dir(&repo)?.count(),
+                1,
+                "{cmd} left files in v{version}"
+            );
+            assert_eq!(fs::read(&index)?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn current_catalog_cannot_overwrite_a_different_index_format() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("vault");
+    assert!(cli(&["init"], &repo, &[])?.status.success());
+    let index = repo.join("vault.db");
+    let db = rusqlite::Connection::open(&index)?;
+    db.pragma_update(None, "user_version", 2)?;
+    drop(db);
+    let before = fs::read(&index)?;
+    let catalog = fs::read(repo.join("CURRENT.avc"))?;
+    assert!(
+        !cli(&["ctl"], &repo, &[Path::new("health")])?
+            .status
+            .success()
+    );
+    assert!(!repo.join("service.lock").try_exists()?);
+    for cmd in ["list", "rebuild-index", "repair-mirror"] {
+        assert!(!cli(&[cmd], &repo, &[])?.status.success(), "{cmd}");
+        assert_eq!(fs::read(&index)?, before);
+        assert_eq!(fs::read(repo.join("CURRENT.avc"))?, catalog);
+    }
+    Ok(())
+}
+
+#[test]
+fn retired_service_state_is_not_read_or_taken_over() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let world = tmp.path().join("world");
+    fs::create_dir(&world)?;
+    for (marker, bytes) in [
+        ("service-v1.db", b"".as_slice()),
+        ("rollback.pending", b"do not discard"),
+    ] {
+        let repo = tmp.path().join(format!("with-{marker}"));
+        assert!(cli(&["init"], &repo, &[])?.status.success());
+        fs::write(repo.join(marker), bytes)?;
+        for (cmd, arg) in [
+            ("ctl", Path::new("health")),
+            ("start", world.as_path()),
+            ("serve", world.as_path()),
+        ] {
+            let out = cli(&[cmd], &repo, &[arg])?;
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(marker));
+            assert_eq!(fs::read(repo.join(marker))?, bytes);
+            for name in ["vault.lock", "service-v2.db", "service.log", "service.lock"] {
+                assert!(!repo.join(name).try_exists()?, "{cmd} created {name}");
+            }
+        }
+    }
+    Ok(())
+}

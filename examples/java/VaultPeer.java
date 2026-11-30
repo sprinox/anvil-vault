@@ -209,7 +209,8 @@ public final class VaultPeer {
 
     private static Snapshot parseSnapshot(String row) throws IOException {
         String[] f = row.split("\t", -1);
-        if (f.length != 4) throw new IOException("invalid snapshot record");
+        if (f.length != 4 || !List.of("manual", "automatic", "rollback-protection", "imported").contains(f[2]))
+            throw new IOException("invalid snapshot record");
         try {
             return new Snapshot(positive(f[0]), Long.parseLong(f[1]), f[2],
                     StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(HexFormat.of().parseHex(f[3]))).toString());

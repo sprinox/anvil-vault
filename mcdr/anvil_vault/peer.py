@@ -26,7 +26,7 @@ class Snapshot(NamedTuple):
     @classmethod
     def parse(cls, row):
         sid, created, kind, note = row.split('\t')
-        if kind not in ('automatic', 'manual', 'imported', 'legacy', 'rollback-protection'):
+        if kind not in ('automatic', 'manual', 'imported', 'rollback-protection'):
             raise ValueError('未知的快照类型')
         return cls(positive(sid), int(created), kind, bytes.fromhex(note).decode())
 

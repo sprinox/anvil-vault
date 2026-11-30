@@ -142,8 +142,6 @@ enum Record {
 
     TemporalSpans(u8, super::region::spans::Spans),
 
-    StableRecipe(u8, Predictor, Patch, Vec<preprocess::PaletteUndo>),
-
     Fields(u8, preprocess::FieldPlan),
 
     Times(u8, Vec<preprocess::times::TimeEdit>),
@@ -175,34 +173,10 @@ impl<'a> AnvilInput<'a> {
             gaps: std::borrow::Cow::Borrowed(data),
         })
     }
-    fn masked_template(&self) -> Vec<u8> {
-        let mut template = self.gaps.to_vec();
-        for range in self.region.slots.iter().flatten() {
-            template[range.clone()].fill(0);
-        }
-        template
-    }
     fn payload(&self, slot: usize) -> Option<(u8, &'a [u8])> {
         let r = self.region.slots[slot].clone()?;
         Some((self.data[r.start - 1], &self.data[r]))
     }
-}
-fn predict_template(old: Option<&AnvilInput>, stale: &[u16]) -> Result<Vec<u8>> {
-    let Some(old) = old else {
-        ensure!(stale.is_empty(), "missing prior layout");
-        return Ok(Vec::new());
-    };
-    let mut template = old.masked_template();
-    for slot in stale {
-        let range = old
-            .region
-            .slots
-            .get(usize::from(*slot))
-            .and_then(Clone::clone)
-            .context("invalid stale slot")?;
-        template[range.clone()].copy_from_slice(&old.data[range]);
-    }
-    Ok(template)
 }
 // 只有精确 zlib 配方可以并行试算。预测缓冲区和字段池必须按槽号推进，
 // 所以每个工作线程按有界通道交付结果，主线程仍按原槽序消费。
@@ -399,30 +373,6 @@ fn restore_slots(
                 };
                 neighbor = p.apply(previous)?;
                 deflate(&neighbor, k)?
-            }
-
-            Record::StableRecipe(k, pred, p, undo) => {
-                let temporal;
-                let original_base =
-                    prior.and_then(|(c, bytes)| (c == 2).then(|| inflate(bytes)).flatten());
-                let previous = match pred {
-                    Predictor::Empty => &[][..],
-                    Predictor::Neighbor => neighbor.as_slice(),
-                    Predictor::Temporal => {
-                        temporal = preprocess::stabilize_nbt(
-                            original_base
-                                .as_deref()
-                                .context("invalid temporal stream")?,
-                            None,
-                        )
-                        .0;
-                        &temporal
-                    }
-                };
-                neighbor = p.apply(previous)?;
-                let original_nbt =
-                    preprocess::restore_nbt(&neighbor, &undo, original_base.as_deref())?;
-                deflate(&original_nbt, k)?
             }
         };
         ensure!(

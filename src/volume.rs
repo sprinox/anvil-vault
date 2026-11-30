@@ -692,6 +692,7 @@ fn restore_metadata(tx: &Connection, cat: &Catalog) -> Result<()> {
     Ok(())
 }
 pub fn rebuild(repo: &Path) -> Result<()> {
+    store::check_index_header(repo)?;
     let cat = match Catalog::load(repo) {
         Ok(cat) => cat,
         Err(primary) => {
@@ -719,11 +720,7 @@ pub fn rebuild(repo: &Path) -> Result<()> {
     scan_packs(&tx, repo, &cat)?;
     restore_metadata(&tx, &cat)?;
     tx.commit()?;
-    crate::maintenance::verify_repository(
-        &mut db,
-        crate::resources::WorkerBudget::new(None, None)?,
-        false,
-    )?;
+    crate::maintenance::verify(&mut db)?;
     ensure!(
         Catalog::collect(&db)? == cat,
         "reconstructed catalog differs"

@@ -1,17 +1,13 @@
-//! Reversible MCA filters. Historical palette-stable AMCP2 objects remain readable.
+//! 当前分卷格式使用的可逆 MCA 编码。
 use super::*;
 mod fields;
 mod linear;
 mod stale;
 pub(crate) mod times;
 pub(crate) use fields::Plan as FieldPlan;
-mod palette;
+mod nbt;
 use super::spans::Spans;
 use bincode::Options;
-pub(super) use palette::Undo as PaletteUndo;
-
-const MAGIC: &[u8; 5] = b"AMCP1";
-const STABLE_MAGIC: &[u8; 5] = b"AMCP2";
 const LINEAR_MAGIC: &[u8; 5] = b"AMCP3";
 const FIELD_MAGIC: &[u8; 5] = b"AMCP4";
 const EXPERIMENT_MAGIC: &[u8; 5] = b"AMCP5";
@@ -30,7 +26,7 @@ struct Frame {
 #[derive(Serialize, Deserialize)]
 enum Body {
     Literal(Vec<u8>),
-    Region(Box<Columns>),
+    Reserved, // 保留磁盘枚举编号 1，不解释其载荷。
     Linear(Box<linear::LinearLayout>, Box<Lanes>),
     Fields(Box<linear::LinearLayout>, Box<Lanes>, Box<fields::Pool>),
     Experimental(
@@ -39,15 +35,6 @@ enum Body {
         Option<Box<fields::Pool>>,
         Vec<stale::Stale>,
     ),
-}
-
-#[derive(Serialize, Deserialize)]
-struct Columns {
-    prefix: usize,
-    suffix: usize,
-    stale: Vec<u16>,
-    layout: Layout,
-    lanes: Lanes,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -173,15 +160,7 @@ enum Control {
         ops: Vec<(u32, u32, u32)>,
         len: usize,
     },
-    StableRecipe {
-        k: u8,
-        pred: Predictor,
-        prefix: usize,
-        suffix: usize,
-        xor: bool,
-        len: usize,
-        undo: Vec<palette::Undo>,
-    },
+    Reserved, // 保留编号 4；后续控制记录不能重新编号。
     Fields(u8, FieldPlan),
     Times(u8, Vec<times::TimeEdit>),
 }
@@ -192,20 +171,8 @@ fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     Ok(part)
 }
 
-pub(super) fn stabilize_nbt(raw: &[u8], base: Option<&[u8]>) -> (Vec<u8>, Vec<PaletteUndo>) {
-    palette::stabilize(raw, base)
-}
-pub(super) fn restore_nbt(
-    raw: &[u8],
-    undo: &[PaletteUndo],
-    base: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    palette::restore(raw, undo, base)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
-    Columns,
     Linear,
     Fields,
     Experimental,
@@ -264,9 +231,6 @@ pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>
                             len: s.literals.len(),
                         }
                     }
-                    Record::StableRecipe(..) => {
-                        anyhow::bail!("unexpected palette-stable record in current encoder")
-                    }
                 };
                 ensure!(
                     c.text.len() + c.xor.len() + c.opaque.len() + total <= MAX_WIRE,
@@ -307,7 +271,7 @@ pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>
     .to_vec();
     let options = bincode::DefaultOptions::new()
         .with_varint_encoding()
-        .with_limit((MAX_WIRE - MAGIC.len()) as u64);
+        .with_limit((MAX_WIRE - LINEAR_MAGIC.len()) as u64);
     options.serialize_into(&mut out, &frame)?;
     Ok(out)
 }
@@ -317,18 +281,14 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
         input.len() <= MAX_WIRE && base.is_none_or(|b| b.len() <= MAX_MCA),
         "filter input too large"
     );
-    let (format, stable_format, bytes) = if let Some(bytes) = input.strip_prefix(STABLE_MAGIC) {
-        (Format::Columns, true, bytes)
-    } else if let Some(bytes) = input.strip_prefix(MAGIC) {
-        (Format::Columns, false, bytes)
-    } else if let Some(bytes) = input.strip_prefix(EXPERIMENT_MAGIC) {
-        (Format::Experimental, false, bytes)
+    let (format, bytes) = if let Some(bytes) = input.strip_prefix(LINEAR_MAGIC) {
+        (Format::Linear, bytes)
     } else if let Some(bytes) = input.strip_prefix(FIELD_MAGIC) {
-        (Format::Fields, false, bytes)
-    } else if let Some(bytes) = input.strip_prefix(LINEAR_MAGIC) {
-        (Format::Linear, false, bytes)
+        (Format::Fields, bytes)
+    } else if let Some(bytes) = input.strip_prefix(EXPERIMENT_MAGIC) {
+        (Format::Experimental, bytes)
     } else {
-        anyhow::bail!("not an AMCP preprocessed stream")
+        anyhow::bail!("unsupported MCA frame format")
     };
     let f: Frame = bincode::DefaultOptions::new()
         .with_varint_encoding()
@@ -341,7 +301,7 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
         "missing, unexpected or incorrect base MCA"
     );
     let out = match f.body {
-        Body::Literal(v) => v,
+        Body::Literal(v) if format == Format::Linear => v,
         region => {
             let prior = base.and_then(AnvilInput::new);
             let mut stale = Vec::new();
@@ -355,22 +315,6 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                     );
                     stale = records;
                     (layout.unpack(f.size, prior.as_ref(), base)?, *lanes, pool)
-                }
-                Body::Region(c) if format == Format::Columns => {
-                    ensure!(c.stale.len() <= 1024, "too many slots");
-                    let middle_len = f
-                        .size
-                        .checked_sub(c.prefix)
-                        .and_then(|n| n.checked_sub(c.suffix))
-                        .context("bad layout patch")?;
-                    let p = Patch {
-                        prefix: c.prefix,
-                        suffix: c.suffix,
-                        xor: true,
-                        middle: c.layout.unpack(middle_len)?,
-                    };
-                    let template = p.apply(&predict_template(prior.as_ref(), &c.stale)?)?;
-                    (template, c.lanes, None)
                 }
                 Body::Linear(layout, lanes) if format == Format::Linear => {
                     (layout.unpack(f.size, prior.as_ref(), base)?, *lanes, None)
@@ -446,37 +390,7 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                             },
                         )
                     }
-                    Control::StableRecipe {
-                        k,
-                        pred,
-                        prefix,
-                        suffix,
-                        xor,
-                        len,
-                        undo,
-                    } => {
-                        ensure!(
-                            stable_format
-                                && k <= 9
-                                && prefix
-                                    .checked_add(suffix)
-                                    .and_then(|n| n.checked_add(len))
-                                    .is_some_and(|n| n <= (8 << 20)),
-                            "invalid stable recipe"
-                        );
-                        let lane = if xor { &mut xor_lane } else { &mut text };
-                        Record::StableRecipe(
-                            k,
-                            pred,
-                            Patch {
-                                prefix,
-                                suffix,
-                                xor,
-                                middle: take(lane, len)?.to_vec(),
-                            },
-                            undo,
-                        )
-                    }
+                    Control::Reserved => anyhow::bail!("unsupported MCA control record"),
                 })
             })?;
             ensure!(
@@ -535,6 +449,21 @@ fn relocated_slot_keeps_original_layout_and_chooses_required_wire_version() -> R
         if base.is_some() {
             assert!(unpack(&wire, Some(&plain)).is_err());
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn only_current_mca_formats_are_accepted() -> Result<()> {
+    let mut wire = pack(b"literal", None, 1)?;
+    assert_eq!(unpack(&wire, None)?, b"literal");
+    for magic in [b"AMCP1", b"AMCP2", b"AMCP6"] {
+        wire[..5].copy_from_slice(magic);
+        assert_eq!(
+            unpack(&wire, None).unwrap_err().to_string(),
+            "unsupported MCA frame format"
+        );
     }
     Ok(())
 }

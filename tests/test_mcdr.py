@@ -42,6 +42,10 @@ class LifecycleTests(unittest.TestCase):
         self.rt.lifecycle(code)
         return True
 
+    def test_rejects_retired_snapshot_kind(self):
+        with self.assertRaises(ValueError):
+            Snapshot.parse("1\t100\tlegacy\t")
+
     def test_save_timeout_and_reload(self):
         def chat(cmd):
             if cmd == 'save-off':

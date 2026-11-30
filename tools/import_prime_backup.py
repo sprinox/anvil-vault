@@ -176,14 +176,24 @@ def ensure_not_nested(path: Path, root: Path, label: str, root_label: str) -> No
         raise ValueError(f"{label} must not be inside the {root_label}")
 
 
+def check_vault_format(repo: Path, conn: sqlite3.Connection) -> None:
+    # 仅识别格式。目录校验和、已发布代次及卷边界仍由持锁的 Rust 后端验证。
+    if (not (repo / "packs").is_dir()
+            or conn.execute("PRAGMA application_id").fetchone() != (0x41564C54,)
+            or conn.execute("PRAGMA user_version").fetchone() != (3,)):
+        raise ValueError("destination must be a v3 Anvil Vault repository")
+    with (repo / "CURRENT.avc").open("rb") as catalog:
+        if catalog.read(8) != b"AVCAT003":
+            raise ValueError("unsupported Anvil Vault catalog format")
+
+
 def repository_metrics(repo: Path) -> dict[str, int | float]:
-    result = tree_metrics(repo)
     database = repo / "vault.db"
-    if not database.is_file():
-        raise ValueError(f"Anvil Vault database not found: {database}")
     with closing(connect_readonly(database)) as conn:
+        check_vault_format(repo, conn)
         snapshots = conn.execute("SELECT count(*) FROM snapshots").fetchone()[0]
         objects = conn.execute("SELECT count(*) FROM objects").fetchone()[0]
+    result = tree_metrics(repo)
     result.update(
         {
             "snapshot_count": snapshots,
@@ -375,6 +385,8 @@ def main(observer=None) -> int:
     repo = args.repo.resolve(strict=True)
     if repo == source_root or repo.is_relative_to(source_root) or source_root.is_relative_to(repo):
         raise ValueError("Prime Backup source and Anvil Vault repository must be disjoint")
+    with closing(connect_readonly(repo / "vault.db")) as conn:
+        check_vault_format(repo, conn)
     check_offline_database(source_db)
     source = str(source_root)
     initial_stamp = database_stamp(source_db)

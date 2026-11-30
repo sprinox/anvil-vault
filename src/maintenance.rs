@@ -109,17 +109,8 @@ pub fn verify_with_resources(
     db: &mut Connection,
     resources: crate::resources::WorkerBudget,
 ) -> Result<(u64, u64)> {
-    verify_repository(db, resources, true)
-}
-
-// 重建索引不能让某个旧 PB 快照的深度限制妨碍其他快照的抢救；对象和引用仍完整校验。
-pub(crate) fn verify_repository(
-    db: &mut Connection,
-    resources: crate::resources::WorkerBudget,
-    check_restore_depth: bool,
-) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
-    let result = audit_inner(&tx, Some(resources), check_restore_depth)?;
+    let result = audit_inner(&tx, Some(resources))?;
     tx.commit()?;
     Ok(result)
 }
@@ -354,12 +345,11 @@ fn verify_lanes(
 }
 
 pub(crate) fn audit_references(tx: &Connection) -> Result<(u64, u64)> {
-    audit_inner(tx, None, false)
+    audit_inner(tx, None)
 }
 fn audit_inner(
     tx: &Connection,
     resources: Option<crate::resources::WorkerBudget>,
-    check_restore_depth: bool,
 ) -> Result<(u64, u64)> {
     let payloads = resources.is_some();
     let cache_bytes = resources.map_or(0, |r| r.verify_cache());
@@ -457,7 +447,7 @@ fn audit_inner(
                 }
             } else {
                 // 清单页按 ID 升序访问，所有子清单都已计算过；共享目录只计算一次。
-                let track_height = check_restore_depth && matches!(kind, DIR | DIR_INDEX);
+                let track_height = payloads && matches!(kind, DIR | DIR_INDEX);
                 let mut height = 0usize;
                 tree::children(&bytes, kind, |name, child| {
                     let (cid, ck) = edge(tx, id, kind, child)?;
@@ -481,7 +471,7 @@ fn audit_inner(
     }
     snapshots(tx, 1, i64::MAX, |snapshot, _, root| {
         ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND kind IN (?,?))")?.execute(params![root,DIR,DIR_INDEX])?==1,"invalid snapshot root");
-        if check_restore_depth {
+        if payloads {
             let height = tx
                 .prepare_cached("SELECT height FROM tally JOIN objects USING(id) WHERE key=?")?
                 .query_row([root], |r| r.get(0))?;

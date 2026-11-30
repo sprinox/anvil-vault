@@ -9,35 +9,32 @@ use std::{
 
 pub const DB: &str = "service-v2.db";
 
-pub fn check_legacy(repo: &Path) -> Result<()> {
-    let path = repo.join("service-v1.db");
-    if path.try_exists()? {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let pending = db.query_one("SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','waiting','running')) OR EXISTS(SELECT 1 FROM settings WHERE k='rollback') OR EXISTS(SELECT 1 FROM peer)", [], |r| r.get::<_, bool>(0))?;
-        ensure!(
-            !pending,
-            "AVP1 queue, switch intent or Java session is still active; drain and detach using the old version before upgrading"
-        );
-    }
-    Ok(())
-}
 pub fn open(repo: &Path, create: bool) -> Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-    if create {
+    let fresh = create && !repo.join(DB).try_exists()?;
+    if fresh {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let db = Connection::open_with_flags(repo.join(DB), flags)
         .context("open local service queue (start serve first)")?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;")?;
-    if create {
+    if fresh {
         db.execute_batch("BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL) WITHOUT ROWID;
-        INSERT OR IGNORE INTO settings VALUES('instance',lower(hex(randomblob(16))));
-        CREATE TABLE IF NOT EXISTS jobs(seq INTEGER PRIMARY KEY,req TEXT NOT NULL UNIQUE,op TEXT NOT NULL,dep TEXT REFERENCES jobs(req),state TEXT NOT NULL,result TEXT NOT NULL DEFAULT '');
-        CREATE INDEX IF NOT EXISTS waiting ON jobs(seq) WHERE state='queued'; COMMIT;")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS world_jobs(req TEXT PRIMARY KEY REFERENCES jobs(req), released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))) WITHOUT ROWID; CREATE UNIQUE INDEX IF NOT EXISTS one_world_request ON world_jobs(released) WHERE released=0;")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS job_warnings(req TEXT PRIMARY KEY REFERENCES jobs(req), warning TEXT NOT NULL) WITHOUT ROWID;")?;
+        CREATE TABLE settings(k TEXT PRIMARY KEY,v TEXT NOT NULL) WITHOUT ROWID;
+        INSERT INTO settings VALUES('instance',lower(hex(randomblob(16))));
+        CREATE TABLE jobs(seq INTEGER PRIMARY KEY,req TEXT NOT NULL UNIQUE,op TEXT NOT NULL,dep TEXT REFERENCES jobs(req),state TEXT NOT NULL,result TEXT NOT NULL DEFAULT '');
+        CREATE INDEX waiting ON jobs(seq) WHERE state='queued';
+        CREATE TABLE world_jobs(req TEXT PRIMARY KEY REFERENCES jobs(req), released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))) WITHOUT ROWID; CREATE UNIQUE INDEX one_world_request ON world_jobs(released) WHERE released=0;
+        CREATE TABLE job_warnings(req TEXT PRIMARY KEY REFERENCES jobs(req), warning TEXT NOT NULL) WITHOUT ROWID; COMMIT;")?;
+    } else {
+        // 已存在的队列必须具备完整结构，不能给旧队列补表、换实例号或清空未决任务。
+        db.prepare("SELECT s.k,s.v,j.seq,j.req,j.op,j.dep,j.state,j.result,w.released,h.warning FROM settings s,jobs j,world_jobs w,job_warnings h WHERE w.req=h.req LIMIT 0")
+            .context("unsupported or damaged service queue schema")?;
+        db.query_one("SELECT v FROM settings WHERE k='instance'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .context("service queue has no instance")?;
     }
     Ok(db)
 }

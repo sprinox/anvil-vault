@@ -15,6 +15,7 @@ from import_prime_backup import (
     check_offline_database,
     fingerprint_database,
     read_backups,
+    repository_metrics,
 )
 
 
@@ -33,6 +34,21 @@ def importer_command(root: Path, vault: Path) -> tuple[list[str], list[str]]:
 
 
 class PrimeBackupInventoryTests(unittest.TestCase):
+    def test_metrics_rejects_old_vault_even_with_v3_filenames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "packs").mkdir()
+            (repo / "CURRENT.avc").write_bytes(b"AVCAT003")
+            index = repo / "vault.db"
+            for version in (1, 2):
+                with closing(sqlite3.connect(index)) as db:
+                    db.execute("PRAGMA application_id=0x41564c54")
+                    db.execute(f"PRAGMA user_version={version}")
+                before = index.read_bytes()
+                with self.assertRaisesRegex(ValueError, "v3 Anvil Vault"):
+                    repository_metrics(repo)
+                self.assertEqual(index.read_bytes(), before)
+
     def make_db(self, root: Path) -> Path:
         root.mkdir(parents=True, exist_ok=True)
         (root / "blobs").mkdir(exist_ok=True)

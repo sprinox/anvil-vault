@@ -34,7 +34,7 @@ pub(super) fn collect(region: &mut AnvilInput) -> Vec<Stale> {
             let Some((level, raw)) = exact_recipe(&region.data[range.clone()]) else {
                 continue;
             };
-            let Some(pos) = palette::coordinates(&raw) else {
+            let Some(pos) = nbt::coordinates(&raw) else {
                 continue;
             };
             let slot = slot_for(pos);
@@ -42,7 +42,7 @@ pub(super) fn collect(region: &mut AnvilInput) -> Vec<Stale> {
                 continue;
             };
             let Some(base) = inflate(live) else { continue };
-            if palette::coordinates(&base) != Some(pos) {
+            if nbt::coordinates(&base) != Some(pos) {
                 continue;
             }
             let delta = zstd::bulk::Compressor::with_dictionary(3, &base)
@@ -99,11 +99,11 @@ pub(super) fn restore(data: &mut [u8], records: Vec<Stale>) -> Result<()> {
         let base = inflate(&data[live.clone()]).context("invalid live stream")?;
         let raw = zstd::bulk::Decompressor::with_dictionary(&base)?
             .decompress(&r.delta, r.raw_size as usize)?;
-        let pos = palette::coordinates(&base).context("invalid live coordinates")?;
+        let pos = nbt::coordinates(&base).context("invalid live coordinates")?;
         ensure!(
             raw.len() == r.raw_size as usize
                 && slot_for(pos) == r.slot as usize
-                && palette::coordinates(&raw) == Some(pos),
+                && nbt::coordinates(&raw) == Some(pos),
             "invalid stale prediction"
         );
         let compressed = deflate(&raw, r.level)?;

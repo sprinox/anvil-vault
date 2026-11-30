@@ -1,5 +1,5 @@
 //! Per-region dictionaries of byte-exact terrain fields for chunks with no temporal base.
-use super::{palette, take};
+use super::{nbt, take};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range};
@@ -10,8 +10,6 @@ pub(super) const BIOMES: usize = 1;
 pub(super) const PALETTE: usize = 2;
 pub(super) const HEIGHTMAPS: usize = 3;
 pub(super) const PACKED: usize = 4;
-pub(super) const BLOCKS: usize = 5; // lanes 5..=9 carry 4..=8 bit block indices
-const LANES: usize = BLOCKS + 5;
 const MAX_NBT: usize = 8 << 20;
 
 pub(super) struct Field {
@@ -26,7 +24,10 @@ pub(crate) struct Plan {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Pool {
-    lanes: [Vec<Vec<u8>>; LANES],
+    lanes: [Vec<Vec<u8>>; PACKED + 1],
+    // 当前帧在五个保留通道上各写一个零长度。按长度直接拒绝，绝不解码旧载荷。
+    #[serde(deserialize_with = "empty_lanes")]
+    reserved: [u64; 5],
 }
 #[derive(Default)]
 pub(super) struct Builder {
@@ -35,46 +36,12 @@ pub(super) struct Builder {
     bytes: usize,
 }
 
-// Expand the padded big-endian long array to one local palette index per cell.
-// XOR each XZ layer with the layer below. Nonzero unused bits stay on the raw path.
-#[cfg(test)]
-fn layers(raw: &[u8], bits: usize) -> Option<Vec<u8>> {
-    let per_word = 64 / bits;
-    if raw.len() != 4096usize.div_ceil(per_word) * 8 {
-        return None;
+fn empty_lanes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u64; 5], D::Error> {
+    let v = <[u64; 5]>::deserialize(d)?;
+    if v != [0; 5] {
+        return Err(serde::de::Error::custom("unsupported field pool lanes"));
     }
-    let mut cells = Vec::with_capacity(4096);
-    for &bytes in raw.as_chunks::<8>().0 {
-        let mut word = u64::from_be_bytes(bytes);
-        for _ in 0..per_word.min(4096 - cells.len()) {
-            cells.push((word & ((1 << bits) - 1)) as u8);
-            word >>= bits;
-        }
-        if word != 0 {
-            return None;
-        }
-    }
-    for i in (256..4096).rev() {
-        cells[i] ^= cells[i - 256];
-    }
-    Some(cells)
-}
-fn append_words(cells: &[u8], bits: usize, out: &mut Vec<u8>) -> Result<()> {
-    ensure!(cells.len() == 4096, "invalid block index count");
-    let mut layer = [0u8; 256];
-    let mut i = 0;
-    for group in cells.chunks(64 / bits) {
-        let mut word = 0u64;
-        for (j, &delta) in group.iter().enumerate() {
-            layer[i % 256] ^= delta;
-            let value = u64::from(layer[i % 256]);
-            ensure!(value < 1 << bits, "invalid block index width");
-            word |= value << (j * bits);
-            i += 1;
-        }
-        out.extend_from_slice(&word.to_be_bytes());
-    }
-    Ok(())
+    Ok(v)
 }
 
 impl Builder {
@@ -82,7 +49,7 @@ impl Builder {
         if self.bytes >= super::MAX_WIRE || self.index.len() >= 100_000 {
             return None;
         }
-        let fields = palette::terrain_fields(raw)?;
+        let fields = nbt::terrain_fields(raw)?;
         // 写入前给壳、控制记录和新增字段预留保守预算。超限时仍可使用通用字节差分。
         if self.bytes + raw.len() * 2 + fields.len() * 128 > super::MAX_WIRE {
             return None;
@@ -131,21 +98,12 @@ impl Pool {
                 .get(lane)
                 .and_then(|v| v.get(id as usize))
                 .context("invalid field reference")?;
-            let len = if lane < BLOCKS {
-                value.len()
-            } else {
-                4096usize.div_ceil(64 / (4 + lane - BLOCKS)) * 8
-            };
             size = size
-                .checked_add(len)
+                .checked_add(value.len())
                 .filter(|n| *n <= MAX_NBT)
                 .context("oversized rebuilt NBT")?;
             out.extend_from_slice(take(&mut shell, gap as usize)?);
-            if lane < BLOCKS {
-                out.extend_from_slice(value)
-            } else {
-                append_words(value, 4 + lane - BLOCKS, &mut out)?;
-            }
+            out.extend_from_slice(value);
         }
         out.extend_from_slice(shell);
         Ok(out)
@@ -175,20 +133,13 @@ mod tests {
     }
 
     #[test]
-    fn layer_roundtrips_all_widths_and_refuses_dirty_padding() {
-        for bits in 4..=8 {
-            let n = 4096usize.div_ceil(64 / bits) * 8;
-            let cells: Vec<_> = (0..4096)
-                .map(|i| (((i * 37) ^ (i >> 3)) & ((1 << bits) - 1)) as u8)
-                .collect();
-            let mut words = Vec::new();
-            append_words(&cells, bits, &mut words).unwrap();
-            assert_eq!(words.len(), n);
-            assert_eq!(layers(&words, bits).unwrap(), cells);
-            if 64 % bits != 0 {
-                words[0] |= 128;
-                assert!(layers(&words, bits).is_none());
-            }
-        }
+    fn reserved_pool_lanes_must_be_empty() {
+        use bincode::Options;
+        let encoding = bincode::DefaultOptions::new().with_varint_encoding();
+        let mut wire = encoding.serialize(&Pool::default()).unwrap();
+        assert_eq!(wire, [0; 10]); // 五个空字段池和五个必须为零的保留位。
+        assert!(encoding.deserialize::<Pool>(&wire).is_ok());
+        wire[5] = 1;
+        assert!(encoding.deserialize::<Pool>(&wire).is_err());
     }
 }

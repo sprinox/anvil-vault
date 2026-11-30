@@ -550,6 +550,7 @@ fn unchanged_size_and_timestamp_do_not_mask_changed_bytes() -> Result<()> {
 
 #[test]
 fn changed_snapshot_metadata_is_rejected() -> Result<()> {
+    assert!(store::SnapshotKind::parse("legacy").is_err());
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("repo");
     let world = tmp.path().join("world");
@@ -572,8 +573,7 @@ fn changed_snapshot_metadata_is_rejected() -> Result<()> {
     Ok(())
 }
 #[test]
-fn verify_identifies_legacy_overdeep_root_without_blocking_rebuild_or_prune() -> anyhow::Result<()>
-{
+fn overdeep_root_fails_verify_and_rebuild_without_replacing_index() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("vault");
     store::init(&repo)?;
@@ -595,7 +595,10 @@ fn verify_identifies_legacy_overdeep_root_without_blocking_rebuild_or_prune() ->
     store::publish(&tx, root)?;
     crate::volume::commit(tx)?;
     drop(db);
-    crate::volume::rebuild(&repo)?;
+    let index = std::fs::read(repo.join("vault.db"))?;
+    let rebuild = crate::volume::rebuild(&repo).unwrap_err();
+    assert!(format!("{rebuild:#}").contains("snapshot 2 is outside the restore depth limit"));
+    assert_eq!(std::fs::read(repo.join("vault.db"))?, index);
     let mut db = store::open(&repo)?;
     let error = maintenance::verify(&mut db).unwrap_err();
     assert!(format!("{error:#}").contains(

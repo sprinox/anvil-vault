@@ -493,6 +493,17 @@ fn dispatch(repo: &Path, args: &[&str], out: &mut dyn Write, online: bool) -> Re
 }
 pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     let repo = repo.canonicalize()?;
+    store::require_layout(&repo)?;
+    store::check_index_header(&repo)?;
+    // 只拒绝标记，不打开旧队列检查或接管授权；包括离线 ctl 和尚未写日志的 start。
+    for marker in ["service-v1.db", "rollback.pending"] {
+        backup::absent(&repo.join(marker))
+            .with_context(|| format!("unsupported service state: {marker}"))?;
+    }
+    if matches!(cmd, "start" | "serve") {
+        let _lock = store::job_lock(&repo, false)?;
+        store::open(&repo)?;
+    }
     if cmd == "start" {
         return start(&repo, args);
     }
@@ -530,10 +541,6 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         "serve REPO WORLD [--allow-rollback]"
     );
     let _owner = singleton(&repo)?;
-    backup::absent(&repo.join("rollback.pending")).context(
-        "legacy pending rollback; resolve with the originating version before upgrading",
-    )?;
-    queue::check_legacy(&repo)?;
     let mut q = queue::open(&repo, true)?;
     if let Some(id) = peer::fence(&q)? {
         bail!("interrupted rollback {id}; inspect retained worlds, then ctl resolve-rollback {id}");
@@ -546,7 +553,6 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
             && !repo.starts_with(&world),
         "invalid world or overlapping repository"
     );
-    store::open(&repo)?;
     q.execute(
         "INSERT OR IGNORE INTO settings VALUES('world',?)",
         [world.to_str().context("non-UTF8 world")?],

@@ -55,6 +55,7 @@ fn main() -> Result<()> {
     if cmd == "init" && args.len() == 2 {
         return store::init(repo);
     }
+    store::check_index_header(repo)?;
     let started = std::time::Instant::now();
     let _lock = {
         let _t = metrics::time(&metrics::LOCK_US);

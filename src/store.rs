@@ -7,7 +7,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{collections::VecDeque, fs, path::Path, time::Duration};
 
 pub type Key = [u8; 32];
-pub(crate) const APP_ID: i32 = 0x41564c54;
+const APP_ID: i32 = 0x41564c54;
+const FORMAT_VERSION: i32 = 3;
 const DB: &str = "vault.db";
 pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
@@ -28,7 +29,7 @@ pub(crate) fn initialize_index(db: &mut Connection) -> Result<()> {
     settings(db)?;
     let tx = db.transaction()?;
     tx.pragma_update(None, "application_id", APP_ID)?;
-    tx.pragma_update(None, "user_version", 3)?;
+    tx.pragma_update(None, "user_version", FORMAT_VERSION)?;
     tx.execute_batch(SCHEMA)?;
     tx.commit()?;
     Ok(())
@@ -44,7 +45,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     let app: i32 = db.query_one("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i32 = db.query_one("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        app == APP_ID && version == 3,
+        app == APP_ID && version == FORMAT_VERSION,
         "unsupported repository format"
     );
     let journal: String = db.query_one("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -53,12 +54,41 @@ pub fn open(root: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// 不通过 SQLite 打开未知格式，以免回放它的热日志。索引身份冲突不可就地修复。
+/// 仅在进程入口或持有独占锁、没有存活索引连接的重建路径使用。
+pub(crate) fn check_index_header(repo: &Path) -> Result<()> {
+    use std::io::{ErrorKind, Read};
+    let mut file = match fs::File::open(repo.join(DB)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()), // 允许重建缺失索引
+        Err(e) => return Err(e.into()),
+    };
+    let mut header = [0u8; 72];
+    match file.read_exact(&mut header) {
+        Ok(()) if header.starts_with(b"SQLite format 3\0") => ensure!(
+            header[60..64] == FORMAT_VERSION.to_be_bytes()
+                && header[68..72] == APP_ID.to_be_bytes(),
+            "unsupported SQLite index identity: expected Anvil Vault v3"
+        ),
+        Ok(()) => (), // 无可识别的 SQLite 文件头；重建仍须独立校验目录和所有可达对象。
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn require_layout(root: &Path) -> Result<()> {
+    ensure!(
+        root.join("packs").is_dir()
+            && (root.join("CURRENT.avc").try_exists()? || root.join("MIRROR.avc").try_exists()?),
+        "unsupported repository layout: expected v3 packs and catalog"
+    );
+    Ok(())
+}
+
 /// A separate, permanent inode: do not lock the database file or unlink a live lock.
 pub fn job_lock(root: &Path, writer: bool) -> Result<fs::File> {
-    ensure!(
-        root.join("packs").is_dir(),
-        "expected a v3 repository with a packs directory"
-    );
+    require_layout(root)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -604,7 +634,6 @@ pub enum SnapshotKind {
     Manual,
     RollbackProtection,
     Imported,
-    Legacy,
 }
 
 impl SnapshotKind {
@@ -613,7 +642,6 @@ impl SnapshotKind {
             Self::Automatic => "automatic",
             Self::Manual => "manual",
             Self::RollbackProtection => "rollback-protection",
-            Self::Legacy => "legacy",
             Self::Imported => "imported",
         }
     }
@@ -631,7 +659,6 @@ impl SnapshotKind {
             "automatic" => Ok(Self::Automatic),
             "manual" => Ok(Self::Manual),
             "rollback-protection" => Ok(Self::RollbackProtection),
-            "legacy" => Ok(Self::Legacy),
             "imported" => Ok(Self::Imported),
             _ => anyhow::bail!("invalid snapshot type"),
         }

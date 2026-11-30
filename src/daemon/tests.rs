@@ -124,17 +124,16 @@ fn recover_at_publication_boundaries() -> Result<()> {
 }
 
 #[test]
-fn legacy_authorizations_never_transfer() -> Result<()> {
+fn incomplete_queue_is_not_upgraded() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let legacy = Connection::open(tmp.path().join("service-v1.db"))?;
-    legacy.execute_batch("CREATE TABLE jobs(state); CREATE TABLE settings(k); CREATE TABLE peer(sid); INSERT INTO jobs VALUES('waiting');")?;
-    assert!(queue::check_legacy(tmp.path()).is_err());
-    legacy.execute_batch("DELETE FROM jobs; INSERT INTO settings VALUES('rollback');")?;
-    assert!(queue::check_legacy(tmp.path()).is_err());
-    legacy.execute_batch("DELETE FROM settings; INSERT INTO peer VALUES('old');")?;
-    assert!(queue::check_legacy(tmp.path()).is_err());
-    legacy.execute_batch("DELETE FROM peer;")?;
-    queue::check_legacy(tmp.path())
+    let db = queue::open(tmp.path(), true)?;
+    db.execute("DROP TABLE job_warnings", [])?;
+    drop(db);
+    let path = tmp.path().join(queue::DB);
+    let before = fs::read(&path)?;
+    assert!(queue::open(tmp.path(), true).is_err());
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
 }
 
 #[test]
