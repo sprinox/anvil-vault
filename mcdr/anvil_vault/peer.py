@@ -1,5 +1,4 @@
 """AVP2 的单请求客户端。ctl 负责 UDS 帧和 Windows AF_UNIX 兼容。"""
-import heapq
 import re
 import subprocess
 from datetime import datetime
@@ -106,31 +105,23 @@ class Peer:
             cursor = last
 
     def latest(self):
-        last = None
-        for item in self.snapshots():
-            if (item.kind != 'rollback-protection' and
-                    (last is None or (item.created, item.id) > (last.created, last.id))):
-                last = item
-        if last is None:
+        items, _ = self.page(1, False)
+        if not items:
             raise ValueError('没有可回滚的普通备份')
-        return last
+        return items[0]
 
     def page(self, page, show_all):
-        # PB 默认按时间倒序，不等于 ID 倒序。导入旧记录或系统时钟回拨都会打破 ID 与时间的对应。
-        # 只保留截至目标页的候选；深页缓存 (时间, ID)，不积累所有备注。
-        window = 10 * page
-        best = []
-        total = 0
-        for item in self.snapshots():
-            if show_all or item.kind != 'rollback-protection':
-                total += 1
-                entry = (item.created, item.id, item if page == 1 else None)
-                if len(best) < window:
-                    heapq.heappush(best, entry)
-                elif entry > best[0]:
-                    heapq.heapreplace(best, entry)
-        count = min(10, total - (page - 1) * 10)
-        if count <= 0:
-            return [], total
-        rows = [heapq.heappop(best) for _ in range(count)]
-        return [cached or self.snapshot(sid) for _, sid, cached in reversed(rows)], total
+        if page < 1:
+            raise ValueError('页码必须为正整数')
+        state, data = self.message(str(page), 'page', 'world-page', self.instance, str(page),
+                                   'all' if show_all else 'normal')
+        header, *rows = data.split('\n')
+        if state != 'done' or not re.fullmatch(r'0|[1-9][0-9]*', header):
+            raise ValueError('快照分页回执无效')
+        total = int(header)
+        items = [Snapshot.parse(row) for row in rows]
+        if (len(items) != max(0, min(10, total - (page - 1) * 10)) or
+                any((a.created, a.id) <= (b.created, b.id) for a, b in zip(items, items[1:])) or
+                not show_all and any(i.kind == 'rollback-protection' for i in items)):
+            raise ValueError('快照分页回执无效')
+        return items, total

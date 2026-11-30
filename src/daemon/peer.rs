@@ -139,6 +139,13 @@ pub fn control(
             emit(out, inst, id, "snapshot", "done", &info.record())?;
             Ok(())
         }
+        ["world-page", inst, page, filter @ ("all" | "normal")] => {
+            instance(q, inst)?;
+            let n = queue::number(page)?;
+            let _lock = store::job_lock(repo, false)?;
+            let result = maintenance::timeline(&mut store::open(repo)?, n, *filter == "all")?;
+            emit(out, inst, page, "page", "done", &result)
+        }
         ["world-list", inst, cursor, limit] => {
             instance(q, inst)?;
             let after = cursor.parse::<i64>()?;

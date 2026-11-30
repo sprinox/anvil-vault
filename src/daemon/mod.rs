@@ -244,6 +244,7 @@ impl Service {
         if matches!(
             op,
             "verify"
+                | "scrub"
                 | "restore"
                 | "restore-durable"
                 | "rollback"
@@ -262,6 +263,7 @@ impl Service {
                 })?;
                 Ok(lines.join("\n"))
             }
+            ["scrub"] => crate::volume::scrub(&db),
             ["verify"] => {
                 let (s, o) = maintenance::verify(&mut db)?;
                 Ok(format!("snapshots={s} objects={o}"))

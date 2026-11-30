@@ -324,7 +324,7 @@ def write_reports(report: dict[str, object], paths: tuple[Path, Path]) -> None:
     atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
     fields = [
-        "prime_backup_id", "source_created", "snapshot_id", "status",
+        "prime_backup_id", "source_created", "snapshot_id", "status", "reachable_content_reverified",
         "file_count", "directory_count_including_root", "logical_bytes",
         "direct_import_seconds", "source_storage_bytes_read", "raw_bytes_decoded",
         "blob_cache_hits", "chunk_cache_hits", "unique_blobs_decoded",
@@ -498,6 +498,7 @@ def main(observer=None) -> int:
                             {
                                 "snapshot_id": event.get("snapshot_id"),
                                 "status": event["status"],
+                                "reachable_content_reverified": event["reachable_content_reverified"],
                             }
                         )
                         if event["status"] == "imported":

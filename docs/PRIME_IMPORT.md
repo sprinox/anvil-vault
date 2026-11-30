@@ -98,7 +98,7 @@ Windows 测试 ZIP 包含 `anvil-vault.exe` 和 `anvil-prime-import.exe`。把�
 ## 保留边界
 
 - Prime Backup 的 `timestamp` 秒部分会保留；纳秒部分会截断，因为当前 Anvil Vault 快照格式的 `created` 字段以 Unix 秒为单位。快照顺序按 Prime Backup ID，而不是时间排序；两者不一致时 `list` 仍按 Anvil Vault ID 展示。
-- 文件内容在导入时按 Prime 数据库记录的 hash method 校验 blob/chunk 哈希及大小，并由 Anvil 严格存储后才提交。符号链接、特殊文件、目标平台无法表示的名称及 ACL、所有者、权限位等不属于 Anvil 当前恢复格式，不能保证迁移保留。
+- 新读取的 blob/chunk 会按 PB 哈希和大小核对。原生 `prime-import-db` 的 `imported` 指本版已发布，`resumed` 指断点确认此前已发布；两者均返回 `reachable_content_reverified=false`，不是对复用对象的逐版重解码。正式 Python 入口在全部提交后另做全库 `verify`，成功才标记本次运行成功。直接调用原生命令时请自行执行 `verify REPO`。符号链接、特殊文件、目标平台无法表示的名称及 ACL、所有者、权限位等不属于 Anvil 当前恢复格式，不能保证迁移保留。
 - 每个快照和下一版使用的 `.mca` 差分基准在同一 SQLite 事务里提交。Prime 数据库指纹不一致时拒绝续跑；blob/chunk 内容则按数据库中的哈希逐项校验，不对整个存储目录预先做一遍全量散列。
 
 ## 目录深度与重建校验

@@ -357,6 +357,8 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             self.assertEqual(report["run"]["mca_cache_mib"], 8)
             self.assertEqual(report["run"]["imported_this_run"], 0)
             self.assertEqual(report["run"]["resumed_this_run"], 2)
+            self.assertTrue(report["run"]["success"])
+            self.assertTrue(all(row["reachable_content_reverified"] is False for row in report["snapshots"]))
             profile = report["snapshots"][0]["encoding_profile"]
             self.assertGreaterEqual(profile["available_cores"], 1)
             self.assertLessEqual(profile["block_workers"], profile["available_cores"])
@@ -381,7 +383,8 @@ class PrimeBackupInventoryTests(unittest.TestCase):
                 )
             )
             with report_path.with_suffix(".csv").open(encoding="utf-8", newline="") as report_file:
-                self.assertEqual(len(list(csv.DictReader(report_file))), 2)
+                self.assertEqual([row["reachable_content_reverified"] for row in csv.DictReader(report_file)],
+                                 ["False", "False"])
 
             # 模拟把仓库单独交给另一台机器：不带 PB、报告、断点或 SQLite 索引。
             detached = root / "native-only"
@@ -435,6 +438,7 @@ class PrimeBackupInventoryTests(unittest.TestCase):
                 [row["status"] for row in report["snapshots"]],
                 ["imported", "failed"],
             )
+            self.assertIs(report["snapshots"][0]["reachable_content_reverified"], False)
             self.assertIn("Prime pack missing", report["snapshots"][1]["error"])
             with closing(sqlite3.connect(repo / "vault.db")) as vault:
                 self.assertEqual(vault.execute("SELECT count(*) FROM snapshots").fetchone()[0], 1)

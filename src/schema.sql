@@ -49,3 +49,6 @@ CREATE TABLE service_receipts (
     request TEXT PRIMARY KEY,
     result  TEXT NOT NULL
 ) WITHOUT ROWID;
+
+-- MCDR 按时间分页，倒拨时钟及导入历史用 id 打破平局。
+CREATE INDEX snapshot_timeline ON snapshots(created DESC,id DESC,kind);

@@ -23,6 +23,7 @@ jobs:
         run: |
           py=python3
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" tools/check_v3_recovery.py "$ANVIL_VAULT_EXE"
           "$py" tools/test_publication.py
           "$py" tools/test_import_prime_backup.py PrimeBackupInventoryTests.test_directory_depth_at_publication
       - if: runner.os == 'Windows'

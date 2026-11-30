@@ -81,6 +81,7 @@ pub(crate) struct ImportEvent {
     source_created: i64,
     snapshot_id: Option<i64>,
     status: &'static str,
+    reachable_content_reverified: bool,
     file_count: Option<u64>,
     directory_count_including_root: Option<u64>,
     logical_bytes: Option<u64>,
@@ -1034,7 +1035,7 @@ where
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
 
     db.execute_batch("DROP TABLE IF EXISTS temp.pb_files; CREATE TEMP TABLE pb_files(hash BLOB,whole INTEGER,size INTEGER,node BLOB,PRIMARY KEY(hash,whole)) WITHOUT ROWID")?;
-    crate::volume::prepare_append(db)?;
+    crate::volume::discard_unpublished(db)?;
     let mut chunks = ChunkCache::default();
     let parents = store::RegionParents::with_region_budget(resources.cache_bytes);
     let mut loose = LooseParents::new(&source_root, &hash_method);
@@ -1057,6 +1058,7 @@ where
                 source_created: created,
                 snapshot_id: Some(ordinal),
                 status: "resumed",
+                reachable_content_reverified: false,
                 file_count: None,
                 directory_count_including_root: None,
                 logical_bytes: None,
@@ -1138,6 +1140,7 @@ where
             source_created: created,
             snapshot_id: Some(snapshot_id),
             status: "imported",
+            reachable_content_reverified: false,
             file_count: Some(file_count),
             directory_count_including_root: Some(directory_count),
             logical_bytes: Some(logical_bytes),

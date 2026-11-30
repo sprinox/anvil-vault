@@ -90,26 +90,6 @@ fn record(file: &mut File, available: u64) -> Result<Record> {
     })
 }
 
-pub fn prepare_append(db: &Connection) -> Result<()> {
-    let last: Option<(i64, u64)> = db
-        .prepare_cached("SELECT id,bytes FROM packs ORDER BY id DESC LIMIT 1")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    if let Some((pack, length)) = last {
-        let path = pack_path(root(db)?, pack);
-        let size = fs::metadata(&path)?.len();
-        ensure!(size >= length, "short published pack {pack}");
-        if size > length {
-            // Truncation is destructive. Confirm the committed boundary independently.
-            check_catalog(db)?;
-            let file = OpenOptions::new().write(true).open(path)?;
-            file.set_len(length)?;
-            file.sync_all()?;
-        }
-    }
-    Ok(())
-}
-
 fn place(
     db: &Connection,
     id: i64,
@@ -142,9 +122,16 @@ fn place(
             [],
             |r| r.get(0),
         )?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         let file = loop {
             pack = pack.checked_add(1).context("pack number exhausted")?;
-            match File::create_new(pack_path(root(db)?, pack)) {
+            match opts.open(pack_path(root(db)?, pack)) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -447,6 +434,10 @@ pub(crate) fn commit_checked(
 // Only discard bytes outside the committed inventory. The caller owns vault.lock
 // exclusively. Verify every required prefix exists before removing anything.
 fn clean_unpublished(repo: &Path, cat: &Catalog) -> Result<()> {
+    ensure!(
+        crate::backup::metadata(&repo.join("packs"))?.is_dir(),
+        "invalid pack directory"
+    );
     let live: std::collections::BTreeMap<_, _> = cat.packs.iter().copied().collect();
     for (&id, &length) in &live {
         let meta = crate::backup::metadata(&pack_path(repo, id))?;
@@ -580,19 +571,48 @@ pub fn space(db: &Connection) -> Result<String> {
     ))
 }
 
+// 巡检与无索引重建必须用同一个物理帧读取器，不能跳过已删除对象的帧。
+fn visit_pack(
+    repo: &Path,
+    pack: i64,
+    limit: u64,
+    mut visit: impl FnMut(u64, Record) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        pack > 0 && (1..=LIMIT).contains(&limit),
+        "invalid pack descriptor"
+    );
+    let mut file =
+        File::open(pack_path(repo, pack)).with_context(|| format!("open pack {pack}"))?;
+    let mut pos = 0;
+    while pos < limit {
+        let r =
+            record(&mut file, limit - pos).with_context(|| format!("pack {pack} offset {pos}"))?;
+        let next = pos + (HEADER + r.frame.bytes.len()) as u64;
+        visit(pos, r)?;
+        pos = next;
+    }
+    Ok(())
+}
+pub fn scrub(db: &Connection) -> Result<String> {
+    let repo = root(db)?;
+    let cat = Catalog::load(repo)?;
+    let mut frames = 0u64;
+    for &(id, length) in &cat.packs {
+        visit_pack(repo, id, length, |_, _| {
+            frames += 1;
+            Ok(())
+        })?;
+    }
+    Ok(format!(
+        "packs={} physical_frames={frames}",
+        cat.packs.len()
+    ))
+}
 fn scan_packs(tx: &Connection, repo: &Path, cat: &Catalog) -> Result<()> {
     for &(pack, limit) in &cat.packs {
-        ensure!(
-            pack > 0 && (1..=LIMIT).contains(&limit),
-            "invalid pack descriptor"
-        );
         tx.execute("INSERT INTO packs VALUES(?,?)", params![pack, limit])?;
-        let mut file =
-            File::open(pack_path(repo, pack)).with_context(|| format!("open pack {pack}"))?;
-        let mut pos = 0;
-        while pos < limit {
-            let r = record(&mut file, limit - pos)
-                .with_context(|| format!("pack {pack} offset {pos}"))?;
+        visit_pack(repo, pack, limit, |pos, r| {
             // A deleted key may have been written again before an interrupted GC.
             let previous = tx
                 .prepare_cached("SELECT id FROM objects WHERE key=?")?
@@ -606,8 +626,8 @@ fn scan_packs(tx: &Connection, repo: &Path, cat: &Catalog) -> Result<()> {
                     .execute(params![r.id, r.key, r.kind])?;
                 index_frame(tx, r.id, r.key, r.size, &r.frame, pack, pos)?;
             }
-            pos += (HEADER + r.frame.bytes.len()) as u64;
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -739,6 +759,42 @@ pub(crate) fn replace_for_test(db: &Connection, key: Key, size: usize, f: &Frame
 mod tests {
     use super::*;
     use crate::{backup, codec::Options, maintenance, restore};
+    #[test]
+    fn retry_reclaims_only_unpublished_packs_and_tails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        let world = tmp.path().join("world");
+        fs::create_dir(&world)?;
+        fs::write(world.join("save"), b"published")?;
+        store::init(&repo)?;
+        let mut db = store::open(&repo)?;
+        let first = pack_path(&repo, 1);
+        fs::write(&first, b"failed first import")?;
+        backup::run(&mut db, &repo, &world, Options::default())?;
+        let original = fs::read(&first)?;
+        let other = pack_path(&repo, 2);
+        for n in 2..=4 {
+            let tx = db.transaction()?;
+            let f = Frame::encode(b"orphan", false, Options::default())?;
+            // 强制走与满卷相同的新卷分配分支，然后让 SQLite 回滚。
+            place(&tx, 100, [1; 32], tree::DATA, 6, &f, None)?;
+            place(&tx, 101, [2; 32], tree::DATA, 6, &f, Some(1))?;
+            tx.rollback()?;
+            assert!(other.exists());
+            assert_eq!(backup::run(&mut db, &repo, &world, Options::default())?, n);
+            assert!(!other.exists());
+            assert_eq!(fs::read(&first)?, original);
+        }
+        let out = tmp.path().join("out");
+        restore::run(&mut db, &repo, 1, &out)?;
+        assert_eq!(fs::read(out.join("save"))?, b"published");
+        fs::write(&other, b"do not remove")?;
+        db.execute("UPDATE packs SET bytes=bytes-1", [])?;
+        assert!(discard_unpublished(&db).is_err());
+        assert_eq!(fs::read(&other)?, b"do not remove");
+        assert_eq!(fs::read(&first)?, original);
+        Ok(())
+    }
     #[test]
     fn crash_child() -> Result<()> {
         let Some(path) = std::env::var_os("ANVIL_VOLUME_TEST_REPO") else {

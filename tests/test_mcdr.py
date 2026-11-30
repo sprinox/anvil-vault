@@ -155,19 +155,20 @@ class LifecycleTests(unittest.TestCase):
 
     def test_latest_page_skips_protection_and_holes(self):
         peer = Peer(self.cfg)
-        rows = [Snapshot(2 * i, 100, 'manual', '') for i in range(1, 22)]
-        rows.append(Snapshot(50, 100, 'rollback-protection', ''))
-        peer.snapshots = lambda: iter(rows)
-        peer.snapshot = lambda sid: next(s for s in rows if s.id == sid)
-        self.assertEqual(peer.latest().id, 42)
-        self.assertEqual(peer.page(3, False), ([rows[0]], 21))
+        peer.message = Mock(return_value=('done', '21\n2\t100\tmanual\t'))
+        self.assertEqual(peer.page(3, False), ([Snapshot(2, 100, 'manual', '')], 21))
+        peer.message.assert_called_once_with('3', 'page', 'world-page', peer.instance, '3', 'normal')
+        peer.message.return_value = ('done', '1\n50\t100\trollback-protection\t')
         self.assertEqual(peer.page(1, True)[0][0].id, 50)
+        with self.assertRaises(ValueError):
+            peer.latest()
 
     def test_time_order_and_import_guard(self):
         peer = Peer(self.cfg)
         rows = [Snapshot(1, 500, 'imported', 'newer'), Snapshot(2, 100, 'manual', 'older')]
-        peer.snapshots = lambda: iter(rows)
+        peer.message = Mock(return_value=('done', '2\n1\t500\timported\t6e65776572\n2\t100\tmanual\t6f6c646572'))
         self.assertEqual(peer.latest(), rows[0])
+        peer.message.assert_called_once()
         self.assertEqual(peer.page(1, False)[0], rows)
         self.rt.peer.latest.return_value = rows[0]
         with self.assertRaisesRegex(RuntimeError, 'allow_imported_rollback'):

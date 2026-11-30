@@ -46,6 +46,36 @@ pub fn page(
     }
     Ok(false)
 }
+/// 一次只返回十条。总数与结果来自同一个读事务；保留 ID 游标接口供流式遍历。
+pub fn timeline(db: &mut Connection, page: i64, all: bool) -> Result<String> {
+    let offset = page
+        .checked_sub(1)
+        .filter(|n| *n >= 0)
+        .and_then(|n| n.checked_mul(10))
+        .context("invalid snapshot page")?;
+    let filter = if all {
+        ""
+    } else {
+        " WHERE kind <> 'rollback-protection'"
+    };
+    let tx = db.transaction()?;
+    let total: i64 = tx.query_one(
+        &format!("SELECT count(*) FROM snapshots{filter}"),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut result = total.to_string();
+    if offset < total {
+        let mut st = tx.prepare(&format!("SELECT id,created,root,seal,kind,note,metadata_seal FROM snapshots{filter} ORDER BY created DESC,id DESC LIMIT 10 OFFSET ?"))?;
+        let mut rows = st.query([offset])?;
+        while let Some(r) = rows.next()? {
+            result.push('\n');
+            result.push_str(&store::checked_snapshot(r)?.record());
+        }
+    }
+    tx.commit()?;
+    Ok(result)
+}
 pub fn delete(db: &mut Connection, lo: i64, hi: i64) -> Result<usize> {
     delete_request(db, lo, hi, None)
 }

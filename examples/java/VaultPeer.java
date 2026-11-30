@@ -296,6 +296,7 @@ public final class VaultPeer {
         message(job, operation, "world-wait", instance, job, "0");
         if (!message(job, operation, "world-release", instance, job)[4].equals("released")) throw new IOException("missing release acknowledgment");
     }
+    public AdminStatus scrubPublishedPacks(String job) throws Exception { return submitMaintenance(job, "scrub"); }
     public AdminStatus verifyDatabase(String job) throws Exception { return submitMaintenance(job, "verify"); }
     public AdminStatus deleteSnapshot(String job, long snapshotId) throws Exception {
         return submitMaintenance(job, "delete", Long.toString(snapshotId));

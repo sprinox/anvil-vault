@@ -20,6 +20,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.13"
 tempfile = "3"
 socket2 = "0.6"
+cap-std = "4"
+cap-fs-ext = "4"
 
 [profile.release]
 lto = "thin"

@@ -467,7 +467,7 @@ fn strict_checks_decoded_bytes_even_when_the_frame_seal_matches() -> Result<()> 
     let mut dir = tree::Builder::new(tree::DIR, cfg);
     dir.push(&tx, Some("data"), key)?;
     store::publish(&tx, dir.finish(&tx)?)?;
-    tx.commit()?;
+    crate::volume::commit(tx)?;
     store::stored(&db, &key)?;
     let error = backup::run(&mut db, &repo, &world, cfg).unwrap_err();
     assert!(format!("{error:#}").contains("object checksum mismatch"));
@@ -564,5 +564,45 @@ fn overdeep_root_fails_verify_and_rebuild_without_replacing_index() -> anyhow::R
     assert!(restore::run(&mut db, &repo, 2, &out).is_err() && !out.exists());
     maintenance::delete(&mut db, 2, 2)?;
     assert_eq!(maintenance::verify(&mut db)?.0, 1);
+    Ok(())
+}
+
+#[test]
+fn native_time_pages_share_latest_order_and_hide_protection() -> Result<()> {
+    use store::{SnapshotKind::*, SnapshotMetadata};
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let tx = db.transaction()?;
+    let root = store::put_page(&tx, tree::DIR, &[], Options::default())?;
+    for i in 1..=15 {
+        let (created, kind) = match i {
+            1 => (111, Imported),
+            15 => (200, RollbackProtection),
+            3 => (50, Automatic),
+            _ => (100, Manual),
+        };
+        store::publish_at_with_metadata(&tx, root, created, &SnapshotMetadata::new(kind, "备注")?)?;
+    }
+    crate::volume::commit(tx)?;
+    maintenance::delete(&mut db, 5, 5)?;
+    let mut page = |n, all| -> Result<(i64, Vec<i64>)> {
+        let text = maintenance::timeline(&mut db, n, all)?;
+        let mut it = text.lines();
+        let total = it.next().unwrap().parse()?;
+        let ids = it
+            .map(|line| line.split('\t').next().unwrap().parse())
+            .collect::<Result<_, _>>()?;
+        Ok((total, ids))
+    };
+    assert_eq!(
+        page(1, false)?,
+        (13, vec![1, 14, 13, 12, 11, 10, 9, 8, 7, 6])
+    );
+    assert_eq!(page(2, false)?, (13, vec![4, 2, 3]));
+    assert_eq!(page(3, false)?, (13, vec![]));
+    assert_eq!(page(1, true)?.1[0], 15);
+    assert!(page(i64::MAX, false).is_err());
     Ok(())
 }

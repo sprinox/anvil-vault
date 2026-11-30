@@ -1,4 +1,4 @@
-//! 单文件的“版本”只用于本次在线读取/发布前的比较，不写进仓库格式。
+//! 以打开的句柄获取本次捕获的版本标记；不写进仓库格式。
 use anyhow::{Result, ensure};
 use std::{fs::File, path::Path};
 
@@ -29,8 +29,11 @@ impl Version {
 mod platform {
     use super::*;
     use std::{fs, os::unix::fs::MetadataExt};
-    fn version(m: fs::Metadata) -> Result<Version> {
-        ensure!(m.is_file(), "not a regular file");
+    fn version(m: fs::Metadata, dir: bool) -> Result<Version> {
+        ensure!(
+            if dir { m.is_dir() } else { m.is_file() },
+            "unexpected source type"
+        );
         Ok(Version {
             identity: [m.dev().to_le_bytes(), m.ino().to_le_bytes()].concat(),
             size: m.len(),
@@ -38,11 +41,11 @@ mod platform {
             changed: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
         })
     }
-    pub fn handle(f: &File) -> Result<Version> {
-        version(f.metadata()?)
+    pub fn entry(f: &File, dir: bool) -> Result<Version> {
+        version(f.metadata()?, dir)
     }
     pub fn named(p: &Path) -> Result<Version> {
-        version(fs::symlink_metadata(p)?)
+        version(fs::symlink_metadata(p)?, false)
     }
     pub fn open(p: &Path, _independent: bool) -> Result<(File, bool)> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -72,7 +75,7 @@ mod platform {
     };
     use windows_sys::Win32::{Foundation::ERROR_SHARING_VIOLATION, Storage::FileSystem::*};
 
-    pub fn handle(f: &File) -> Result<Version> {
+    pub fn entry(f: &File, dir: bool) -> Result<Version> {
         let mut basic = FILE_BASIC_INFO::default();
         let mut id = FILE_ID_INFO::default();
         // 两个结构体均由系统填充；句柄和缓冲区在同步调用期间有效。
@@ -92,9 +95,9 @@ mod platform {
         }
         let m = f.metadata()?;
         ensure!(
-            basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) == 0
-                && m.is_file(),
-            "not a regular file"
+            basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && if dir { m.is_dir() } else { m.is_file() },
+            "unexpected source type or reparse point"
         );
         Ok(Version {
             identity: [
@@ -133,4 +136,7 @@ mod platform {
         }
     }
 }
-pub(super) use platform::{handle, named, open};
+pub(super) use platform::{entry, named, open};
+pub(super) fn handle(f: &File) -> Result<Version> {
+    entry(f, false)
+}

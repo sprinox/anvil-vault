@@ -56,9 +56,20 @@ fn delete_leaves_a_mixed_pack_unchanged_until_compact() -> Result<()> {
     }
     let pack = fs::read_dir(repo.join("packs"))?.next().unwrap()?.path();
     let before = fs::read(&pack)?;
+    let db = rusqlite::Connection::open(repo.join("vault.db"))?;
+    let dead: usize = db.query_row("SELECT pos+70 FROM frames JOIN objects USING(id) WHERE kind=0 AND size=1 ORDER BY id LIMIT 1", [], |r| r.get(0))?;
+    drop(db);
     run("delete", &[Path::new("1")])?;
     assert_eq!(before, fs::read(&pack)?);
     assert!(run("space", &[])?.starts_with("mixed_packs=1 "));
+    run("scrub", &[])?;
+    let mut damaged = before.clone();
+    damaged[dead] ^= 1;
+    fs::write(&pack, damaged)?;
+    run("verify", &[])?; // 活对象未受影响。
+    assert!(!cli(&["scrub"], &repo, &[])?.status.success());
+    assert!(!cli(&["rebuild-index"], &repo, &[])?.status.success());
+    fs::write(&pack, &before)?;
     run("rebuild-index", &[])?;
     run("compact", &[])?;
     assert!(!pack.exists());
@@ -169,5 +180,42 @@ fn retired_service_state_is_not_read_or_taken_over() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn new_repo_and_packs_are_private_under_permissive_umask() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir()?;
+    let repo = t.path().join("repo");
+    let world = t.path().join("world");
+    fs::create_dir(&world)?;
+    fs::write(world.join("data"), b"secret")?;
+    for cmd in [
+        vec!["init".as_ref(), repo.as_path()],
+        vec!["backup".as_ref(), &repo, &world],
+    ] {
+        let status = Command::new("sh")
+            .args(["-c", "umask 0022; exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_anvil-vault"))
+            .args(cmd)
+            .status()?;
+        assert!(status.success());
+    }
+    let pack = repo.join("packs/0000000000000001.avp");
+    assert_eq!(fs::metadata(&repo)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&pack)?.permissions().mode() & 0o777, 0o600);
+    let out = t.path().join("out");
+    assert!(
+        cli(&["restore"], &repo, &[Path::new("1"), &out])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(out.join("data"))?, b"secret");
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o750))?;
+    let diagnostic = cli(&["space"], &repo, &[])?;
+    assert!(String::from_utf8_lossy(&diagnostic.stderr).contains("0750"));
+    assert_eq!(fs::metadata(&repo)?.permissions().mode() & 0o777, 0o750);
     Ok(())
 }

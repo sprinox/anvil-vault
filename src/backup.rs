@@ -1,4 +1,5 @@
 mod live;
+mod offline;
 pub(crate) use live::LiveIo;
 mod version;
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, Metadata},
     io::{ErrorKind, Read},
     path::Path,
     time::UNIX_EPOCH,
@@ -41,7 +42,7 @@ fn stamp(m: &Metadata) -> Result<i64> {
     };
     Ok(ns.try_into()?)
 }
-fn scan(db: &Connection, root: &Path, live_world: bool) -> Result<u64> {
+fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
     let mut size = 0u64;
     let mut rel = std::path::PathBuf::new();
     let mut dirs: Vec<(i64, fs::ReadDir)> = Vec::new();
@@ -61,7 +62,7 @@ fn scan(db: &Connection, root: &Path, live_world: bool) -> Result<u64> {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
-            if live_world && rel.as_os_str().is_empty() && name == "session.lock" {
+            if rel.as_os_str().is_empty() && name == "session.lock" {
                 continue;
             }
             tree::valid_name(&name)?;
@@ -95,28 +96,6 @@ fn scan(db: &Connection, root: &Path, live_world: bool) -> Result<u64> {
     }
     Ok(size)
 }
-fn file(
-    db: &Connection,
-    mut src: File,
-    path: &Path,
-    rel: &str,
-    size: u64,
-    mtime: i64,
-    cfg: Options,
-) -> Result<Key> {
-    let meta = src.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() == size && stamp(&meta)? == mtime,
-        "source changed"
-    );
-    let key = blocks(db, &mut src, path, rel, size, cfg)?;
-    ensure!(
-        stamp(&src.metadata()?)? == mtime,
-        "source changed during backup"
-    );
-    Ok(key)
-}
-
 pub(crate) fn blocks(
     db: &Connection,
     mut src: impl Read,
@@ -338,38 +317,6 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
     }
 }
 
-fn try_region(
-    db: &Connection,
-    input: (&Path, File),
-    rel: &str,
-    size: u64,
-    mtime: i64,
-    pending: &mut RegionQueue<'_, '_>,
-) -> Result<Key> {
-    let (path, mut src) = input;
-    let meta = src.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() == size && stamp(&meta)? == mtime,
-        "source changed: {}",
-        path.display()
-    );
-    let mut raw = vec![0; size as usize];
-    let timing = crate::metrics::time(&crate::metrics::SOURCE_READ_HASH_US);
-    src.read_exact(&mut raw)?;
-    ensure!(
-        src.read(&mut [0])? == 0 && stamp(&src.metadata()?)? == mtime,
-        "region changed during backup: {}",
-        path.display()
-    );
-    drop(timing);
-    let key = region_bytes(db, raw, path, rel, pending)?;
-    ensure!(
-        stamp(&src.metadata()?)? == mtime,
-        "source changed during backup"
-    );
-    Ok(key)
-}
-
 fn whole_regions_enabled(cfg: Options) -> bool {
     cfg.region_workers > 0 && cfg.mca && cfg.mode != crate::codec::CompressionMode::Store
 }
@@ -420,6 +367,8 @@ pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result
     )
 }
 
+type WarningSink<'a> = dyn Fn(&str) -> Result<()> + 'a;
+
 #[derive(Default)]
 pub struct Tracking<'a> {
     pub io: Option<&'a LiveIo>,
@@ -427,7 +376,7 @@ pub struct Tracking<'a> {
     pub tracker: Option<&'a mut crate::tracking::Tracker>,
     pub request: Option<&'a str>,
     pub live_world: bool,
-    pub on_source_warning: Option<&'a dyn Fn(&str) -> Result<()>>,
+    pub on_source_warning: Option<&'a WarningSink<'a>>,
 }
 
 pub fn tracked(
@@ -476,13 +425,17 @@ fn tracked_inner(
         on_source_warning,
     } = tracking;
     ensure!(metadata(src)?.is_dir(), "source must be a directory");
+    // 固定离线源根，而不是稍后重新解析 canonicalize 得到的字符串。
+    let offline = (!live_world)
+        .then(|| offline::Source::new(src))
+        .transpose()?;
     let src = src.canonicalize()?;
     let repo = repo.canonicalize()?;
     ensure!(
         !repo.starts_with(&src) && !src.starts_with(&repo),
         "source and repository must be disjoint"
     );
-    crate::volume::prepare_append(db)?;
+    crate::volume::discard_unpublished(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
@@ -490,8 +443,16 @@ fn tracked_inner(
     tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB,stable_stats INTEGER DEFAULT 0);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
     let bytes = {
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
-        scan(&tx, &src, live_world)?
+        if let Some(source) = &offline {
+            source.scan(&tx)?
+        } else {
+            scan_live(&tx, &src)?
+        }
     };
+    #[cfg(test)]
+    if let Some(hook) = offline::AFTER_SCAN.take() {
+        hook(&src);
+    }
     let fitted = cfg.fit(bytes);
     let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
     let budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
@@ -513,78 +474,16 @@ fn tracked_inner(
     } else {
         None
     };
-    std::thread::scope(|scope| -> Result<()> {
-        let mut pending = RegionQueue::new(scope, cfg, parents, None);
-        let mut files = tx.prepare("SELECT id,rel,size,mtime FROM scan WHERE dir=0 ORDER BY id")?;
-        let mut rows = files.query([])?;
-        while let Some(r) = rows.next()? {
-            let rel: String = r.get(1)?;
-            let path = src.join(&rel);
-            let (size, mtime) = (r.get(2)?, r.get(3)?);
-            let (key, version, content, stable_stats) = if let Some(online) = &online {
-                let (key, version) = online
-                    .file(&path, &rel, tracker.as_deref_mut(), &mut pending)
-                    .with_context(|| format!("online capture: {rel}"))
-                    .context(LiveCaptureFailure)?;
-                (
-                    key,
-                    Some(version.version),
-                    version.content,
-                    version.stable_stats,
-                )
-            } else {
-                let f = File::open(&path).with_context(|| path.display().to_string())?;
-                crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
-                let key = if region_eligible(&path, size, cfg) {
-                    try_region(&tx, (&path, f), &rel, size, mtime, &mut pending)
-                } else {
-                    file(&tx, f, &path, &rel, size, mtime, pending.block_options())
-                }
-                .with_context(|| path.display().to_string())?;
-                (key, None, None, false)
-            };
-            if pending.len() > 0 && pending.len() >= cfg.region_workers {
-                pending.flush(&tx)?;
-            }
-            tx.prepare_cached(
-                "UPDATE scan SET node=?,version=?,content=?,stable_stats=? WHERE id=?",
-            )?
-            .execute(params![
-                key,
-                version,
-                content,
-                stable_stats,
-                r.get::<_, i64>(0)?
-            ])?;
-        }
-        pending.flush(&tx)
-    })?;
-    {
-        let mut dirs = tx.prepare("SELECT id,rel,mtime FROM scan WHERE dir=1 ORDER BY id DESC")?;
-        let mut rows = dirs.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let path = src.join(r.get::<_, String>(1)?);
-            if online.is_none() {
-                let m = metadata(&path)?;
-                ensure!(
-                    m.is_dir() && stamp(&m)? == r.get::<_, i64>(2)?,
-                    "directory changed: {}",
-                    path.display()
-                );
-            }
-            let mut tree = Builder::new(DIR, cfg);
-            let mut child =
-                tx.prepare_cached("SELECT name,node FROM scan WHERE parent=? ORDER BY name")?;
-            let mut entries = child.query([id])?;
-            while let Some(e) = entries.next()? {
-                tree.push(&tx, Some(e.get_ref(0)?.as_str()?), e.get(1)?)?;
-            }
-            let key = tree.finish(&tx)?;
-            tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
-                .execute(params![key, id])?;
-        }
-    }
+    write_files(
+        &tx,
+        &src,
+        cfg,
+        parents,
+        online.as_ref(),
+        offline.as_ref(),
+        &mut tracker,
+    )?;
+    build_directories(&tx, cfg)?;
     let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
     if cfg.strict {
         crate::maintenance::strict_root(&tx, root, (bytes / 8).min(64 << 20) as usize)?;
@@ -601,6 +500,9 @@ fn tracked_inner(
     let policy = online.map(|r| r.policy);
     crate::volume::commit_checked(tx, |tx| {
         let check = crate::metrics::time(&crate::metrics::SOURCE_RECHECK_US);
+        if let Some(source) = &offline {
+            source.validate(tx)?;
+        }
         if let Some(t) = tracker.as_deref_mut() {
             t.validate(&src).context(LiveCaptureFailure)?;
         }
@@ -621,6 +523,77 @@ fn tracked_inner(
         t.committed(id, root);
     }
     Ok(id)
+}
+fn write_files(
+    tx: &Connection,
+    src: &Path,
+    cfg: Options,
+    parents: Option<&store::RegionParents>,
+    online: Option<&live::Reader<'_>>,
+    offline: Option<&offline::Source>,
+    tracker: &mut Option<&mut crate::tracking::Tracker>,
+) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let mut pending = RegionQueue::new(scope, cfg, parents, None);
+        let mut files =
+            tx.prepare("SELECT id,rel,size,version FROM scan WHERE dir=0 ORDER BY id")?;
+        let mut rows = files.query([])?;
+        while let Some(r) = rows.next()? {
+            let rel: String = r.get(1)?;
+            let path = src.join(&rel);
+            let (key, version, content, stable_stats) = if let Some(online) = online {
+                let (key, version) = online
+                    .file(&path, &rel, tracker.as_deref_mut(), &mut pending)
+                    .with_context(|| format!("online capture: {rel}"))
+                    .context(LiveCaptureFailure)?;
+                (
+                    key,
+                    Some(version.version),
+                    version.content,
+                    version.stable_stats,
+                )
+            } else {
+                let token = r.get::<_, Vec<u8>>(3)?;
+                let source = offline.context("missing offline source")?;
+                let key = source
+                    .encode(tx, &rel, r.get(2)?, &token, &mut pending)
+                    .with_context(|| format!("offline capture: {rel}"))?;
+                (key, Some(token), None, false)
+            };
+            if pending.len() > 0 && pending.len() >= cfg.region_workers {
+                pending.flush(tx)?;
+            }
+            tx.prepare_cached(
+                "UPDATE scan SET node=?,version=?,content=?,stable_stats=? WHERE id=?",
+            )?
+            .execute(params![
+                key,
+                version,
+                content,
+                stable_stats,
+                r.get::<_, i64>(0)?
+            ])?;
+        }
+        pending.flush(tx)
+    })
+}
+fn build_directories(tx: &Connection, cfg: Options) -> Result<()> {
+    let mut dirs = tx.prepare("SELECT id FROM scan WHERE dir=1 ORDER BY id DESC")?;
+    let mut rows = dirs.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let mut tree = Builder::new(DIR, cfg);
+        let mut child =
+            tx.prepare_cached("SELECT name,node FROM scan WHERE parent=? ORDER BY name")?;
+        let mut entries = child.query([id])?;
+        while let Some(e) = entries.next()? {
+            tree.push(tx, Some(e.get_ref(0)?.as_str()?), e.get(1)?)?;
+        }
+        let key = tree.finish(tx)?;
+        tx.prepare_cached("UPDATE scan SET node=? WHERE id=?")?
+            .execute(params![key, id])?;
+    }
+    Ok(())
 }
 pub fn absent(p: &Path) -> Result<()> {
     match fs::symlink_metadata(p) {

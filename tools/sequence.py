@@ -1,4 +1,6 @@
 """Run production CLI, restore each revision, compare SHA-256 and existing Prime measurements."""
+from repo_measure import repository_sizes
+
 import argparse
 import csv
 import hashlib
@@ -56,7 +58,7 @@ def main():
                 if inventory(source) != inventory(dest):
                     raise RuntimeError(f"mismatch in snapshot {name}")
         row = dict(snapshot=name, backup_s=backup_time, restore_s=restore_time,
-                   repo_bytes=sum(p.stat().st_size for p in repo.iterdir() if p.is_file()),
+                   **repository_sizes(repo),
                    prime_bytes=int(entry["repo_bytes"]), sha256_verified=restore_time is not None)
         rows.append(row)
         print(json.dumps(row), flush=True)

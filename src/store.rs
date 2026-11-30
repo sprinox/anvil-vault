@@ -31,9 +31,16 @@ const MAX_PARENT_BYTES: usize = 32 << 20;
 const SCHEMA: &str = include_str!("schema.sql");
 
 pub fn init(path: &Path) -> Result<()> {
-    fs::create_dir(path).context("init requires a new repository directory")?;
+    let dir = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700); // 在创建时限制权限，不留事后 chmod 的窗口。
+    }
+    dir.create(path)
+        .context("init requires a new repository directory")?;
     fs::write(path.join("vault.conf"), DEFAULT_CONFIG)?;
-    fs::create_dir(path.join("packs"))?;
+    dir.create(path.join("packs"))?;
     let mut db = Connection::open(path.join(DB))?;
     initialize_index(&mut db)?;
     let tx = db.transaction()?;
@@ -52,6 +59,34 @@ pub(crate) fn initialize_index(db: &mut Connection) -> Result<()> {
 fn settings(db: &Connection) -> Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-4096; PRAGMA temp.cache_size=-1024; PRAGMA mmap_size=0; PRAGMA cell_size_check=ON;")?;
+    Ok(())
+}
+/// 仅作诊断。共享仓库可能有管理员配置的 ACL，绝不自动 chmod 既有文件。
+#[cfg(unix)]
+pub fn warn_permissions(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| -> std::io::Result<u32> {
+        Ok(fs::symlink_metadata(p)?.permissions().mode() & 0o777)
+    };
+    let root_mode = mode(root)?;
+    if root_mode & 0o077 != 0 {
+        eprintln!(
+            "warning: repository {} mode {root_mode:04o} grants group/other access; check ancestor permissions and ACLs; no permissions changed",
+            root.display()
+        );
+    }
+    let mut public = 0;
+    for entry in fs::read_dir(root.join("packs"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "avp") && mode(&path)? & 0o077 != 0 {
+            public += 1;
+        }
+    }
+    if public != 0 {
+        eprintln!(
+            "warning: {public} pack(s) have group/other permission bits; effective access also depends on repository and parent directories"
+        );
+    }
     Ok(())
 }
 pub fn open(root: &Path) -> Result<Connection> {

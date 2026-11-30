@@ -79,7 +79,7 @@ if (!audit.state().equals("done")) throw new java.io.IOException(audit.result())
 | --- | --- |
 | `backup`、`rollback`、`step` | 协调保存、停服和恢复。需要依赖时，向 `backup` 或 `rollback` 的重载传入前置请求 ID。 |
 | `listSnapshots`、`getSnapshot` | 立即读取已提交元数据。遇到独占作业返回 busy，可重试。同一页按 ID 递增，翻页期间新增或删除版本会影响后续页。 |
-| `verifyDatabase`、`restoreSnapshot`、`deleteSnapshot`、`compactRepository`、`rebuildIndex` | 返回持久任务状态和请求号。`restoreSnapshot` 导出到新目录，切换正在使用的世界请调用 `rollback`。 |
+| `verifyDatabase`、`scrubPublishedPacks`、`restoreSnapshot`、`deleteSnapshot`、`compactRepository`、`rebuildIndex` | 返回持久任务状态和请求号。`restoreSnapshot` 导出到新目录，切换正在使用的世界请调用 `rollback`。 |
 | `submitMaintenance`、`submitAfter`、`stepMaintenance` | 提交维护命令或带前置条件的任务，并按 ID 等待结果。支持 `delete-range`、`watch`、`stop` 等原有操作。管理器重启后可以用原请求号查询。 |
 | `health`、`jobs`、`cancel` | 检查服务和回滚栅栏、列出最近 128 个请求、取消队列中的任务。终态和执行中的任务遵循原有取消规则。 |
 | `activeWorldJob`、`inspectWorldJob`、`releaseHandledWorldJob`、`resolveRollback` | 用于管理器重启后的人工接管。只有运维确认实际世界状态后才释放任务或解除栅栏。 |
@@ -91,6 +91,7 @@ if (!audit.state().equals("done")) throw new java.io.IOException(audit.result())
 ```text
 world-submit INSTANCE JOB saved BACKUP_MODE [automatic|manual NOTE_HEX] [--after JOB_ID]
 world-list INSTANCE CURSOR LIMIT
+world-page INSTANCE PAGE normal|all
 world-snapshot INSTANCE SNAPSHOT_ID
 world-admin-submit INSTANCE JOB OP [ARG ...] [--after JOB_ID]
 world-admin-wait INSTANCE JOB MS
@@ -98,6 +99,8 @@ admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
 ```
 
 - `NOTE_HEX` 为原始 UTF-8 的十六进制，空备注可写 `-`。省略类型和备注即 `manual` 和空串。带元数据的世界回执在操作字段中回显 `模式 类型 小写十六进制备注`，默认手动空备注仍仅回显模式。原 ID 重发必须匹配规范化后的类型、备注和依赖。
+- `world-page INSTANCE PAGE normal|all`：从第 1 页起，每页 10 条，按 `(created DESC, id DESC)` 排列。`normal` 隐藏回滚保护备份；`all` 包含它。回执 ID 是页码，操作为 `page`、状态为 `done`；解转义后首行是过滤后的总数，余下各行与 `world-snapshot` 的四列格式一致。越过末页只返回总数。单次请求内总数与记录一致，跨页调用不冻结历史。MCDR 默认回滚与列表共用第一条普通记录，仍按配置限制导入备份的回滚。`world-list` 的原有 ID 游标遍历语义不变。
+- 后台维护操作 `scrub` / Java `scrubPublishedPacks(job)` 只巡检已发布物理帧，返回 `packs=N physical_frames=M`；与 `verify` 独立。
 - `world-list` 从游标 `0` 开始，取 `id > CURSOR` 的 1 到 256 条。AVP2 回执的 ID 是请求游标，操作为 `list`，成功状态为 `done`。解开 AVP2 转义后，结果首行为下页游标，`-` 表示末页。随后每行四列，用 TAB 分隔 `id / created / kind / note_hex`，备注为空时保留末尾空列。空页只有 `-`。`world-snapshot` 使用同样的四列单行记录，回执 ID 是快照号，操作为 `snapshot`。不存在的 ID、非法参数和仓库忙均以非零退出码返回。
 - `world-admin-submit` 和 `world-admin-wait` 返回 AVP2 六列，操作字段为规范化维护命令（如 `delete 17`）。`done` 表示维护成功，失败原因在结果字段。管理回执仅用于该维护任务。`admin INSTANCE ...` 先核对实例，再返回原有 AV1 控制响应。
 - 离线 CLI 也支持 `backup REPO SOURCE --type manual --note "升级前"` 和 `snapshot-info REPO ID`。原有 `list REPO` 和队列 `list` 继续返回两列编号和时间。

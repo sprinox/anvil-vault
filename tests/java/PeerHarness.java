@@ -80,6 +80,9 @@ public final class PeerHarness implements VaultPeer.World {
                         audit = peer.stepMaintenance(audit.id(), 30000);
                         if (!audit.state().equals("done") || !audit.result().matches("snapshots=[0-9]+ objects=[0-9]+")) throw new AssertionError(audit);
                         if (!peer.stepMaintenance(followUp.id(), 30000).state().equals("done") || peer.jobs().isEmpty()) throw new AssertionError();
+                        var scrub = peer.scrubPublishedPacks("java-scrub");
+                        scrub = peer.stepMaintenance(scrub.id(), 30000);
+                        if (!scrub.state().equals("done") || !scrub.result().matches("packs=[1-9][0-9]* physical_frames=[1-9][0-9]*")) throw new AssertionError(scrub);
                         System.out.println("metadata-ok");
                         continue;
                     }
