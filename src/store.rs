@@ -11,7 +11,21 @@ const APP_ID: i32 = 0x41564c54;
 // v3 分卷，原生快照目录第 1 版；旧测试索引须在 SQLite 打开之前拒绝。
 const FORMAT_VERSION: i32 = 301;
 const DB: &str = "vault.db";
-pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
+pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3
+compression=zstd
+# Encoder tuning (block and whole MCA region respectively)
+# zstd_level=16
+# zstd_region_level=16
+# lzma2_preset=5
+# lzma2_region_preset=5
+preprocess=exact-zlib
+workers=auto
+# Optional backup budgets in MiB
+# memory_mib=4096
+# mca_cache_mib=512
+# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md
+# unix_tracking=full
+";
 pub const MAX_REGION_DELTAS: usize = 12;
 const MAX_PARENT_BYTES: usize = 32 << 20;
 const SCHEMA: &str = include_str!("schema.sql");

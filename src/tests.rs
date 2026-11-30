@@ -72,6 +72,64 @@ fn codecs_and_sector_residue() -> Result<()> {
     Ok(())
 }
 #[test]
+fn encoder_knobs_validate_and_frames_decode_without_settings() -> Result<()> {
+    for (name, lo, hi) in [
+        ("zstd_level", 1, 19),
+        ("zstd_region_level", 1, 19),
+        ("lzma2_preset", 0, 9),
+        ("lzma2_region_preset", 0, 9),
+    ] {
+        for n in [lo, hi] {
+            let cfg = Options::parse(&format!("{name}={n}"))?;
+            let value = match name {
+                "zstd_level" => cfg.zstd_level,
+                "zstd_region_level" => cfg.zstd_region_level,
+                "lzma2_preset" => cfg.lzma2_preset as i32,
+                "lzma2_region_preset" => cfg.lzma2_region_preset as i32,
+                _ => unreachable!(),
+            };
+            assert_eq!(value, n);
+        }
+        for n in [(lo - 1).to_string(), (hi + 1).to_string(), "fast".into()] {
+            assert!(
+                Options::parse(&format!("{name}={n}")).is_err(),
+                "{name}={n}"
+            );
+        }
+    }
+    let d = Options::parse("")?;
+    assert_eq!(
+        (
+            d.zstd_level,
+            d.zstd_region_level,
+            d.lzma2_preset,
+            d.lzma2_region_preset
+        ),
+        (16, 16, 5, 5)
+    );
+    let a = sample_region(0)?;
+    let b = sample_region(1)?;
+    for mode in ["lzma2", "zstd"] {
+        for limits in [
+            "zstd_level=1\nzstd_region_level=1\nlzma2_preset=0\nlzma2_region_preset=0",
+            "zstd_level=19\nzstd_region_level=19\nlzma2_preset=9\nlzma2_region_preset=9",
+        ] {
+            let cfg = Options::parse(&format!("compression={mode}\n{limits}"))?;
+            let block = Frame::encode(&a, false, cfg)?;
+            assert_eq!(block.decode(a.len())?, a);
+            let full = Frame::region(&a, cfg, None)?;
+            assert_eq!(full.decode(a.len())?, a);
+            let delta = Frame::region(&b, cfg, Some(([1; 32], &a)))?;
+            assert!(delta.base()?.is_some());
+            assert_eq!(delta.apply_delta(&a, b.len())?, b);
+            let patch = Frame::encode_with_base(&b, true, cfg, Some(([1; 32], a.clone())))?;
+            assert_eq!(patch.tag, 8);
+            assert_eq!(patch.apply_delta(&a, b.len())?, b);
+        }
+    }
+    Ok(())
+}
+#[test]
 fn pages_dedup_delete_and_corruption() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let src = tmp.path().join("world");
@@ -245,6 +303,9 @@ fn region_chains_roll_over_and_survive_gc() -> Result<()> {
         let mut cfg = Options::default();
         if rev % 2 == 1 {
             cfg.mode = CompressionMode::Lzma2;
+            cfg.lzma2_region_preset = u32::from(rev % 10);
+        } else {
+            cfg.zstd_region_level = i32::from(rev % 19) + 1;
         }
         let base = previous
             .map(|k| -> Result<_> {

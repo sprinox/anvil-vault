@@ -308,6 +308,9 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             repo = root / "vault"
             exe = Path(os.environ["ANVIL_VAULT_EXE"]).resolve()
             subprocess.run([exe, "init", repo], check=True, capture_output=True, text=True)
+            tuning = dict(zstd_level=3, zstd_region_level=7, lzma2_preset=2, lzma2_region_preset=4)
+            with (repo / "vault.conf").open("a", encoding="utf8") as f:
+                f.writelines(f"{k}={v}\n" for k, v in tuning.items())
             original = db.read_bytes()
             command_prefix, vault_args = importer_command(root, exe)
             command = [
@@ -357,6 +360,7 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             profile = report["snapshots"][0]["encoding_profile"]
             self.assertGreaterEqual(profile["available_cores"], 1)
             self.assertLessEqual(profile["block_workers"], profile["available_cores"])
+            self.assertEqual({key: profile[key] for key in tuning}, tuning)
             self.assertEqual(profile["pack_file_opens"], 1)
             self.assertGreater(profile["commit_us"], 0)
             for field in ("pb_fileset_us", "pb_input_us", "region_wait_us", "pack_write_us"):

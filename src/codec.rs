@@ -21,6 +21,10 @@ pub enum CompressionMode {
 pub struct Options {
     pub unix_tracking: UnixTracking,
     pub mode: CompressionMode,
+    pub zstd_level: i32,
+    pub zstd_region_level: i32,
+    pub lzma2_preset: u32,
+    pub lzma2_region_preset: u32,
     pub mca: bool,
     pub workers: usize,
     pub region_workers: usize,
@@ -41,6 +45,10 @@ impl Default for Options {
         Self {
             unix_tracking: UnixTracking::Full,
             mode: CompressionMode::Zstd,
+            zstd_level: 16,
+            zstd_region_level: 16,
+            lzma2_preset: 5,
+            lzma2_region_preset: 5,
             mca: true,
             workers: 4,
             region_workers: 0,
@@ -60,13 +68,18 @@ impl Options {
             .filter(|l| !l.is_empty())
         {
             let (k, v) = line.split_once('=').context("expected key=value")?;
-            match (k.trim(), v.trim()) {
+            let k = k.trim();
+            match (k, v.trim()) {
                 ("unix_tracking", "full") => cfg.unix_tracking = UnixTracking::Full,
                 ("unix_tracking", "mtime") => cfg.unix_tracking = UnixTracking::Mtime,
                 ("unix_tracking", "watch") => cfg.unix_tracking = UnixTracking::Watch,
                 ("compression", "zstd") => cfg.mode = CompressionMode::Zstd,
                 ("compression", "lzma2") => cfg.mode = CompressionMode::Lzma2,
                 ("compression", "store") => cfg.mode = CompressionMode::Store,
+                ("zstd_level", n) => cfg.zstd_level = level(k, n, 1, 19)?,
+                ("zstd_region_level", n) => cfg.zstd_region_level = level(k, n, 1, 19)?,
+                ("lzma2_preset", n) => cfg.lzma2_preset = level(k, n, 0, 9)? as u32,
+                ("lzma2_region_preset", n) => cfg.lzma2_region_preset = level(k, n, 0, 9)? as u32,
                 ("preprocess", "exact-zlib") => cfg.mca = true,
                 ("preprocess", "off") => cfg.mca = false,
                 ("workers", "auto") => {
@@ -88,6 +101,25 @@ impl Options {
         }
         Ok(cfg)
     }
+    // 高等级 Zstd 会扩大匹配表；即使选 LZMA2，XOR 补丁和区域回退仍使用 Zstd。
+    // 这是并行调度的保守预算，不是进程 RSS 的硬上限，也不改变小世界的编码分流。
+    pub fn encoder_slots_mib(self) -> (usize, usize) {
+        if self.mode == CompressionMode::Store {
+            return (32, 256);
+        }
+        let block = match self.zstd_level {
+            1..=9 => 32,
+            10..=15 => 48,
+            _ => 64,
+        };
+        let region = match self.zstd_region_level {
+            1..=12 => 256,
+            13..=16 => 320,
+            _ => 384,
+        };
+        (block, region)
+    }
+
     pub fn memory_limit(text: &str) -> Result<usize> {
         let mib: usize = text.parse().context("invalid memory budget in MiB")?;
         ensure!(mib >= 256, "memory budget must be at least 256 MiB");
@@ -112,6 +144,23 @@ impl Options {
             .min((budget.saturating_sub(32 << 20) / (512 << 20)) as usize);
         self
     }
+}
+
+fn level(key: &str, text: &str, min: i32, max: i32) -> Result<i32> {
+    let n: i32 = text
+        .parse()
+        .with_context(|| format!("{key} must be an integer in {min}..={max}"))?;
+    ensure!((min..=max).contains(&n), "{key} must be in {min}..={max}");
+    Ok(n)
+}
+
+fn lzma2(input: &[u8], preset: u32, dict_limit: u32) -> Result<Vec<u8>> {
+    let mut opts = Lzma2Options::with_preset(preset);
+    // 裸 LZMA2 帧不记录字典大小。写端可以缩小字典，但不得超过该帧类型读端的上限。
+    opts.lzma_options.dict_size = opts.lzma_options.dict_size.min(dict_limit);
+    let mut writer = Lzma2Writer::new(Vec::new(), opts);
+    writer.write_all(input)?;
+    Ok(writer.finish()?)
 }
 
 fn zlib(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
@@ -226,14 +275,8 @@ impl Frame {
         if let Ok(wire) = region::pack(raw, base.map(|(_, b)| b), cfg.recipe_workers) {
             let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
             let (tag, compressed) = match cfg.mode {
-                CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, 12)?),
-                CompressionMode::Lzma2 => {
-                    let mut opt = Lzma2Options::with_preset(5);
-                    opt.lzma_options.dict_size = REGION_DICT;
-                    let mut w = Lzma2Writer::new(Vec::new(), opt);
-                    w.write_all(&wire)?;
-                    (10, w.finish()?)
-                }
+                CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, cfg.zstd_region_level)?),
+                CompressionMode::Lzma2 => (10, lzma2(&wire, cfg.lzma2_region_preset, REGION_DICT)?),
                 CompressionMode::Store => bail!("region filter disabled"),
             };
             if compressed.len() + if base.is_some() { 32 } else { 0 } < raw.len() {
@@ -247,7 +290,7 @@ impl Frame {
             }
         }
         let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
-        let compressed = zstd::bulk::compress(raw, 3)?;
+        let compressed = zstd::bulk::compress(raw, cfg.zstd_region_level)?;
         let (tag, bytes) = if compressed.len() < raw.len() {
             (14, compressed)
         } else {
@@ -312,14 +355,8 @@ impl Frame {
         let input = transformed.as_deref().unwrap_or(raw);
         let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
         let (base, bytes) = match cfg.mode {
-            CompressionMode::Zstd => (1, zstd::bulk::compress(input, 5)?),
-            CompressionMode::Lzma2 => {
-                let mut opts = Lzma2Options::with_preset(4);
-                opts.lzma_options.dict_size = DICT;
-                let mut w = Lzma2Writer::new(Vec::new(), opts);
-                w.write_all(input)?;
-                (2, w.finish()?)
-            }
+            CompressionMode::Zstd => (1, zstd::bulk::compress(input, cfg.zstd_level)?),
+            CompressionMode::Lzma2 => (2, lzma2(input, cfg.lzma2_preset, DICT)?),
             CompressionMode::Store => unreachable!(),
         };
         if bytes.len() >= raw.len() {
@@ -360,7 +397,7 @@ impl Frame {
         let mut bytes = key.to_vec();
         {
             let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
-            bytes.extend(zstd::bulk::compress(&patch, 3)?);
+            bytes.extend(zstd::bulk::compress(&patch, cfg.zstd_level)?);
         }
         let short = bytes.len() < raw.len() / 16;
         let delta = Self {

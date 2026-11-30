@@ -34,3 +34,16 @@
 
 - `compression` 还可选 `lzma2`（用更多编码时间换取压缩空间）和 `store`（保留去重，不压缩新数据）。`preprocess=exact-zlib` 的用途和 MCA 无法识别时的处理见 [MCA 写入与还原](V3_REVIEW_GUIDE.md#4-mca-写入与还原)。
 - 要临时调整内存预算，可用 `backup REPO SOURCE --memory-mib 4096` 或 `verify REPO --memory-mib 4096`。预算用于规划缓冲区和并行度，不是进程内存的硬上限。线程数、默认预算和服务的跨版本缓存见[并行度和 MCA 缓存](SERVICE.md#备份并行度和-mca-缓存)。
+
+离线备份、后台服务和 Prime Backup 导入共用仓库根目录的 `vault.conf`。下面四项都可以省略；要改哪项，就在配置文件中取消该行注释并修改数值。
+
+| 配置项 | 默认 | 可设范围 | 用在哪里 |
+| --- | ---: | --- | --- |
+| `zstd_level` | 16 | 1–19 | 普通块的 Zstd 压缩，以及 MCA 分块路径的 XOR 差分补丁 |
+| `zstd_region_level` | 16 | 1–19 | 整个 MCA 的独立帧、差分帧，以及原字节的 Zstd 回退 |
+| `lzma2_preset` | 5 | 0–9 | 选用 LZMA2 时的普通块，包括未走整区编码的 MCA 块 |
+| `lzma2_region_preset` | 5 | 0–9 | 选用 LZMA2 时的整区独立帧和差分帧 |
+
+**怎么选：** 默认值偏向省空间。如果在线备份的关自动保存时间比空间更重要，可以先试 `zstd_level=5`、`zstd_region_level=12`。做离线归档且只追求体积，本次各自算法测得最小的是 Zstd `19/19`、LZMA2 `6/6`。这些不是对所有存档的保证；实测体积、耗时、峰值内存和复现命令见[编码参数对照实验](benchmarks/codec-levels-20261130.md)。
+
+即使选 LZMA2，XOR 补丁和整区压缩回退仍使用对应的 Zstd 等级。设置不会强制小世界改用整区或 LZMA2，也不会重压已经去重命中的内容。新旧等级写出的帧可以出现在同一版备份中；`verify` 和 `restore` 不需要原配置。

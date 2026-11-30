@@ -46,7 +46,7 @@ Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入�
 
 ### 分阶段计时
 
-打开 `ANVIL_STATS=1` 后，每版新导入的 `encoding_profile` 有下列微秒计数；续跑跳过的版本没有新采样。使用 `processing_seconds` 看总墙钟，**不能把各项直接相加**。
+打开 `ANVIL_STATS=1` 后，每版新导入的 `encoding_profile` 有下列微秒计数；续跑跳过的版本没有新采样。报告同时记录仓库配置的 `zstd_level`、`zstd_region_level`、`lzma2_preset`、`lzma2_region_preset`，方便对照两次导入；记录等级并不表示该版用到了所有编码路径。使用 `processing_seconds` 看总墙钟，**不能把各项直接相加**。
 
 | 指标 | 测量范围 |
 |---|---|
@@ -58,7 +58,7 @@ Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入�
 
 对在线备份，进程计数另有 `live_capture_us`（读取到独立缓冲、必要时复读）及 `source_recheck_us`（提交前的跟踪和路径复核，属于原生 `commit_us` 的子阶段）。PB 源不运行 Java 在线目录复核。Windows 新旧版的同源对照见[导入与备份基准](benchmarks/import-backup-pipeline.md)。
 
-`--memory-mib 4096` 为导入和最终校验分别设置 4 GiB 的内存规划目标。导入默认给 MCA 原文缓存四分之一，余下空间用于工作线程。导入按每个区域编码任务 256 MiB、普通块任务 32 MiB 估算，校验按每个解码任务 192 MiB 估算，并预留 96 MiB 公共开销。可加 `--mca-cache-mib N` 单独调整导入原文缓存，例如 `--memory-mib 4096 --mca-cache-mib 512`。显式的 `--mca-cache-mib 0` 关闭这项缓存，最终校验仍使用独立的解码缓存。内存目标最低为 256 MiB，至少给缓存以外的工作留 128 MiB。一次至少推进一项工作。SQLite、压缩器、单个大任务和操作系统都会影响工作集，实际峰值可能超过目标。
+`--memory-mib 4096` 为导入和最终校验分别设置 4 GiB 的内存规划目标。导入默认给 MCA 原文缓存四分之一，余下空间用于工作线程。导入按 [Zstd 等级](CLI.md#压缩和内存)调整并行度：默认每个区域编码任务按 320 MiB、普通块任务按 64 MiB 估算；在支持的等级范围内分别为 256–384 MiB 和 32–64 MiB，校验按每个解码任务 192 MiB 估算，并预留 96 MiB 公共开销。可加 `--mca-cache-mib N` 单独调整导入原文缓存，例如 `--memory-mib 4096 --mca-cache-mib 512`。显式的 `--mca-cache-mib 0` 关闭这项缓存，最终校验仍使用独立的解码缓存。内存目标最低为 256 MiB，至少给缓存以外的工作留 128 MiB。一次至少推进一项工作。SQLite、压缩器、单个大任务和操作系统都会影响工作集，实际峰值可能超过目标。
 
 单独使用 `--mca-cache-mib 1024` 可按需保留最多 1 GiB 最近编码的完整 MCA 原文。省略两项参数时，完整 MCA 原文缓存为零，并发上限采用可用核数。散装 blob 和 pack 都可命中。空间不足时淘汰最早保留的区域，超过缓存预算的文件沿原路径处理。每次复用仍核对整条 Vault 差分链的帧密封值。续跑从空缓存开始。
 

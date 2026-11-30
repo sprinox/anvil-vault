@@ -1163,6 +1163,10 @@ where
                     );
                     values.insert("available_cores", resources.cores as u64);
                     values.insert("block_workers", fitted.workers as u64);
+                    values.insert("zstd_level", fitted.zstd_level as u64);
+                    values.insert("zstd_region_level", fitted.zstd_region_level as u64);
+                    values.insert("lzma2_preset", u64::from(fitted.lzma2_preset));
+                    values.insert("lzma2_region_preset", u64::from(fitted.lzma2_region_preset));
                     values.insert("pack_file_opens", stats.pack_file_opens);
                     values.insert("region_workers", fitted.region_workers as u64);
                     values

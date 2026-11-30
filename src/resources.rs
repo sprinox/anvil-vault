@@ -61,10 +61,11 @@ impl WorkerBudget {
 
     pub fn encoding_options(&self, mut fitted: Options) -> Options {
         // fit also selects the on-disk representation for small worlds. Only change scheduling.
-        fitted.workers = self.workers(32);
+        let (block, region) = fitted.encoder_slots_mib();
+        fitted.workers = self.workers(block);
         if fitted.region_workers > 0 {
-            fitted.region_workers = self.workers(256);
-            fitted.recipe_workers = self.workers(256);
+            fitted.region_workers = self.workers(region);
+            fitted.recipe_workers = self.workers(region);
         }
         fitted
     }
@@ -116,7 +117,23 @@ mod tests {
             assert_eq!(native.region_workers == 0, parallel.region_workers == 0);
             assert!(native.mode == parallel.mode && native.mca == parallel.mca);
         }
-        assert_eq!(plan.encoding_options(cfg.fit(423 << 20)).region_workers, 11);
+        let fast = Options::parse("zstd_level=5\nzstd_region_level=12")?;
+        let heavy = Options::parse("zstd_level=19\nzstd_region_level=19")?;
+        assert_eq!(
+            plan.encoding_options(fast.fit(423 << 20)).region_workers,
+            11
+        );
+        assert_eq!(
+            plan.encoding_options(heavy.fit(423 << 20)).region_workers,
+            7
+        );
+        assert_eq!(heavy.fit(0).encoder_slots_mib(), (32, 256));
+        let small = WorkerBudget {
+            cores: 24,
+            cache_bytes: 0,
+            memory_mib: Some(320),
+        };
+        assert_eq!(small.encoding_options(heavy.fit(423 << 20)).workers, 3);
         assert!(WorkerBudget::new(Some(256), Some(255)).is_err());
         assert!(WorkerBudget::new(Some(0), None).is_err());
         assert!(WorkerBudget::new(None, Some(usize::MAX)).is_err());

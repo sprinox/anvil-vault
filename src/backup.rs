@@ -271,8 +271,13 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
     }
 
     pub(crate) fn block_options(&self) -> Options {
-        // 同一前端可能接着处理普通文件。预算中一个 MCA 槽按 256 MiB、块槽按 32 MiB 估算。
-        let workers = self.cfg.workers.saturating_sub(self.active() * 8).max(1);
+        // 同一前端接着处理普通文件时，扣掉正在编码的整区占用的块槽。
+        let (block, region) = self.cfg.encoder_slots_mib();
+        let workers = self
+            .cfg
+            .workers
+            .saturating_sub(self.active() * region.div_ceil(block))
+            .max(1);
         Options {
             workers,
             ..self.cfg
