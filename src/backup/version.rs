@@ -10,6 +10,9 @@ pub(super) struct Version {
     changed: i128,
 }
 impl Version {
+    pub fn matches_identity(&self, token: &[u8]) -> bool {
+        token.starts_with(&self.identity)
+    }
     pub fn token(&self, independent: bool) -> Vec<u8> {
         // 独立文件只放宽捕获完成后的原地修改，不能放宽消失、换名替换或类型变化。
         let mut out = self.identity.clone();

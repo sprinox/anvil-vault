@@ -93,6 +93,30 @@ impl Policy {
     }
 }
 
+// 仅匹配世界根下的两个原版布局，不能误匹配其他目录或名称相似的模组文件。
+fn player_stats(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if !matches!(p.parent(), Some(d) if d == Path::new("stats") || d == Path::new("players/stats"))
+    {
+        return false;
+    }
+    let Some(uuid) = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
 enum Image {
     Memory(Vec<u8>),
     Spool(File),
@@ -198,6 +222,7 @@ pub(super) struct Reader<'a> {
 pub(super) struct Witness {
     pub version: Vec<u8>,
     pub content: Option<Key>,
+    pub stable_stats: bool,
 }
 impl Reader<'_> {
     pub fn file(
@@ -207,7 +232,8 @@ impl Reader<'_> {
         mut tracker: Option<&mut Tracker>,
         jobs: &mut RegionQueue<'_, '_>,
     ) -> Result<(Key, Witness)> {
-        let independent = self.policy.independent(rel);
+        let stats = player_stats(rel);
+        let independent = !stats && self.policy.independent(rel);
         let source_bytes = || self.io.capture.get() + self.io.compare.get();
         let mut start = source_bytes();
         for attempt in 0..ATTEMPTS {
@@ -221,12 +247,12 @@ impl Reader<'_> {
             // 重试必须重新打开路径、取当前长度，不沿用目录扫描时的过期 size/mtime。
             let probed = tracker
                 .as_deref()
-                .filter(|_| !independent)
+                .filter(|_| !independent && !stats)
                 .and_then(|t| t.probe(path));
             let (mut src, proof, shared_writer) = match probed {
                 Some((f, rev)) => (f, Some(rev), false),
                 None => {
-                    let (f, shared) = version::open(path, independent)?;
+                    let (f, shared) = version::open(path, independent || stats)?;
                     (f, None, shared)
                 }
             };
@@ -246,6 +272,7 @@ impl Reader<'_> {
                     Witness {
                         version: before.token(false),
                         content: None,
+                        stable_stats: false,
                     },
                 ));
             }
@@ -257,7 +284,7 @@ impl Reader<'_> {
             };
             #[cfg(test)]
             test_hook(Point::Copied, path);
-            let content = if independent || shared_writer {
+            let content = if stats || independent || shared_writer {
                 crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
                 let Some(digest) = image.confirm(&mut src, self.io)? else {
                     continue;
@@ -272,6 +299,10 @@ impl Reader<'_> {
             if before != after || after != version::named(path)? {
                 continue;
             }
+            // 大文件、损坏的统计 JSON 仍按普通文件备份，只有完整 JSON 对象可接受捕获后的变化。
+            let stable_stats = stats
+                && matches!(&image, Image::Memory(bytes) if
+                matches!(serde_json::from_slice::<serde_json::Value>(bytes), Ok(serde_json::Value::Object(_))));
             let key = image.encode(self, path, rel, jobs, size)?;
             if let Some(t) = tracker.as_deref_mut() {
                 t.remember(rel.into(), proof, key, region);
@@ -279,6 +310,7 @@ impl Reader<'_> {
             return Ok((
                 key,
                 Witness {
+                    stable_stats,
                     version: after.token(independent),
                     content,
                 },
@@ -290,12 +322,15 @@ impl Reader<'_> {
     }
 }
 impl Policy {
-    pub fn validate(&self, db: &Connection, root: &Path, _io: &LiveIo) -> Result<()> {
+    pub fn validate(&self, db: &Connection, root: &Path, io: &LiveIo) -> Result<Option<String>> {
         #[cfg(test)]
         test_hook(Point::BeforePublish, root);
-        let mut stmt =
-            db.prepare("SELECT rel,dir,mtime,version,content,id FROM scan ORDER BY id DESC")?;
+        let mut stmt = db.prepare(
+            "SELECT rel,dir,mtime,version,content,id,stable_stats FROM scan ORDER BY id DESC",
+        )?;
         let mut rows = stmt.query([])?;
+        let mut changed = 0usize;
+        let mut example = String::new();
         while let Some(r) = rows.next()? {
             let rel = r.get_ref(0)?.as_str()?;
             let path = root.join(rel);
@@ -305,13 +340,28 @@ impl Policy {
                     && super::stamp(&m)? == r.get::<_, i64>(2)?
                     && members_match(db, &path, r.get(5)?, rel.is_empty())
                         .with_context(|| path.display().to_string())?
+            } else if r.get::<_, bool>(6)? {
+                let token = r.get_ref(3)?.as_blob()?;
+                let (mut file, _) = version::open(&path, true).with_context(|| rel.to_owned())?;
+                let current = version::handle(&file)?;
+                let same_file = current.matches_identity(token);
+                if same_file
+                    && (current.token(false) != token
+                        || !content_matches(&mut file, current.size, r.get(4)?, io)?)
+                {
+                    if changed == 0 {
+                        example = rel.to_owned();
+                    }
+                    changed += 1;
+                }
+                same_file && version::named(&path)?.matches_identity(token)
             } else {
                 let token = r.get_ref(3)?.as_blob()?;
-                let independent = self.independent(rel);
+                let independent = !player_stats(rel) && self.independent(rel);
                 let check = || -> Result<bool> {
                     #[cfg(windows)]
                     if !independent {
-                        return confirm_windows(&path, token, r.get(4)?, _io);
+                        return confirm_windows(&path, token, r.get(4)?, io);
                     }
                     Ok(version::named(&path)?.token(independent) == token)
                 };
@@ -323,7 +373,9 @@ impl Policy {
                 path.display()
             );
         }
-        Ok(())
+        Ok((changed > 0).then(|| {
+            format!("{changed} 个玩家统计文件在捕获后变化，快照保留捕获时的统计值（{example}）")
+        }))
     }
 }
 
@@ -361,14 +413,15 @@ fn confirm_windows(path: &Path, token: &[u8], digest: Option<Key>, io: &LiveIo) 
     let Some(digest) = digest else {
         return Ok(!writer);
     };
+    Ok(content_matches(&mut f, v.size, digest, io)? && v == version::handle(&f)?)
+}
+
+fn content_matches(f: &mut File, size: u64, digest: Key, io: &LiveIo) -> Result<bool> {
     let mut hash = blake3::Hasher::new();
-    crate::metrics::add(&crate::metrics::SOURCE_BYTES, v.size);
-    let mut src = Count(&mut f, &io.final_read);
-    let n = io::copy(&mut (&mut src).take(v.size), &mut hash)?;
-    Ok(n == v.size
-        && src.read(&mut [0])? == 0
-        && hash.finalize().as_bytes() == &digest
-        && v == version::handle(&f)?)
+    crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
+    let mut src = Count(f, &io.final_read);
+    let n = io::copy(&mut (&mut src).take(size), &mut hash)?;
+    Ok(n == size && src.read(&mut [0])? == 0 && hash.finalize().as_bytes() == &digest)
 }
 
 #[cfg(test)]

@@ -1,0 +1,174 @@
+{
+  "fast_online": {
+    "input_bytes": 1637723457,
+    "input_files": 1264,
+    "input_mcas": 972,
+    "input_version": "26.1.2",
+    "rows": [
+      {
+        "id": 1,
+        "phase": "first",
+        "player_s": 212.59,
+        "save_off_s": 212.452,
+        "flush_s": 0.115,
+        "backend_cpu_s": 737.656,
+        "sample_peak_ws": 1391951872,
+        "after_ws": 863158272,
+        "lifetime_peak_ws": 1427369984,
+        "pack_growth": 771530399,
+        "pack_total": 771530399,
+        "watch": {
+          "tracking": "ntfs-usn",
+          "notifications": "false",
+          "batches": 11,
+          "cached_files": 1191,
+          "last_read_bytes": 1637724717,
+          "last_reused_bytes": 0,
+          "last_reused_files": 0,
+          "mca_cache_bytes": 812106220,
+          "mca_cache_hits": 0,
+          "capture_bytes": 1637724717,
+          "compare_bytes": 42206821,
+          "final_read_bytes": 42206821,
+          "spool_read_bytes": 0,
+          "spool_write_bytes": 0,
+          "capture_retries": 0,
+          "retried_source_bytes": 0
+        }
+      },
+      {
+        "id": 2,
+        "phase": "standing",
+        "player_s": 1.553,
+        "save_off_s": 1.398,
+        "flush_s": 0.091,
+        "backend_cpu_s": 2.219,
+        "sample_peak_ws": 1075769344,
+        "after_ws": 837976064,
+        "lifetime_peak_ws": 1427369984,
+        "pack_growth": 44110,
+        "pack_total": 771574509,
+        "watch": {
+          "tracking": "ntfs-usn",
+          "notifications": "false",
+          "batches": 11,
+          "cached_files": 1192,
+          "last_read_bytes": 42210189,
+          "last_reused_bytes": 1595515311,
+          "last_reused_files": 1178,
+          "mca_cache_bytes": 811591629,
+          "mca_cache_hits": 0,
+          "capture_bytes": 42210189,
+          "compare_bytes": 42206825,
+          "final_read_bytes": 42206825,
+          "spool_read_bytes": 0,
+          "spool_write_bytes": 0,
+          "capture_retries": 0,
+          "retried_source_bytes": 0
+        }
+      },
+      {
+        "id": 3,
+        "phase": "standing",
+        "player_s": 0.658,
+        "save_off_s": 0.499,
+        "flush_s": 0.09,
+        "backend_cpu_s": 0.25,
+        "sample_peak_ws": 861761536,
+        "after_ws": 852230144,
+        "lifetime_peak_ws": 1427369984,
+        "pack_growth": 24321,
+        "pack_total": 771598830,
+        "watch": {
+          "tracking": "ntfs-usn",
+          "notifications": "false",
+          "batches": 11,
+          "cached_files": 1192,
+          "last_read_bytes": 42209889,
+          "last_reused_bytes": 1595515614,
+          "last_reused_files": 1182,
+          "mca_cache_bytes": 816112026,
+          "mca_cache_hits": 3,
+          "capture_bytes": 42209889,
+          "compare_bytes": 42206825,
+          "final_read_bytes": 42206825,
+          "spool_read_bytes": 0,
+          "spool_write_bytes": 0,
+          "capture_retries": 0,
+          "retried_source_bytes": 0
+        }
+      }
+    ],
+    "new_region_files_absent_before_exploration": [
+      true,
+      true,
+      true
+    ],
+    "post_series_ws": 852230144,
+    "verify_s": 22.709,
+    "verify": "snapshots=3 objects=1023",
+    "source_hashes_unchanged": true,
+    "repo_bytes_after_stop": 771929863
+  },
+  "strict_with_injected_writes": {
+    "input_bytes": 1637723457,
+    "input_files": 1264,
+    "input_mcas": 972,
+    "input_version": "26.1.2",
+    "rows": [
+      {
+        "id": 4,
+        "phase": "standing",
+        "player_s": 111.932,
+        "save_off_s": 111.799,
+        "flush_s": 0.1,
+        "backend_cpu_s": 112.406,
+        "sample_peak_ws": 238166016,
+        "after_ws": 34824192,
+        "lifetime_peak_ws": 241520640,
+        "pack_growth": 76117,
+        "pack_total": 771927775,
+        "watch": {
+          "tracking": "ntfs-usn",
+          "notifications": "true",
+          "batches": 12,
+          "cached_files": 1192,
+          "last_read_bytes": 1637725537,
+          "last_reused_bytes": 0,
+          "last_reused_files": 0,
+          "mca_cache_bytes": 20824064,
+          "mca_cache_hits": 0,
+          "capture_bytes": 1637725537,
+          "compare_bytes": 42206858,
+          "final_read_bytes": 42206825,
+          "spool_read_bytes": 0,
+          "spool_write_bytes": 0,
+          "capture_retries": 0,
+          "retried_source_bytes": 0
+        }
+      }
+    ],
+    "new_region_files_absent_before_exploration": [
+      true,
+      true,
+      true
+    ],
+    "injected_writes": 44,
+    "warning": "[MCDR] [19:35:36] [AnvilVault-备份/WARNING] [anvil_vault]: 720fffcc-5341-4ad2-b1e6-b6255aacacf3: 1 个玩家统计文件在捕获后变化，快照保留捕获时的统计值（players\\stats\\11111111-2222-4333-8444-555555555555.json）",
+    "post_series_ws": 34832384,
+    "verify_s": 24.535,
+    "verify": "snapshots=4 objects=1085",
+    "source_hashes_unchanged": true,
+    "repo_bytes_after_stop": 772269230
+  },
+  "restored_stats_check": {
+    "restored": {
+      "stats": {},
+      "DataVersion": 100000
+    },
+    "after_last_write": {
+      "stats": {},
+      "DataVersion": 100044
+    }
+  }
+}

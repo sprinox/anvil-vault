@@ -12,6 +12,7 @@ from .peer import Peer, TransportError, positive
 
 DEFAULTS = {
     'allow_imported_rollback': False, 'prefix': '!!av', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
+    'verify_on_backup': False,
     'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
     'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled'],
@@ -67,7 +68,7 @@ class Runtime:
             minimum = 0 if name in ('countdown_seconds', 'interval_minutes') else 1
             if type(config[name]) is not int or not minimum <= config[name] <= 525600:
                 raise ValueError('无效配置 ' + name)
-        for name in ('allow_imported_rollback', 'require_player_activity'):
+        for name in ('allow_imported_rollback', 'require_player_activity', 'verify_on_backup'):
             if type(config[name]) is not bool:
                 raise ValueError('无效的布尔配置：' + name)
         self.cv = threading.Condition()
@@ -288,7 +289,7 @@ class Runtime:
             raw = note.encode()
             if len(raw) > 4096:
                 raise ValueError('备注超过 4096 UTF-8 字节')
-            op = 'backup-strict'
+            op = 'backup-strict' if self.cfg['verify_on_backup'] else 'backup'
             if automatic or raw:
                 op += ' ' + ('automatic' if automatic else 'manual') + ' ' + (raw.hex() or '-')
         with self.cv:
@@ -347,7 +348,7 @@ class Runtime:
             warning = f'未能查询维护告警：{exc}'
         if warning:
             self.server.logger.warning(f"{rec['id']}: {warning}")
-            return f'{summary}；维护提示：{warning}'
+            return f'{summary}；备份服务提示：{warning}'
         return summary
 
     def maintenance(self, source, target=None):

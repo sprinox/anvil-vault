@@ -80,7 +80,7 @@ fn finish_mutation<T: ToString>(
 
 fn warn(q: &Connection, id: &str, warning: &str) -> Result<()> {
     q.execute(
-        "INSERT OR IGNORE INTO job_warnings VALUES(?,?)",
+        "INSERT INTO job_warnings VALUES(?,?) ON CONFLICT(req) DO UPDATE SET warning=job_warnings.warning || char(10) || excluded.warning",
         [id, warning],
     )?;
     eprintln!("request {id}: {warning}");
@@ -230,6 +230,8 @@ impl Service {
                     parents: Some(&mut self.parents),
                     request: Some(&request),
                     live_world: true,
+                    // 在仓库发布前落入服务队列，崩溃后按原请求恢复成功回执时也能查询告警。
+                    on_source_warning: Some(&|message| warn(q, id, message)),
                 },
                 metadata,
             );

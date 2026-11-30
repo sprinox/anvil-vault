@@ -127,7 +127,7 @@ pub fn control(
         ["world-warning", inst, id] => {
             instance(q, inst)?;
             queue::valid_id(id)?;
-            let warning: String = q.query_row("SELECT coalesce(warning,'') FROM jobs LEFT JOIN job_warnings USING(req) WHERE req=?", [id], |r| r.get(0))?;
+            let warning: String = q.query_row("SELECT CASE WHEN state='done' THEN coalesce(warning,'') ELSE '' END FROM jobs LEFT JOIN job_warnings USING(req) WHERE req=?", [id], |r| r.get(0))?;
             emit(out, inst, id, "warning", "info", &warning)
         }
         ["world-snapshot", inst, id] => {

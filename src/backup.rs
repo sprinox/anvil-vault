@@ -427,6 +427,7 @@ pub struct Tracking<'a> {
     pub tracker: Option<&'a mut crate::tracking::Tracker>,
     pub request: Option<&'a str>,
     pub live_world: bool,
+    pub on_source_warning: Option<&'a dyn Fn(&str) -> Result<()>>,
 }
 
 pub fn tracked(
@@ -472,6 +473,7 @@ fn tracked_inner(
         mut parents,
         request,
         live_world,
+        on_source_warning,
     } = tracking;
     ensure!(metadata(src)?.is_dir(), "source must be a directory");
     let src = src.canonicalize()?;
@@ -485,7 +487,7 @@ fn tracked_inner(
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
     }
-    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
+    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB,stable_stats INTEGER DEFAULT 0);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
     let bytes = {
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
         scan(&tx, &src, live_world)?
@@ -519,12 +521,17 @@ fn tracked_inner(
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
             let (size, mtime) = (r.get(2)?, r.get(3)?);
-            let (key, version, content) = if let Some(online) = &online {
+            let (key, version, content, stable_stats) = if let Some(online) = &online {
                 let (key, version) = online
                     .file(&path, &rel, tracker.as_deref_mut(), &mut pending)
                     .with_context(|| format!("online capture: {rel}"))
                     .context(LiveCaptureFailure)?;
-                (key, Some(version.version), version.content)
+                (
+                    key,
+                    Some(version.version),
+                    version.content,
+                    version.stable_stats,
+                )
             } else {
                 let f = File::open(&path).with_context(|| path.display().to_string())?;
                 crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
@@ -534,13 +541,21 @@ fn tracked_inner(
                     file(&tx, f, &path, &rel, size, mtime, pending.block_options())
                 }
                 .with_context(|| path.display().to_string())?;
-                (key, None, None)
+                (key, None, None, false)
             };
             if pending.len() > 0 && pending.len() >= cfg.region_workers {
                 pending.flush(&tx)?;
             }
-            tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
-                .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
+            tx.prepare_cached(
+                "UPDATE scan SET node=?,version=?,content=?,stable_stats=? WHERE id=?",
+            )?
+            .execute(params![
+                key,
+                version,
+                content,
+                stable_stats,
+                r.get::<_, i64>(0)?
+            ])?;
         }
         pending.flush(&tx)
     })?;
@@ -589,8 +604,14 @@ fn tracked_inner(
         if let Some(t) = tracker.as_deref_mut() {
             t.validate(&src).context(LiveCaptureFailure)?;
         }
-        if let Some(policy) = policy {
-            policy.validate(tx, &src, io).context(LiveCaptureFailure)?;
+        if let Some(policy) = policy
+            && let Some(message) = policy.validate(tx, &src, io).context(LiveCaptureFailure)?
+        {
+            if let Some(record) = on_source_warning {
+                record(&message).context(LiveCaptureFailure)?;
+            } else {
+                eprintln!("{message}");
+            }
         }
         drop(check);
         tx.execute_batch("DROP TABLE scan")?;

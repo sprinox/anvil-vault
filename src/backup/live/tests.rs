@@ -32,6 +32,9 @@ impl Fixture {
         })
     }
     fn run(&mut self) -> Result<i64> {
+        self.run_with_warning(&|_| Ok(()))
+    }
+    fn run_with_warning(&mut self, warning: &dyn Fn(&str) -> Result<()>) -> Result<i64> {
         tracked(
             &mut self.db,
             &self.repo,
@@ -42,6 +45,7 @@ impl Fixture {
             },
             Tracking {
                 io: Some(&self.io),
+                on_source_warning: Some(warning),
                 live_world: true,
                 request: Some("test-job"),
                 ..Tracking::default()
@@ -239,5 +243,70 @@ fn late_failure_preserves_committed_pack_bytes_and_snapshot() -> Result<()> {
     assert_eq!(fs::read_dir(f.repo.join("packs"))?.count(), 1);
     crate::volume::check_catalog(&f.db)?;
     assert_eq!(f.restored(id, "hot.dat")?, b"AAAA");
+    Ok(())
+}
+
+const STATS: &str = "players/stats/12345678-abcd-1234-aaaa-123456789abc.json";
+
+#[test]
+fn stats_policy_only_matches_vanilla_layouts_and_uuid_names() {
+    assert!(player_stats(STATS));
+    assert!(player_stats(STATS.strip_prefix("players/").unwrap()));
+    for name in [
+        STATS.replace("players", "mod"),
+        STATS.replace("12345678-", "12345678_"),
+        STATS.replace("abcd", "abgd"),
+        STATS.replace("stats", "data"),
+        format!("{STATS}.bak"),
+    ] {
+        assert!(!player_stats(&name), "{name}");
+    }
+}
+
+#[test]
+fn stable_stats_restore_captured_bytes_and_warn_only_if_changed() -> Result<()> {
+    for change in [false, true] {
+        let mut f = Fixture::new()?;
+        fs::create_dir_all(f.world.join("players/stats"))?;
+        fs::write(f.world.join(STATS), br#"{"stats":{"test":1}}"#)?;
+        if change {
+            HOOK.set(Some(|point, root| {
+                if point == Point::BeforePublish {
+                    fs::write(root.join(STATS), br#"{"stats":{"test":2}}"#).unwrap();
+                }
+            }));
+        }
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let id = f.run_with_warning(&|s| {
+            warnings.borrow_mut().push(s.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(warnings.borrow().len(), usize::from(change));
+        if change {
+            assert!(warnings.borrow()[0].contains("12345678-abcd"));
+        }
+        assert_eq!(f.restored(id, STATS)?, br#"{"stats":{"test":1}}"#);
+    }
+    Ok(())
+}
+
+#[test]
+fn late_write_to_incomplete_stats_or_replacement_fails_closed() -> Result<()> {
+    for replace in [false, true] {
+        let mut f = Fixture::new()?;
+        fs::create_dir_all(f.world.join("players/stats"))?;
+        fs::write(f.world.join(STATS), if replace { "{}" } else { "{" })?;
+        HOT.set(usize::from(replace));
+        HOOK.set(Some(|point, root| {
+            if point == Point::BeforePublish {
+                let p = root.join(STATS);
+                if HOT.get() > 0 {
+                    fs::rename(&p, root.join("old-stats")).unwrap();
+                }
+                fs::write(p, "{\"later\":1}").unwrap();
+            }
+        }));
+        f.failed("before publication")?;
+    }
     Ok(())
 }

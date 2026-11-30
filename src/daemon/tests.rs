@@ -163,3 +163,29 @@ fn sqlite_only_receipt_never_grants_success() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let q = queue::open(tmp.path(), true)?;
+    let inst = setting(&q, "instance")?;
+    q.execute(
+        "INSERT INTO jobs(req,op,state) VALUES('job','backup','running')",
+        [],
+    )?;
+    warn(&q, "job", "captured stats")?;
+    drop(q);
+    let mut q = queue::open(tmp.path(), false)?;
+    let get = |q: &mut Connection| -> Result<String> {
+        let mut out = Vec::new();
+        peer::control(&mut out, q, tmp.path(), &["world-warning", &inst, "job"])?;
+        Ok(String::from_utf8(out)?)
+    };
+    assert!(get(&mut q)?.ends_with("\tinfo\t\n"));
+    let tx = q.transaction()?;
+    warn(&tx, "job", "mirror needs repair")?;
+    queue::finish(&tx, "job", "done", "7")?;
+    tx.commit()?;
+    assert!(get(&mut q)?.ends_with("\tcaptured stats%0Amirror needs repair\n"));
+    Ok(())
+}

@@ -81,9 +81,15 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(calls[-2], calls[-1])
         self.assertEqual({c[0] for c in calls}, {calls[0][0]})
-        self.assertEqual(calls[0][1], 'backup-strict automatic -')
+        self.assertEqual(calls[0][1], 'backup automatic -')
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list], ['save-off', 'save-all flush', 'save-on'])
         self.assertFalse(self.rt.journal.path.exists())
+
+    def test_strict_policy_applies_to_online_backup(self):
+        self.cfg['verify_on_backup'] = True
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        self.rt.world(self.src)
+        self.assertEqual(self.rt.peer.message.call_args_list[0].args[1], 'backup-strict')
 
     def test_writer_still_active_after_flush_keeps_request_and_save_off(self):
         self.rt.peer.message.side_effect = [('running', ''), ('failed', 'source kept changing: hot.dat')]
