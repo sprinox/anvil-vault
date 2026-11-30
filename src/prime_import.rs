@@ -1,3 +1,5 @@
+mod checkpoint;
+
 use crate::{
     backup,
     codec::Options,
@@ -1022,9 +1024,10 @@ where
         "Prime Backup source and Anvil repository must be disjoint"
     );
     let (source_db, hash_method) = source_database(&source_root, fingerprint)?;
-    let source = source_root.to_string_lossy().into_owned();
     let backups = backups(&source_db)?;
     let total = backups.len();
+    let mut progress = checkpoint::Progress::open(db, &repo, fingerprint, total)?;
+    let already_published = progress.published;
     let has_comments = source_db
         .prepare("SELECT 1 FROM pragma_table_info('backup') WHERE name='comment'")?
         .exists([])?;
@@ -1045,15 +1048,14 @@ where
             logical_bytes: expected_size,
         } = version;
         let started = Instant::now();
-        if let Some(snapshot_id) =
-            store::prime_import_status(db, &source, &fingerprint, source_id, created)?
-        {
+        let ordinal = i64::try_from(index + 1)?;
+        if ordinal <= already_published {
             emit(&ImportEvent {
                 index: index + 1,
                 total,
                 source_id,
                 source_created: created,
-                snapshot_id: Some(snapshot_id),
+                snapshot_id: Some(ordinal),
                 status: "resumed",
                 file_count: None,
                 directory_count_including_root: None,
@@ -1080,10 +1082,6 @@ where
         let metadata = store::SnapshotMetadata::new(store::SnapshotKind::Imported, note)
             .with_context(|| format!("Prime Backup #{source_id} comment"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            store::prime_import_status(&tx, &source, &fingerprint, source_id, created)?.is_none(),
-            "Prime import state changed while acquiring repository transaction"
-        );
         let before = crate::metrics::import_counters();
         let fileset = crate::metrics::time(&crate::metrics::PB_FILESET_US);
         let files = effective_files(&source_db, base_id, delta_id)
@@ -1123,7 +1121,14 @@ where
         );
         let publish = crate::metrics::time(&crate::metrics::COMMIT_US);
         let snapshot_id = store::publish_at_with_metadata(&tx, root, created, &metadata)?;
-        store::record_prime_import(&tx, &source, &fingerprint, source_id, created, snapshot_id)?;
+        ensure!(
+            snapshot_id == ordinal,
+            "unexpected native snapshot ID during import"
+        );
+        progress.stage(
+            ordinal,
+            store::metadata_seal(snapshot_id, created, &root, &metadata),
+        )?;
         crate::volume::commit(tx)?;
         drop(publish);
         emit(&ImportEvent {
@@ -1637,6 +1642,121 @@ mod tests {
         Ok(())
     }
 
+    fn import_events(repo: &Path, source: &Path) -> Result<Vec<&'static str>> {
+        let mut db = store::open(repo)?;
+        let mut events = Vec::new();
+        run(
+            &mut db,
+            repo,
+            source,
+            database_fingerprint(&source.join(DB_NAME))?,
+            Options::default(),
+            crate::resources::WorkerBudget::new(None, None)?,
+            |e| {
+                events.push(e.status);
+                Ok(())
+            },
+        )?;
+        Ok(events)
+    }
+
+    #[test]
+    fn identical_versions_at_the_same_time_are_distinct_native_snapshots() -> Result<()> {
+        let f = fixture()?;
+        let src = f.root.path().join("prime");
+        Connection::open(src.join(DB_NAME))?.execute("INSERT INTO backup SELECT 42,timestamp,timestamp_ns_part,fileset_id_base,fileset_id_delta,file_count,file_raw_size_sum,comment FROM backup WHERE id=2", [])?;
+        assert_eq!(import_events(&f.repo, &src)?, ["imported"; 3]);
+        let db = store::open(&f.repo)?;
+        let a = store::snapshot_info(&db, 2)?;
+        let b = store::snapshot_info(&db, 3)?;
+        assert_eq!(
+            (a.root, a.created, a.metadata.note),
+            (b.root, b.created, b.metadata.note)
+        );
+        assert_eq!(import_events(&f.repo, &src)?, ["resumed"; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn import_crash_child() -> Result<()> {
+        let Some(parent) = std::env::var_os("ANVIL_TEST_PB_CRASH_ROOT") else {
+            return Ok(());
+        };
+        let parent = PathBuf::from(parent);
+        import_events(&parent.join("vault"), &parent.join("prime"))?;
+        bail!("fault injection did not fire")
+    }
+
+    #[test]
+    fn checkpoint_resumes_only_the_generation_actually_published() -> Result<()> {
+        for point in ["before-index", "after-index", "after-current"] {
+            let f = fixture()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "prime_import::tests::import_crash_child"])
+                .env("ANVIL_TEST_PB_CRASH_ROOT", f.root.path())
+                .env("ANVIL_TEST_VOLUME_EXIT", point)
+                .output()?;
+            assert_eq!(status.status.code(), Some(87), "{status:?}");
+            crate::volume::rebuild(&f.repo)?;
+            let expected = if point == "after-current" {
+                "resumed"
+            } else {
+                "imported"
+            };
+            assert_eq!(
+                import_events(&f.repo, &f.root.path().join("prime"))?,
+                [expected, "imported"]
+            );
+            assert_eq!(crate::maintenance::verify(&mut store::open(&f.repo)?)?.0, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_rejects_mixed_deleted_or_unrecognized_history() -> Result<()> {
+        let f = fixture()?;
+        let source = f.root.path().join("prime");
+        let state = f.repo.with_extension("prime-import-state");
+        import_events(&f.repo, &source)?;
+        let saved = fs::read(&state)?;
+        fs::remove_file(&state)?;
+        assert!(
+            import_events(&f.repo, &source)
+                .unwrap_err()
+                .to_string()
+                .contains("no import checkpoint")
+        );
+        fs::write(&state, b"corrupt")?;
+        assert!(import_events(&f.repo, &source).is_err());
+        fs::write(&state, &saved)?;
+        let repo = f.repo.canonicalize()?;
+        let mut db = store::open(&repo)?;
+        assert!(checkpoint::Progress::open(&db, &repo, [42; 32], 2).is_err());
+        let other = f.root.path().join("other");
+        store::init(&other)?;
+        fs::write(other.with_extension("prime-import-state"), saved)?;
+        assert!(import_events(&other, &source).is_err());
+        // 即使保留编号、类型和有效封签，内容不同的已发布历史也不是原导入前缀。
+        let s = store::snapshot_info(&db, 1)?;
+        let tx = db.transaction()?;
+        let m = store::SnapshotMetadata::new(store::SnapshotKind::Imported, "changed")?;
+        tx.execute(
+            "UPDATE snapshots SET note=?,metadata_seal=? WHERE id=1",
+            params![m.note, store::metadata_seal(s.id, s.created, &s.root, &m)],
+        )?;
+        assert!(checkpoint::Progress::open(&tx, &repo, f.fingerprint, 2).is_err());
+        tx.rollback()?;
+        crate::maintenance::delete(&mut db, 1, 1)?;
+        assert!(checkpoint::Progress::open(&db, &repo, f.fingerprint, 2).is_err());
+        crate::maintenance::delete(&mut db, 2, 2)?;
+        fs::remove_file(&state)?;
+        assert!(checkpoint::Progress::open(&db, &repo, f.fingerprint, 2).is_err());
+        // 外部状态被丢弃不妨碍普通原生备份；同样不能把任务接到普通快照之后。
+        assert_eq!(backup::run(&mut db, &repo, &source, Options::default())?, 3);
+        assert!(import_events(&repo, &source).is_err());
+        Ok(())
+    }
+
     #[test]
     fn failed_backup_does_not_publish_partial_snapshot_or_cache() -> Result<()> {
         let fixture = fixture()?;
@@ -1655,11 +1775,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             db.query_row("SELECT count(*) FROM snapshots", [], |row| row
-                .get::<_, i64>(0))?,
-            1
-        );
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM prime_imports", [], |row| row
                 .get::<_, i64>(0))?,
             1
         );

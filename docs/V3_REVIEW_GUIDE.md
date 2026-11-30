@@ -30,7 +30,7 @@ snapshots.root ──► 目录页 ──名称──► 文件页 ──顺序�
 
 ## 2. `vault.db` 数据字典
 
-新建仓库和重建临时索引执行同一份 [schema.sql](../src/schema.sql)。`application_id=0x41564c54`、`user_version=3`。打开已有仓库时检查这两个值、`journal_mode=delete` 及目录与索引的一致性。连接启用外键。新索引页大小 2048 字节。页大小与底层文件系统分配单位是两项独立设置。[`initialize_index`、`open`](../src/store.rs)
+新建仓库和重建临时索引执行同一份 [schema.sql](../src/schema.sql)。`application_id=0x41564c54`、`user_version=301`。打开已有仓库时检查这两个值、`journal_mode=delete` 及目录与索引的一致性。连接启用外键。新索引页大小 2048 字节。页大小与底层文件系统分配单位是两项独立设置。[`initialize_index`、`open`](../src/store.rs)
 
 | 表 | 列、键与约束 | 在恢复或重建时如何使用 |
 |---|---|---|
@@ -39,11 +39,9 @@ snapshots.root ──► 目录页 ──名称──► 文件页 ──顺序�
 | `packs` | `id` 自增整型主键。`bytes >= 0` 为已登记的卷长度，含帧头 | 目录文件记录卷号及其已提交前缀长度。盘上文件可能有未发布的尾巴，也可能在已提交前缀内留有刚删除的死帧 |
 | `snapshots` | `id` 自增整型主键。`created` 为 Unix 秒。`root` 引用 `objects.key`。`seal` 绑定编号、时间、根。`kind`、`note` 另由 `metadata_seal` 和上述身份一起校验。索引 `snapshot_roots(root)` | 从已发布目录恢复编号、时间、根、类型和备注，然后重算两道封签。备注上限 4096 个 UTF-8 字节。读端认识 `automatic`、`manual`、`rollback-protection`、`imported`，主动备份接口接受前两种 |
 | `hints` | `path` 为文本主键，`root` 为该相对路径之前使用的文件节点键。无外键 | 选择先前文件块或整区作为预测候选。候选可能已回收，使用时重新查询。提示不增加 `refs`，重建后为空 |
-| `prime_import_sources` | `source` 为文本主键，`fingerprint` 为 32 字节。直接导入以规范化源路径标识来源 | 已发布目录保存两列。导入器对来源 SQLite 文件按固定域前缀计算 SHA-256，防止不同来源历史误接到同一导入序列 |
-| `prime_imports` | 主键 `(source,source_id)`。`source` 外键指向来源，`source_id > 0`，`source_created` 为源 Unix 秒。`snapshot` 唯一且可为 NULL，否则引用 `snapshots.id` | 已发布目录保存每条映射。导入按源 ID 升序逐版提交。续传时查到有效映射便可跳过。删除目标快照须先清空这一列，保留源行。后续遇到这条墓碑会报错，避免把已主动删除的版本自动导回来 |
 | `service_receipts` | `request` 为文本主键，`result` 为非空值列，内容取决于操作，例如快照号、删除数 | 与相应仓库变更进入同一代目录。服务重启时可以通过实例和请求号确认已经发布的结果。回滚前保护备份使用单独的 `:protection` 后缀 |
 
-`objects`、`frames`、`packs`、`snapshots` 和两张 Prime 表使用 `STRICT`。`hints`、两张 Prime 表和回执表使用 `WITHOUT ROWID`。SQLite 的 `sqlite_sequence` 记录 `objects/packs/snapshots` 自增高水位，目录同时收录这三项，因此重建时即使最高编号已删除，也能保留分配历史。`temp.scan`、`prior`、`dirty_packs`、`tally` 等是连接内的工作表。清单边编码在对象载荷中，单靠表之间的 JOIN 无法还原完整文件树或验证 `refs`。[导入检查](../src/prime_import.rs) · [目录采集和重建](../src/volume.rs) · [引用审计](../src/maintenance.rs)
+`objects`、`frames`、`packs` 和 `snapshots`使用 `STRICT`。`hints` 和回执表使用 `WITHOUT ROWID`。SQLite 的 `sqlite_sequence` 记录 `objects/packs/snapshots` 自增高水位，目录同时收录这三项，因此重建时即使最高编号已删除，也能保留分配历史。`temp.scan`、`prior`、`dirty_packs`、`tally` 等是连接内的工作表。清单边编码在对象载荷中，单靠表之间的 JOIN 无法还原完整文件树或验证 `refs`。[导入检查](../src/prime_import.rs) · [目录采集和重建](../src/volume.rs) · [引用审计](../src/maintenance.rs)
 
 ### 服务队列与操作回执
 
@@ -65,7 +63,7 @@ snapshots.root ──► 目录页 ──名称──► 文件页 ──顺序�
 
 分卷头的截断哈希用于独立扫描。索引的完整 `frame_seal` 对域 `AV1:frame`、对象键、原长、编码、中间长度和载荷计算 BLAKE3。完整解码还要用原始字节重算对象键。前两者能查出记录及索引的多种损坏，最后一步能查出封签相符但解码结果错误的帧。这些无密钥校验面向损坏检测。持有整个仓库写权限的一方也能重算它们。[`read`](../src/volume.rs) · [`frame_seal`、`decode_full`、`replay_deltas`](../src/store.rs)
 
-`CURRENT.avc` 决定已发布的一代。布局为 8 字节 `AVCAT003`、32 字节压缩数据哈希、Zstd 压缩的 bincode 目录，解压上限 256 MiB。目录保存卷长、快照元数据、Prime 来源与映射、回执、高水位。`MIRROR.avc` 保存同代目录副本。每次提交都重写目录，快照、导入映射和回执的增长也会增加单次提交成本。[`Catalog`、`commit`](../src/volume.rs)
+`CURRENT.avc` 决定已发布的一代。布局为 8 字节 `AVCAT3N1`、32 字节压缩数据哈希、Zstd 压缩的 bincode 目录，解压上限 256 MiB。目录保存卷长、快照元数据、回执、高水位。`MIRROR.avc` 保存同代目录副本。每次提交都重写目录，快照和回执的增长也会增加单次提交成本。[`Catalog`、`commit`](../src/volume.rs)
 
 | 中断位置 | 哪一代有效 | 审查时应观察到的行为 |
 |---|---|---|
@@ -153,7 +151,6 @@ FROM packs p LEFT JOIN frames f ON f.pack=p.id GROUP BY p.id ORDER BY p.id;
 
 -- 水位可能高于当前最大 id，尤其是在删除及重建之后。
 SELECT name,seq FROM sqlite_sequence ORDER BY name;
-SELECT source,source_id,source_created FROM prime_imports WHERE snapshot IS NULL;
 ```
 
 ```sql
@@ -223,7 +220,7 @@ anvil-vault verify review-vault
 | 引用计数偏低时删除不能破坏共享数据 | [`audit`、`delete_request`](../src/maintenance.rs) | `deletion_rolls_back_low_shared_count` |
 | 载荷封签相符而解码结果与键不符，严格备份拒绝发布 | [`strict_root`](../src/maintenance.rs) | `strict_checks_decoded_bytes_even_when_the_frame_seal_matches` |
 | 在发布边界强制退出，删除记录和回执恢复到同代 | [分卷故障注入测试](../src/volume.rs) | `deleted_snapshot_and_receipt_follow_publication_through_rebuild` |
-| 主目录损坏时镜像需要独立确认，索引丢失后 Prime 墓碑仍保留 | [索引重建](../src/volume.rs) | `corrupted_catalog_requires_independent_confirmation`、`missing_index_rebuilds_import_identity_and_deleted_mapping` |
+| 主目录损坏时镜像需要独立确认，纯原生目录可重建导入快照及编号高水位 | [索引重建](../src/volume.rs) | `corrupted_catalog_requires_independent_confirmation`、`missing_index_preserves_native_metadata_and_deleted_id_high_water` |
 | 备份或回滚的保护快照发布后中断，服务恢复有据可查 | [服务故障注入测试](../src/daemon/tests.rs) | `recover_at_publication_boundaries` |
 
 本轮在 Windows 对基线 `a148a76` 和整理后的 CLI 各写入同一组两版数据。样本含迁移的 zlib 槽、非零尾部、异常 `.mca` 及普通数据，两边都产生了整区独立帧 9 和差分帧 11。10 个对象的内容键、引用数、帧参数、封签和位置相同，整卷文件哈希相同。两版程序交叉 `verify`，各恢复对方仓库的一个快照，并按相对路径及逐文件 SHA-256 对照原版世界。该实验检查写法整理的等价性。容量与耗时需在对应世界和目标磁盘上测量。

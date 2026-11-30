@@ -17,7 +17,7 @@ use std::{
 const LIMIT: u64 = 64 << 20;
 const HEADER: usize = 70;
 const CURRENT: &str = "CURRENT.avc";
-const MAGIC: &[u8; 8] = b"AVCAT003";
+const MAGIC: &[u8; 8] = b"AVCAT3N1";
 const MAX_CATALOG: usize = 256 << 20;
 fn root(db: &Connection) -> Result<&Path> {
     Path::new(db.path().context("missing index path")?)
@@ -253,8 +253,6 @@ pub fn read(db: &Connection, key: &Key) -> Result<(u8, usize, Frame, Key)> {
 struct Catalog {
     packs: Vec<(i64, u64)>,
     snapshots: Vec<(i64, i64, Key, String, String)>,
-    sources: Vec<(String, Key)>,
-    imports: Vec<(String, i64, i64, Option<i64>)>,
     receipts: Vec<(String, String)>,
     seq: Vec<(String, i64)>,
 }
@@ -290,16 +288,6 @@ impl Catalog {
             packs: rows(db, "SELECT id,bytes FROM packs ORDER BY id", |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?,
-            sources: rows(
-                db,
-                "SELECT * FROM prime_import_sources ORDER BY source",
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?,
-            imports: rows(
-                db,
-                "SELECT * FROM prime_imports ORDER BY source,source_id",
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?,
             receipts: rows(db, "SELECT * FROM service_receipts ORDER BY request", |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?,
@@ -323,8 +311,9 @@ impl Catalog {
         file.read_exact(&mut h)?;
         let mut compressed = vec![];
         file.read_to_end(&mut compressed)?;
+        ensure!(&h[..8] == MAGIC, "unsupported catalog format");
         ensure!(
-            &h[..8] == MAGIC && h[8..] == *blake3::hash(&compressed).as_bytes(),
+            h[8..] == *blake3::hash(&compressed).as_bytes(),
             "damaged v3 catalog"
         );
         use bincode::Options as _;
@@ -385,7 +374,7 @@ pub(crate) fn repair_mirror(db: &Connection) -> Result<()> {
     let mirror = cat.stage(repo)?;
     replace(&mirror, &repo.join("MIRROR.avc"))
 }
-fn replace(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn replace(from: &Path, to: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -628,18 +617,6 @@ fn restore_metadata(tx: &Connection, cat: &Catalog) -> Result<()> {
         tx.execute("INSERT INTO snapshots(id,created,root,kind,note,seal,metadata_seal) VALUES(?,?,?,?,?,?,?)",params![id,created,key,kind,note,store::snapshot_seal(*id,*created,key),store::metadata_seal(*id,*created,key,&m)])?;
         store::adjust(tx, key, 1)?;
     }
-    for (s, k) in &cat.sources {
-        tx.execute(
-            "INSERT INTO prime_import_sources VALUES(?,?)",
-            params![s, k],
-        )?;
-    }
-    for (s, i, t, n) in &cat.imports {
-        tx.execute(
-            "INSERT INTO prime_imports VALUES(?,?,?,?)",
-            params![s, i, t, n],
-        )?;
-    }
     for (s, v) in &cat.receipts {
         store::receipt(tx, s, v)?;
     }
@@ -847,7 +824,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn missing_index_rebuilds_import_identity_and_deleted_mapping() -> Result<()> {
+    fn missing_index_preserves_native_metadata_and_deleted_id_high_water() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let repo = tmp.path().join("repo");
         store::init(&repo)?;
@@ -858,7 +835,6 @@ mod tests {
             let m =
                 store::SnapshotMetadata::new(store::SnapshotKind::Imported, format!("备注 {id}"))?;
             store::publish_at_with_metadata(&tx, root, 100 + id, &m)?;
-            store::record_prime_import(&tx, "source", &[7; 32], id, 100 + id, id)?;
         }
         commit(tx)?;
         maintenance::delete(&mut db, 2, 2)?;
@@ -866,11 +842,15 @@ mod tests {
         fs::remove_file(repo.join("vault.db"))?;
         rebuild(&repo)?;
         let db = store::open(&repo)?;
+        assert!(store::snapshot_info(&db, 2).is_err());
         assert_eq!(
-            store::prime_import_status(&db, "source", &[7; 32], 1, 101)?,
-            Some(1)
+            db.query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='snapshots'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
         );
-        assert!(store::prime_import_status(&db, "source", &[7; 32], 2, 102).is_err());
         let s = store::snapshot_info(&db, 1)?;
         assert_eq!(
             (

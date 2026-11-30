@@ -415,14 +415,6 @@ pub fn run(db: &mut Connection, repo: &Path, src: &Path, cfg: Options) -> Result
     )
 }
 
-#[derive(Clone, Copy)]
-pub struct PrimeImport<'a> {
-    pub source: &'a str,
-    pub fingerprint: Key,
-    pub source_id: i64,
-    pub source_created: i64,
-}
-
 #[derive(Default)]
 pub struct Tracking<'a> {
     pub io: Option<&'a LiveIo>,
@@ -430,12 +422,6 @@ pub struct Tracking<'a> {
     pub tracker: Option<&'a mut crate::tracking::Tracker>,
     pub request: Option<&'a str>,
     pub live_world: bool,
-}
-
-struct Publication<'a> {
-    created: Option<i64>,
-    prime_import: Option<PrimeImport<'a>>,
-    metadata: store::SnapshotMetadata,
 }
 
 pub fn tracked(
@@ -447,18 +433,7 @@ pub fn tracked(
     metadata: store::SnapshotMetadata,
 ) -> Result<i64> {
     let online = tracking.live_world;
-    let result = tracked_inner(
-        db,
-        repo,
-        src,
-        cfg,
-        tracking,
-        Publication {
-            created: None,
-            prime_import: None,
-            metadata,
-        },
-    );
+    let result = tracked_inner(db, repo, src, cfg, tracking, metadata);
     // 写锁仍由调用者持有。只有确认 SQLite 与已发布目录一致，才可回收中止事务的分卷尾部。
     if online
         && let Err(error) = &result
@@ -478,38 +453,13 @@ impl std::fmt::Display for LiveCaptureFailure {
     }
 }
 
-pub fn import_prime_backup(
-    db: &mut Connection,
-    repo: &Path,
-    src: &Path,
-    cfg: Options,
-    imported: PrimeImport<'_>,
-) -> Result<i64> {
-    ensure!(imported.source_id > 0, "Prime Backup ID must be positive");
-    tracked_inner(
-        db,
-        repo,
-        src,
-        cfg,
-        Tracking::default(),
-        Publication {
-            created: Some(imported.source_created),
-            metadata: store::SnapshotMetadata::new(
-                store::SnapshotKind::Imported,
-                format!("Imported from Prime Backup #{}", imported.source_id),
-            )?,
-            prime_import: Some(imported),
-        },
-    )
-}
-
 fn tracked_inner(
     db: &mut Connection,
     repo: &Path,
     src: &Path,
     cfg: Options,
     tracking: Tracking<'_>,
-    publication: Publication<'_>,
+    snapshot_metadata: store::SnapshotMetadata,
 ) -> Result<i64> {
     let Tracking {
         io,
@@ -527,17 +477,6 @@ fn tracked_inner(
     );
     crate::volume::prepare_append(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(imported) = publication.prime_import
-        && let Some(existing) = store::prime_import_status(
-            &tx,
-            imported.source,
-            &imported.fingerprint,
-            imported.source_id,
-            imported.source_created,
-        )?
-    {
-        return Ok(existing);
-    }
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
     }
@@ -630,23 +569,10 @@ fn tracked_inner(
     if cfg.strict {
         crate::maintenance::strict_root(&tx, root, (bytes / 8).min(64 << 20) as usize)?;
     }
-    let created = match publication.created {
-        Some(timestamp) => timestamp,
-        None => std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs() as i64,
-    };
-    let id = store::publish_at_with_metadata(&tx, root, created, &publication.metadata)?;
-    if let Some(imported) = publication.prime_import {
-        store::record_prime_import(
-            &tx,
-            imported.source,
-            &imported.fingerprint,
-            imported.source_id,
-            imported.source_created,
-            id,
-        )?;
-    }
+    let created = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs() as i64;
+    let id = store::publish_at_with_metadata(&tx, root, created, &snapshot_metadata)?;
     if let Some(req) = request {
         store::receipt(&tx, req, &id.to_string())?;
     }

@@ -13,7 +13,7 @@ mod tree;
 mod volume;
 use anyhow::{Context, Result, bail};
 use std::{env, fs, path::Path};
-const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault space REPO\nanvil-vault compact REPO\nanvil-vault rebuild-index REPO\nanvil-vault repair-mirror REPO\nanvil-vault prime-import-status REPO SOURCE_ROOT FINGERPRINT PRIME_ID CREATED_SECONDS\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
+const USAGE: &str = "anvil-vault init REPO\nanvil-vault backup REPO SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]\nanvil-vault list REPO\nanvil-vault snapshot-info REPO ID\nanvil-vault restore REPO ID NEW_FOLDER [--durable]\nanvil-vault delete REPO ID\nanvil-vault delete-range REPO FIRST LAST\nanvil-vault verify REPO [--memory-mib N]\nanvil-vault space REPO\nanvil-vault compact REPO\nanvil-vault rebuild-index REPO\nanvil-vault repair-mirror REPO\nanvil-vault prime-import-db REPO SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]";
 
 fn key_arg(args: &[std::ffi::OsString], index: usize) -> Result<store::Key> {
     let value = args[index].to_str().context("invalid key")?;
@@ -68,10 +68,8 @@ fn main() -> Result<()> {
                     | "delete-range"
                     | "compact"
                     | "repair-mirror"
-                    | "prime-import"
                     | "prime-import-db"
                     | "rebuild-index"
-                    | "prime-import-status"
             ),
         )?
     };
@@ -81,47 +79,6 @@ fn main() -> Result<()> {
     let mut db = store::open(repo)?;
     let number = |i: usize| -> Result<i64> { Ok(args[i].to_str().context("invalid id")?.parse()?) };
     match (cmd, args.len()) {
-        ("prime-import-status", 6) => {
-            let source = Path::new(&args[2])
-                .canonicalize()?
-                .to_string_lossy()
-                .into_owned();
-            match store::prime_import_status(
-                &db,
-                &source,
-                &key_arg(&args, 3)?,
-                number(4)?,
-                number(5)?,
-            )? {
-                Some(id) => println!("{id}"),
-                None => println!("missing"),
-            }
-        }
-        ("prime-import", 7) => {
-            let source = Path::new(&args[4])
-                .canonicalize()?
-                .to_string_lossy()
-                .into_owned();
-            let mut cfg = codec::Options::parse(&fs::read_to_string(repo.join("vault.conf"))?)?;
-            cfg.strict = true;
-            let id = backup::import_prime_backup(
-                &mut db,
-                repo,
-                Path::new(&args[2]),
-                cfg,
-                backup::PrimeImport {
-                    source: &source,
-                    fingerprint: key_arg(&args, 5)?,
-                    source_id: number(6)?,
-                    source_created: number(3)?,
-                },
-            )?;
-            println!("{id}");
-            eprintln!(
-                "verified and committed Prime Backup source version {} as snapshot {id}",
-                number(6)?
-            );
-        }
         ("prime-import-db", 4 | 6 | 8) => {
             let mut memory = None;
             let mut cache = None;

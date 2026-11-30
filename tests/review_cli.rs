@@ -81,7 +81,7 @@ fn retired_indexes_are_never_opened_or_upgraded() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let world = tmp.path().join("world");
     fs::create_dir(&world)?;
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let repo = tmp.path().join(format!("v{version}"));
         fs::create_dir(&repo)?;
         let index = repo.join("vault.db");

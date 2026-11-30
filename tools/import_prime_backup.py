@@ -180,10 +180,10 @@ def check_vault_format(repo: Path, conn: sqlite3.Connection) -> None:
     # 仅识别格式。目录校验和、已发布代次及卷边界仍由持锁的 Rust 后端验证。
     if (not (repo / "packs").is_dir()
             or conn.execute("PRAGMA application_id").fetchone() != (0x41564C54,)
-            or conn.execute("PRAGMA user_version").fetchone() != (3,)):
+            or conn.execute("PRAGMA user_version").fetchone() != (301,)):
         raise ValueError("destination must be a v3 Anvil Vault repository")
     with (repo / "CURRENT.avc").open("rb") as catalog:
-        if catalog.read(8) != b"AVCAT003":
+        if catalog.read(8) != b"AVCAT3N1":
             raise ValueError("unsupported Anvil Vault catalog format")
 
 
@@ -539,7 +539,7 @@ def main(observer=None) -> int:
                             run["resumed_this_run"] += 1
                             print(
                                 f"[{event['index']}/{event['total']}] Prime #{backup_id} "
-                                f"already maps to snapshot {event['snapshot_id']}",
+                                f"already published as snapshot {event['snapshot_id']}",
                                 flush=True,
                             )
                         save_partial_report()

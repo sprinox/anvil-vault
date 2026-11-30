@@ -3,12 +3,13 @@ use crate::{
     tree,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{collections::VecDeque, fs, path::Path, time::Duration};
 
 pub type Key = [u8; 32];
 const APP_ID: i32 = 0x41564c54;
-const FORMAT_VERSION: i32 = 3;
+// v3 分卷，原生快照目录第 1 版；旧测试索引须在 SQLite 打开之前拒绝。
+const FORMAT_VERSION: i32 = 301;
 const DB: &str = "vault.db";
 pub const DEFAULT_CONFIG: &str = "# Anvil Vault v3\ncompression=zstd\npreprocess=exact-zlib\nworkers=auto\n# Optional backup budgets in MiB\n# memory_mib=4096\n# mca_cache_mib=512\n# Unix online backups: full (default), mtime, watch; see docs/SERVICE.md\n# unix_tracking=full\n";
 pub const MAX_REGION_DELTAS: usize = 12;
@@ -757,117 +758,6 @@ pub fn publish_at_with_metadata(
     )?;
     adjust(db, &root, 1)?;
     Ok(id)
-}
-
-fn check_prime_source(db: &Connection, source: &str, fingerprint: &Key) -> Result<()> {
-    let found: Option<Key> = db
-        .query_row(
-            "SELECT fingerprint FROM prime_import_sources WHERE source=?",
-            [source],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(found) = found {
-        ensure!(
-            found == *fingerprint,
-            "Prime Backup source changed since import began"
-        );
-    }
-    Ok(())
-}
-
-pub fn prime_import_status(
-    db: &Connection,
-    source: &str,
-    fingerprint: &Key,
-    source_id: i64,
-    source_created: i64,
-) -> Result<Option<i64>> {
-    check_prime_source(db, source, fingerprint)?;
-    let known_source: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM prime_import_sources WHERE source=?)",
-        [source],
-        |r| r.get(0),
-    )?;
-    if !known_source {
-        let has_snapshots: bool =
-            db.query_row("SELECT EXISTS(SELECT 1 FROM snapshots)", [], |r| r.get(0))?;
-        let has_other_sources: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM prime_import_sources)",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            !has_snapshots && !has_other_sources,
-            "Prime Backup import must start in an empty repository"
-        );
-    }
-    let row: Option<(i64, Option<i64>)> = db
-        .query_row(
-            "SELECT source_created,snapshot FROM prime_imports WHERE source=? AND source_id=?",
-            params![source, source_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((created, snapshot_id)) = row else {
-        return Ok(None);
-    };
-    ensure!(
-        created == source_created,
-        "Prime Backup metadata changed for source backup {source_id}"
-    );
-    let snapshot_id = snapshot_id
-        .context("mapped Prime Backup snapshot was deleted; resume into a new repository")?;
-    snapshot(db, snapshot_id)?;
-    Ok(Some(snapshot_id))
-}
-
-pub fn record_prime_import(
-    db: &Connection,
-    source: &str,
-    fingerprint: &Key,
-    source_id: i64,
-    source_created: i64,
-    snapshot_id: i64,
-) -> Result<()> {
-    check_prime_source(db, source, fingerprint)?;
-    db.execute(
-        "INSERT INTO prime_import_sources(source,fingerprint) VALUES(?,?) ON CONFLICT(source) DO NOTHING",
-        params![source, fingerprint],
-    )?;
-    check_prime_source(db, source, fingerprint)?;
-    let latest_imported_source_id: Option<i64> = db.query_row(
-        "SELECT max(source_id) FROM prime_imports WHERE source=?",
-        [source],
-        |r| r.get(0),
-    )?;
-    if let Some(latest) = latest_imported_source_id {
-        ensure!(
-            source_id > latest,
-            "Prime Backup versions must be imported in ascending ID order"
-        );
-        let latest_snapshot: Option<i64> = db.query_row(
-            "SELECT max(snapshot) FROM prime_imports WHERE source=?",
-            [source],
-            |r| r.get(0),
-        )?;
-        let previous_repository_latest: Option<i64> = db.query_row(
-            "SELECT max(id) FROM snapshots WHERE id<?",
-            [snapshot_id],
-            |r| r.get(0),
-        )?;
-        let repository_latest: Option<i64> =
-            db.query_row("SELECT max(id) FROM snapshots", [], |r| r.get(0))?;
-        ensure!(
-            latest_snapshot == previous_repository_latest && repository_latest == Some(snapshot_id),
-            "another snapshot was committed after the Prime Backup import; stop writers and resume"
-        );
-    }
-    db.execute(
-        "INSERT INTO prime_imports(source,source_id,source_created,snapshot) VALUES(?,?,?,?)",
-        params![source, source_id, source_created, snapshot_id],
-    )?;
-    Ok(())
 }
 
 /// Read columns id, created, root, seal, kind, note, metadata_seal in this order.

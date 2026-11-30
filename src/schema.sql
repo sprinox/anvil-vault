@@ -44,19 +44,6 @@ CREATE TABLE snapshots (
 ) STRICT;
 CREATE INDEX snapshot_roots ON snapshots(root);
 
-CREATE TABLE prime_import_sources (
-    source      TEXT PRIMARY KEY,
-    fingerprint BLOB NOT NULL CHECK(length(fingerprint) = 32)
-) STRICT, WITHOUT ROWID;
--- 删除目标快照后保留源版本行，snapshot=NULL 表示用户已删除该映射的快照。
-CREATE TABLE prime_imports (
-    source         TEXT NOT NULL REFERENCES prime_import_sources(source),
-    source_id      INTEGER NOT NULL CHECK(source_id > 0),
-    source_created INTEGER NOT NULL,
-    snapshot       INTEGER UNIQUE REFERENCES snapshots(id),
-    PRIMARY KEY(source, source_id)
-) STRICT, WITHOUT ROWID;
-
 -- 回执与仓库变更一起发布，服务进程重启后可据此确认请求结果。
 CREATE TABLE service_receipts (
     request TEXT PRIMARY KEY,

@@ -22,7 +22,7 @@ Stop Prime Backup/MCDR and let its database close normally. The source must be P
   --report-json 'D:\reports\prime-import.json'
 ```
 
-Keep the source and repository in separate, disjoint directories. Do not run Prime Backup or another writer against either tree during import. A failed or interrupted run can be resumed with the same arguments; do not insert other snapshots into the destination between runs.
+Keep the source and repository in separate, disjoint directories. Do not run Prime Backup or another writer against either tree during import. A failed or interrupted run can be resumed with the same arguments; keep the sibling `test-repo.prime-import-state` file, and do not move the destination or change its snapshot history between runs. Once verification succeeds, the source, reports and checkpoint are not needed to use the native repository. Previous test repositories are not upgraded; initialize a fresh destination.
 
 ## Reports
 

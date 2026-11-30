@@ -38,9 +38,9 @@ class PrimeBackupInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / "packs").mkdir()
-            (repo / "CURRENT.avc").write_bytes(b"AVCAT003")
+            (repo / "CURRENT.avc").write_bytes(b"AVCAT3N1")
             index = repo / "vault.db"
-            for version in (1, 2):
+            for version in (1, 2, 3):
                 with closing(sqlite3.connect(index)) as db:
                     db.execute("PRAGMA application_id=0x41564c54")
                     db.execute(f"PRAGMA user_version={version}")
@@ -328,11 +328,10 @@ class PrimeBackupInventoryTests(unittest.TestCase):
                 snapshots = vault.execute(
                     "SELECT id,created FROM snapshots ORDER BY id"
                 ).fetchall()
-                mapping = vault.execute(
-                    "SELECT source_id,snapshot FROM prime_imports ORDER BY source_id"
-                ).fetchall()
+                self.assertEqual(vault.execute(
+                    "SELECT name FROM sqlite_schema WHERE name GLOB 'prime_import*'"
+                ).fetchall(), [])
             self.assertEqual(snapshots, [(1, 100), (2, 101)])
-            self.assertEqual(mapping, [(2, 1), (9, 2)])
             self.assertEqual(db.read_bytes(), original)
 
             restored = root / "restored"
@@ -342,6 +341,7 @@ class PrimeBackupInventoryTests(unittest.TestCase):
 
             report_path = root / "report.json"
             report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual([(r["prime_backup_id"], r["snapshot_id"]) for r in report["snapshots"]], [(2, 1), (9, 2)])
             self.assertTrue(report_path.with_suffix(".csv").is_file())
             self.assertEqual(report["source_storage"]["file_count"], 5)
             self.assertEqual(report["history"]["measured_snapshot_count"], 2)
@@ -378,6 +378,23 @@ class PrimeBackupInventoryTests(unittest.TestCase):
             )
             with report_path.with_suffix(".csv").open(encoding="utf-8", newline="") as report_file:
                 self.assertEqual(len(list(csv.DictReader(report_file))), 2)
+
+            # 模拟把仓库单独交给另一台机器：不带 PB、报告、断点或 SQLite 索引。
+            detached = root / "native-only"
+            shutil.copytree(repo, detached, ignore=shutil.ignore_patterns("vault.db"))
+            source.rename(root / "offline-pb")
+            (root / "vault.prime-import-state").unlink()
+            def native(*args):
+                return subprocess.run([exe, args[0], detached, *args[1:]], check=True, capture_output=True)
+            native("rebuild-index")
+            native("verify")
+            native("restore", "2", root / "independent-restore")
+            self.assertEqual((root / "independent-restore/world/a.txt").read_bytes(), b"bravo")
+            native("delete", "1")
+            native("compact")
+            self.assertEqual(native("backup", restored).stdout.strip(), b"3")
+            native("verify")
+
 
     @unittest.skipUnless(os.environ.get("ANVIL_VAULT_EXE"), "set ANVIL_VAULT_EXE for CLI integration")
     def test_missing_pack_writes_partial_report_and_preserves_prior_snapshot(self):

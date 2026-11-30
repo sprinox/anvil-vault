@@ -58,11 +58,6 @@ pub fn delete_request(
     ensure!(lo > 0 && hi >= lo, "invalid inclusive range");
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     audit_references(&tx)?;
-    // 保留已删除的源版本映射，使断点续传能区分主动删除和从未导入。
-    tx.execute(
-        "UPDATE prime_imports SET snapshot=NULL WHERE snapshot BETWEEN ? AND ?",
-        [lo, hi],
-    )?;
     tx.execute_batch("CREATE TEMP TABLE removed(root BLOB PRIMARY KEY, n INTEGER) WITHOUT ROWID;")?;
     tx.execute("INSERT INTO removed SELECT root,count(*) FROM snapshots WHERE id BETWEEN ? AND ? GROUP BY root",[lo,hi])?;
     let count = tx.execute("DELETE FROM snapshots WHERE id BETWEEN ? AND ?", [lo, hi])?;
