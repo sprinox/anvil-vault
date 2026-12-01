@@ -221,14 +221,18 @@ impl Drop for Server {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    fn stream_pair() -> io::Result<(std::os::unix::net::UnixStream, Socket)> {
+        let (writer, reader) = std::os::unix::net::UnixStream::pair()?;
+        Ok((writer, std::os::fd::OwnedFd::from(reader).into()))
+    }
+    #[cfg(unix)]
     #[test]
     fn read_queued_reply_after_peer_exit() -> Result<()> {
-        use std::os::unix::net::UnixStream;
-        let (mut writer, reader) = UnixStream::pair()?;
+        let (mut writer, mut reader) = stream_pair()?;
         writer.write_all(b"\0\0\0\x03abc")?;
         drop(writer); // 先关闭，确保不会靠线程调度偶然通过。
         assert_eq!(
-            read_frame(&mut reader.into(), RESPONSE, Duration::from_secs(2))?,
+            read_frame(&mut reader, RESPONSE, Duration::from_secs(2))?,
             b"abc"
         );
         Ok(())
@@ -236,10 +240,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stalled_partial_frame_times_out() -> Result<()> {
-        use std::os::unix::net::UnixStream;
-        let (mut writer, reader) = UnixStream::pair()?;
+        let (mut writer, mut reader) = stream_pair()?;
         writer.write_all(b"\0")?;
-        let err = read_frame(&mut reader.into(), RESPONSE, Duration::from_millis(50)).unwrap_err();
+        let err = read_frame(&mut reader, RESPONSE, Duration::from_millis(50)).unwrap_err();
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::TimedOut
