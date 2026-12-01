@@ -171,11 +171,11 @@ class Runtime:
             source.reply(f"持久请求：{data['id']} {data['op'].split()[0]} {data['phase']}")
         source.reply('后端未释放世界请求：' + self.peer.active())
 
-    def preflight(self):
+    def preflight(self, *, rollback=False):
         self.check_open()
         if self.server.get_plugin_instance('prime_backup') is not None:
             raise RuntimeError('请先卸载 Prime Backup，再由 Anvil Vault 接管世界')
-        active = self.peer.active()
+        active = self.peer.active(rollback=rollback)
         if active != '-':
             raise RuntimeError('后端尚有未释放的世界请求 ' + active)
 
@@ -276,7 +276,7 @@ class Runtime:
         return value
 
     def world(self, source, note='', *, target=None, automatic=False):
-        self.preflight()
+        self.preflight(rollback=target is not None)
         if target is not None:
             item = self.peer.latest() if target == 0 else self.peer.snapshot(target)
             if item.kind == 'imported' and not self.cfg['allow_imported_rollback']:
@@ -284,7 +284,8 @@ class Runtime:
             self.confirm(source, '回滚', item)
             target = item.id
             op = f'rollback {target}'
-            self.preflight()
+            # 确认和倒计时期间后端可能重启；写日志、停服前重新问一次。
+            self.preflight(rollback=True)
         else:
             raw = note.encode()
             if len(raw) > 4096:

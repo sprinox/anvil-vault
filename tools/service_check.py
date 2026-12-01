@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def check(exe, tmp, region):
-    repo, world = tmp / 'repo', tmp / 'world'
+    repo, world = tmp / 'anvil-vault-repo', tmp / 'world'
     world.mkdir()
     (world / 'level.dat').write_bytes(b'first')
     (world / 'session.lock').write_bytes(b'not a save')
@@ -25,7 +25,7 @@ def check(exe, tmp, region):
         shutil.copyfile(region, world / 'region' / 'r.0.0.mca')
 
     def run(cmd, *args, ok=True):
-        p = sp.run([exe, cmd, repo, *args], capture_output=True, text=True, encoding='utf-8', timeout=15)
+        p = sp.run([exe, cmd, *args], cwd=tmp, capture_output=True, text=True, encoding='utf-8', timeout=15)
         assert (p.returncode == 0) == ok, (p.args, p.stderr, p.stdout)
         return p.stdout.rstrip('\r\n')
 
@@ -45,7 +45,7 @@ def check(exe, tmp, region):
             return db.execute('select root from snapshots where id=?', (snap,)).fetchone()[0]
 
     def serve():
-        p = sp.Popen([exe, 'serve', repo, world, '--allow-rollback'], stdout=sp.PIPE, text=True)
+        p = sp.Popen([exe, 'serve', world], cwd=tmp, stdout=sp.PIPE, text=True)
         assert p.stdout.readline().startswith('AV1\t-\tready\t'), p.poll()
         return p
 
@@ -56,6 +56,8 @@ def check(exe, tmp, region):
         assert ctl('health')[2] == 'online'
         run('start', world, ok=False)
         inst = ctl('world-info')[1]
+        assert ctl('world-info', inst, 'rollback')[2:] == ['-', 'rollback-check', 'info', '-']
+        ctl('world-info', '0' * 32, 'rollback', ok=False)
         ctl('submit', 'unprepared', 'backup', ok=False)
         ctl('submit', 'unprepared', 'rollback', '1', ok=False)
         ctl('world-submit', inst, 'wrong-phase', 'stopped', 'backup', ok=False)
@@ -216,10 +218,22 @@ def check(exe, tmp, region):
         submit('verify', 'verify', '--after', 'prune'); done('verify')
         submit('stop', 'stop'); done('stop'); assert daemon.wait(timeout=5) == 0
         assert ctl('health')[2] == 'offline'
-        assert run('start', world).startswith('AV1\t-\tready\t')
+        ctl('world-info', inst, 'rollback', ok=False)  # No offline authorization.
+        run('start', world, '--allow-rollback', '--no-rollback', ok=False)
+        assert run('start', world, '--no-rollback').startswith('AV1\t-\tready\t')
         try:
-            ctl('world-submit', inst, 'no-rollback', 'stopped', 'rollback', n1)
-            assert ctl('wait', 'no-rollback', '2000')[2] == 'failed'
+            ctl('world-info', inst, 'rollback', ok=False)
+            ctl('world-submit', inst, 'no-rollback', 'stopped', 'rollback', n1, ok=False)
+            ctl('status', 'no-rollback', ok=False)
+            assert ctl('world-info')[5] == '-'
+            # Changing the startup policy must not hide existing durable receipts.
+            assert ctl('world-submit', inst, 'back', 'stopped', 'rollback', n1)[4] == 'released'
+            jvm.stdin.close(); jvm.stdout.close()
+            jvm = sp.Popen(['java', '-cp', tmp, 'PeerHarness', exe, repo, world, inst], stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+            java(f'blocked-rollback denied {n1}', 'writing:keep-this')
+            ctl('status', 'denied', ok=False)
+            backup('still-enabled', value='keep-this')
+            jvm.stdin.write('exit\n'); jvm.stdin.flush(); assert jvm.wait(timeout=10) == 0
         finally:
             submit('stop2', 'stop'); done('stop2')
         for _ in range(50):

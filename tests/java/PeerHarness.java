@@ -86,6 +86,10 @@ public final class PeerHarness implements VaultPeer.World {
                         System.out.println("metadata-ok");
                         continue;
                     }
+                    case "blocked-rollback" -> {
+                        try { peer.rollback(f[1], Long.parseLong(f[2])); throw new AssertionError("rollback accepted"); }
+                        catch (IOException e) { if (!e.getMessage().contains("--no-rollback")) throw e; }
+                    }
                     case "rollback" -> peer.rollback(f[1], Long.parseLong(f[2]));
                     case "poll" -> {
                         var r = peer.step(Integer.parseInt(f[1]));

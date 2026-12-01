@@ -107,6 +107,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(self.rt.journal.path.exists())
         self.assertEqual(self.rt.peer.message.call_count, 1)
 
+    def test_disabled_back_has_no_side_effects(self):
+        for target in (0, 1):
+            self.rt.peer.active.side_effect = TransportError('rollback disabled (--no-rollback)')
+            with self.assertRaisesRegex(TransportError, '--no-rollback'):
+                self.rt.world(self.src, target=target)
+            self.rt.peer.active.assert_called_with(rollback=True)
+            self.rt.peer.latest.assert_not_called()
+            self.rt.peer.snapshot.assert_not_called()
+            self.rt.confirm.assert_not_called()
+            self.game.stop.assert_not_called()
+            self.rt.peer.message.assert_not_called()
+            self.assertFalse(self.rt.journal.path.exists())
+
+    def test_rollback_rechecks_policy_after_confirmation(self):
+        self.rt.peer.active.side_effect = ['-', TransportError('rollback disabled (--no-rollback)')]
+        with self.assertRaisesRegex(TransportError, '--no-rollback'):
+            self.rt.world(self.src, target=1)
+        self.rt.confirm.assert_called_once()
+        self.rt.peer.active.assert_called_with(rollback=True)
+        self.game.stop.assert_not_called()
+        self.assertFalse(self.rt.journal.path.exists())
+
     def test_nonzero_stop_never_submits(self):
         self.game.stop.side_effect = lambda: self.stop(9)
         with self.assertRaisesRegex(RuntimeError, '退出码 9'):

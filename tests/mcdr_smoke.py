@@ -36,7 +36,7 @@ for line in sys.stdin:
 '''
 
 
-def run(root, exe, package):
+def run(root, exe, package, *, allow_rollback):
     def cli(*args):
         return subprocess.check_output([exe, *args], cwd=root, encoding='utf8', timeout=15).strip()
     def ctl(*args):
@@ -60,7 +60,8 @@ def run(root, exe, package):
     shutil.copy(package, root / 'plugins')
     plugin = root / 'config' / 'anvil_vault'
     plugin.mkdir(parents=True)
-    with subprocess.Popen([exe, 'serve', repo, world, '--allow-rollback'], stdout=subprocess.PIPE) as daemon:
+    flags = [] if allow_rollback else ['--no-rollback']
+    with subprocess.Popen([exe, 'serve', repo, world, *flags], stdout=subprocess.PIPE) as daemon:
         try:
             assert b'ready' in daemon.stdout.readline()
             inst = ctl('world-info').split('\t')[1]
@@ -95,6 +96,10 @@ def run(root, exe, package):
                 assert not (plugin / 'pending.json').exists()
             try:
                 expect('Done (0.200s)')
+                if not allow_rollback:
+                    send('!!av back')  # Even with no snapshots this must reject the policy first.
+                    expect('--no-rollback')
+                    terminal()
                 send('!!av make example 中文')
                 expect('await-flush')
                 assert ctl('world-list', inst, '0', '10').endswith('\tdone\t-')
@@ -103,6 +108,13 @@ def run(root, exe, package):
                 send('ack-flush')
                 expect('备份完成 #1')
                 terminal()
+                if not allow_rollback:
+                    send('!!av back 1')
+                    expect('--no-rollback')
+                    terminal()
+                    send('stop')
+                    assert proc.wait(timeout=20) == 0
+                    return
                 send('!!av list')
                 expect('共 1 份备份')
                 expect('example 中文')
@@ -161,6 +173,7 @@ def run(root, exe, package):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(prefix='avm') as directory:
-        run(Path(directory), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    for allowed in (False, True):
+        with tempfile.TemporaryDirectory(prefix='avm') as directory:
+            run(Path(directory), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), allow_rollback=allowed)
     print('MCDR packed-plugin smoke passed')

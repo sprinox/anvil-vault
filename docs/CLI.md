@@ -2,6 +2,17 @@
 
 下文用 `REPO` 表示备份仓库，`SOURCE` 表示源目录，`ID` 是 `backup` 成功后输出的备份号。示例中的命令名在 Windows PowerShell 下可写作 `.\anvil-vault.exe`。
 
+所有命令的 `REPO` 都可以省略，默认用**当前工作目录**下的 `anvil-vault-repo`，不是可执行文件所在目录。只有 `init` 创建新仓库；其余命令找不到仓库就报错，不会另建一个。指定仓库时，原有位置参数写法不变，也可以在子命令后写 `--repo PATH`。例如：
+
+```text
+anvil-vault init
+anvil-vault start world
+anvil-vault ctl world-info
+anvil-vault ctl --repo D:\mc-history world-info
+```
+
+`ctl` 省略仓库时，紧随其后的词是控制命令。如果仓库目录叫 `jobs`、`health` 或以 `world-` 开头，用 `ctl --repo jobs health` 或 `ctl ./jobs health` 明确指定。路径以 `--` 开头时也请加 `./` 前缀。定时任务和启动器建议使用绝对仓库路径，避免切换工作目录后选错库。
+
 ## 从源码构建
 
 在项目根目录使用 Rust stable，执行 `cargo build --release --locked`。Windows 使用 MSVC 工具链，生成 `target/release/anvil-vault.exe`；Linux 和 macOS 生成 `target/release/anvil-vault`。Windows 构建使用静态 CRT。Linux 如需静态版本，使用 `x86_64-unknown-linux-musl` 目标和 musl C 工具链。各平台的构建和检查命令见 [CI 配置](../.github/workflows/check.yml)。

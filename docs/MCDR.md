@@ -4,9 +4,9 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 
 ## 安装与首次验证
 
-1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、支持 UDS / AVP2 的 `anvil-vault`（本仓库 `edc7177` 起）。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
-2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD --allow-rollback`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。仅做备份时可省略回滚开关，此时请避免执行 `back`，因为 AVP2 在服务端执行回滚任务时才检查开关。
-3. 把 `AnvilVault-v0.1.0.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
+1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、与插件同一版本的 `anvil-vault`。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
+2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。回滚默认启用。只做备份时用 `start REPO WORLD --no-rollback`：`!!av back` 和 `!!av back ID` 会在选择快照、请求确认、倒计时或停服之前被拒绝，不生成 `pending.json`。后端离线或不支持预检时也不会停服。原有只靠省略开关来禁用回滚的启动脚本，更新时务必补上 `--no-rollback`。
+3. 把 `AnvilVault-v0.1.0.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
 4. 执行 `!!av status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
 
 最小配置示意，替换为 `world-info` 给出的实际实例号。

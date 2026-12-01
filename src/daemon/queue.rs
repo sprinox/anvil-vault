@@ -137,27 +137,17 @@ fn emit(out: &mut dyn Write, id: &str, state: &str, result: &str) -> Result<()> 
     writeln!(out, "AV1\t{id}\t{state}\t{}", escape(result))?;
     Ok(())
 }
-pub fn submit(
-    out: &mut dyn Write,
-    db: &mut Connection,
-    id: &str,
-    args: &[&str],
-    ready: Option<(&str, &str)>,
-) -> Result<()> {
-    let (_, state, result) = enqueue(db, id, args, ready)?;
-    if let Some((inst, _)) = ready {
-        super::peer::report(out, db, inst, id, 0)?;
-    } else {
-        emit(out, id, &state, &result)?;
-    }
-    Ok(())
+pub struct WorldReady<'a> {
+    pub instance: &'a str,
+    pub phase: &'a str,
+    pub allow_rollback: bool,
 }
 
 pub fn enqueue(
     db: &mut Connection,
     id: &str,
     args: &[&str],
-    ready: Option<(&str, &str)>,
+    ready: Option<WorldReady<'_>>,
 ) -> Result<(String, String, String)> {
     valid_id(id)?;
     let (args, dep) = if let [args @ .., "--after", d] = args {
@@ -176,11 +166,11 @@ pub fn enqueue(
         None
     };
     ensure!(
-        ready.map(|(_, phase)| phase) == required,
+        ready.as_ref().map(|w| w.phase) == required,
         "world operations require world-submit with the matching Java preparation"
     );
-    if let Some((inst, _)) = ready {
-        super::peer::instance(&tx, inst)?;
+    if let Some(w) = &ready {
+        super::peer::instance(&tx, w.instance)?;
     }
     let old: Option<(String, Option<String>)> = tx
         .query_row("SELECT op,dep FROM jobs WHERE req=?", [id], |r| {
@@ -193,6 +183,13 @@ pub fn enqueue(
             "request id already bound to a different operation"
         );
     } else {
+        // 已有请求仍可用原 ID 重取回执；禁用策略只阻止新回滚进入队列。
+        if required == Some("stopped") {
+            ensure!(
+                ready.as_ref().is_some_and(|w| w.allow_rollback),
+                super::ROLLBACK_DISABLED
+            );
+        }
         ensure!(
             tx.query_one("SELECT v='1' FROM settings WHERE k='accepting'", [], |r| {
                 r.get::<_, bool>(0)
@@ -232,7 +229,10 @@ pub fn enqueue(
 }
 pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Result<()> {
     match args {
-        ["submit", id, rest @ ..] => submit(out, db, id, rest, None),
+        ["submit", id, rest @ ..] => {
+            let (_, state, result) = enqueue(db, id, rest, None)?;
+            emit(out, id, &state, &result)
+        }
         ["status", id] => {
             let (s, r) = line(db, id)?;
             emit(out, id, &s, &r)?;

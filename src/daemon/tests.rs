@@ -178,7 +178,13 @@ fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<
     let mut q = queue::open(tmp.path(), false)?;
     let get = |q: &mut Connection| -> Result<String> {
         let mut out = Vec::new();
-        peer::control(&mut out, q, tmp.path(), &["world-warning", &inst, "job"])?;
+        peer::control(
+            &mut out,
+            q,
+            tmp.path(),
+            &["world-warning", &inst, "job"],
+            true,
+        )?;
         Ok(String::from_utf8(out)?)
     };
     assert!(get(&mut q)?.ends_with("\tinfo\t\n"));

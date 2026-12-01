@@ -95,9 +95,21 @@ pub fn control(
     q: &mut Connection,
     repo: &std::path::Path,
     args: &[&str],
+    allow_rollback: bool,
 ) -> Result<()> {
     match args {
-        ["world-info"] => {
+        ["world-info"] | ["world-info", _, "rollback"] => {
+            let op = if let [_, inst, "rollback"] = args {
+                instance(q, inst)?;
+                ensure!(allow_rollback, super::ROLLBACK_DISABLED);
+                ensure!(
+                    setting(q, "accepting")? == "1",
+                    "service is draining or stopped"
+                );
+                "rollback-check"
+            } else {
+                "info"
+            };
             let active: Option<String> = q
                 .query_row("SELECT req FROM world_jobs WHERE released=0", [], |r| {
                     r.get(0)
@@ -107,14 +119,20 @@ pub fn control(
                 out,
                 &setting(q, "instance")?,
                 "-",
-                "info",
+                op,
                 "info",
                 active.as_deref().unwrap_or("-"),
             )?;
             Ok(())
         }
         ["world-submit", inst, id, phase, op @ ..] => {
-            queue::submit(out, q, id, op, Some((inst, phase)))
+            let ready = queue::WorldReady {
+                instance: inst,
+                phase,
+                allow_rollback,
+            };
+            queue::enqueue(q, id, op, Some(ready))?;
+            report(out, q, inst, id, 0)
         }
         ["world-wait", inst, id, ms] => report(out, q, inst, id, ms.parse()?),
         ["world-admin-submit", inst, id, op @ ..] => {

@@ -14,6 +14,60 @@ fn cli(args: &[&str], repo: &Path, tail: &[&Path]) -> Result<Output> {
 }
 
 #[test]
+fn optional_repo_resolves_from_cwd_without_initializing_or_crossing_repos() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cwd = tmp.path();
+    fs::create_dir(cwd.join("world"))?;
+    fs::write(cwd.join("world/level.dat"), b"world bytes")?;
+    let run = |args: &[&str], ok: bool| -> Result<String> {
+        let p = Command::new(env!("CARGO_BIN_EXE_anvil-vault"))
+            .current_dir(cwd)
+            .args(args)
+            .output()?;
+        ensure!(
+            p.status.success() == ok,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&p.stderr)
+        );
+        Ok(String::from_utf8(p.stdout)?.trim().to_owned())
+    };
+    run(&["list"], false)?;
+    assert!(!cwd.join("anvil-vault-repo").exists());
+    run(&["init"], true)?;
+    run(&["init"], false)?;
+    run(&["init", "--repo", "jobs"], true)?;
+    assert_eq!(
+        run(&["backup", "world", "--note", "--repo", "--strict"], true)?,
+        "1"
+    );
+    run(&["backup", "world", "--note"], false)?;
+    run(
+        &["start", "world", "--allow-rollback", "--no-rollback"],
+        false,
+    )?;
+    assert_eq!(
+        run(&["list"], true)?,
+        run(&["list", "anvil-vault-repo"], true)?
+    );
+    assert!(run(&["snapshot-info", "1"], true)?.ends_with("manual\t2d2d7265706f"));
+    assert!(run(&["list", "jobs"], true)?.is_empty());
+    run(&["verify", "--memory-mib", "256"], true)?;
+    run(&["restore", "1", "restored"], true)?;
+    assert_eq!(fs::read(cwd.join("restored/level.dat"))?, b"world bytes");
+    // 显式仓库即使与 ctl 子命令同名，也不能误查默认仓库。
+    run(&["start", "--repo", "jobs", "world", "--no-rollback"], true)?;
+    let info = run(&["ctl", "--repo", "jobs", "world-info"], true);
+    run(&["ctl", "./jobs", "submit", "finish", "stop"], true)?;
+    let done = run(&["ctl", "--repo", "jobs", "wait", "finish", "5000"], true)?;
+    assert!(done.contains("\tdone\t"));
+    assert!(info?.starts_with("AVP2\t"));
+    run(&["delete", "--repo", "jobs", "1"], false)?;
+    run(&["delete-range", "1", "1"], true)?;
+    assert!(run(&["list"], true)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn conflicting_cli_exits_before_reading_source_and_os_releases_lock() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("vault");

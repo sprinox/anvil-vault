@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+const ROLLBACK_DISABLED: &str = "rollback disabled (--no-rollback)";
+
 fn singleton(repo: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -300,10 +302,8 @@ impl Service {
                 Ok(out.display().to_string())
             }
             ["rollback", n] => {
-                ensure!(
-                    self.allow_rollback,
-                    "rollback disabled; start with --allow-rollback only with a managed launcher"
-                );
+                // 入队后可能以另一策略重新启动；执行前仍须核对本次启动的策略。
+                ensure!(self.allow_rollback, ROLLBACK_DISABLED);
                 self.tracker.reset();
                 ensure!(
                     self.world.canonicalize()? == self.world,
@@ -459,7 +459,13 @@ fn offline_command(args: &[&str]) -> bool {
         ["health" | "jobs"] | ["resolve-rollback" | "status", _] | ["wait", _, ..]
     )
 }
-fn dispatch(repo: &Path, args: &[&str], out: &mut dyn Write, online: bool) -> Result<()> {
+fn dispatch(
+    repo: &Path,
+    args: &[&str],
+    out: &mut dyn Write,
+    rollback_policy: Option<bool>,
+) -> Result<()> {
+    let online = rollback_policy.is_some();
     let mut db = queue::open(repo, false)?;
     let args = if let ["admin", inst, operation @ ..] = args {
         peer::instance(&db, inst)?;
@@ -490,7 +496,13 @@ fn dispatch(repo: &Path, args: &[&str], out: &mut dyn Write, online: bool) -> Re
             )?;
             Ok(())
         }
-        [x, ..] if x.starts_with("world-") => peer::control(out, &mut db, repo, args),
+        [x, ..] if x.starts_with("world-") => peer::control(
+            out,
+            &mut db,
+            repo,
+            args,
+            rollback_policy.context("world command requires a live daemon")?,
+        ),
         ["wait", id, ..] if !online => queue::control(out, &mut db, &["status", id]),
         _ => queue::control(out, &mut db, args),
     }
@@ -508,9 +520,6 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         let _lock = store::job_lock(&repo, false)?;
         store::open(&repo)?;
     }
-    if cmd == "start" {
-        return start(&repo, args);
-    }
     let text = args
         .iter()
         .map(|x| x.to_str().context("expected UTF-8 argument"))
@@ -521,7 +530,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         if offline_command(&text)
             && let Ok(_lock) = singleton(&repo)
         {
-            return dispatch(&repo, &text, &mut out, false);
+            return dispatch(&repo, &text, &mut out, None);
         }
         return match ipc::call(&repo, &text) {
             Ok(reply) => Ok(out.write_all(&reply)?),
@@ -531,7 +540,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                 // stop 已持久提交时监听器可能刚关闭，等服务释放锁再读终态。
                 for _ in 0..25 {
                     if let Ok(_lock) = singleton(&repo) {
-                        return dispatch(&repo, &text, &mut out, false);
+                        return dispatch(&repo, &text, &mut out, None);
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -540,10 +549,14 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
             Err(err) => Err(err),
         };
     }
-    ensure!(
-        matches!(text.as_slice(), [_] | [_, "--allow-rollback"]),
-        "serve REPO WORLD [--allow-rollback]"
-    );
+    let allow_rollback = match text.as_slice() {
+        [_] | [_, "--allow-rollback"] => true,
+        [_, "--no-rollback"] => false,
+        _ => bail!("start|serve [REPO] WORLD [--no-rollback | --allow-rollback]"),
+    };
+    if cmd == "start" {
+        return start(&repo, args);
+    }
     let _owner = singleton(&repo)?;
     let mut q = queue::open(&repo, true)?;
     if let Some(id) = peer::fence(&q)? {
@@ -575,9 +588,9 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         repo,
         world,
         instance,
-        allow_rollback: text.len() == 2,
+        allow_rollback,
     };
-    let _ipc = ipc::Server::start(&s.repo)?;
+    let _ipc = ipc::Server::start(&s.repo, allow_rollback)?;
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {

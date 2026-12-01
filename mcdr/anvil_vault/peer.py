@@ -66,8 +66,11 @@ class Peer:
         value = re.sub(r'%(.{0,2})', lambda m: escapes[m[1]], fields[5])
         return fields[4], value
 
-    def active(self):
-        state, value = self.message('-', 'info', 'world-info')
+    def active(self, *, rollback=False):
+        if rollback:
+            state, value = self.message('-', 'rollback-check', 'world-info', self.instance, 'rollback')
+        else:
+            state, value = self.message('-', 'info', 'world-info')
         if state != 'info':
             raise ValueError('world-info 回执无效')
         return value

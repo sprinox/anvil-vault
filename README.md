@@ -15,6 +15,8 @@ Anvil Vault 给 Minecraft Java 版的世界存档做增量备份，也能备份�
 .\anvil-vault.exe restore D:\mc-history 1 D:\world-restored
 ```
 
+不写仓库路径也可以：在同一个工作目录依次运行 `anvil-vault init`、`anvil-vault backup D:\server\world`、`anvil-vault list`，备份会存到该目录下的 `anvil-vault-repo`。
+
 `init` 只做一次，以后再备份只要运行 `backup`。恢复时把 `1` 换成想要的备份号。`world-restored` 要用一个还不存在的目录名，这样恢复出来的是副本，不会覆盖原来的世界。
 
 ## 更多用法

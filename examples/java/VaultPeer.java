@@ -116,7 +116,7 @@ public final class VaultPeer {
     }
     public static long startBackend(Path exe, Path repo, Path world, boolean allowRollback) throws Exception {
         var args = new ArrayList<>(List.of(exe.toAbsolutePath().toString(), "start", repo.toAbsolutePath().toString(), world.toAbsolutePath().toString()));
-        if (allowRollback) args.add("--allow-rollback");
+        if (!allowRollback) args.add("--no-rollback");
         String[] f = execute(args).stripTrailing().split("\t", -1);
         if (f.length != 4 || !f[0].equals("AV1") || !f[1].equals("-") || !f[2].equals("ready")) throw new IOException("missing startup receipt");
         return positive(f[3]);
@@ -160,7 +160,8 @@ public final class VaultPeer {
         if (phase != Phase.IDLE) throw new IllegalStateException("world request pending");
         if (!job.matches("[A-Za-z0-9_-]{1,64}") || job.equals("-")) throw new IllegalArgumentException("invalid request ID");
         if (after != null && (!after.matches("[A-Za-z0-9_-]{1,64}") || after.equals("-") || after.equals(job))) throw new IllegalArgumentException("invalid prerequisite ID");
-        String[] info = message("-", "info", "world-info");
+        String[] info = snapshot == 0 ? message("-", "info", "world-info")
+                : message("-", "rollback-check", "world-info", instance, "rollback");
         if (!info[4].equals("info") || !info[5].equals("-")) throw new IllegalStateException("recover previous world request first");
         id = job; op = operation; prerequisite = after; target = snapshot; receipt = null;
         phase = Phase.HALTED; // A partially executed lifecycle callback must not be replayed.

@@ -8,12 +8,12 @@
 
 ```text
 anvil-vault init REPO
-anvil-vault start REPO WORLD --allow-rollback
+anvil-vault start REPO WORLD
 anvil-vault ctl REPO world-info
 anvil-vault ctl REPO health
 ```
 
-`start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve REPO WORLD [--allow-rollback]`。回滚默认禁用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 和 `ctl` 通过本地 Unix Domain Socket `REPO/service.sock` 向常驻 Rust 服务发送命令。Java 示例使用 JDK 17 的 `SocketChannel`，启动和离线恢复使用本地 CLI。`service-v2.db` 持久保存任务、依赖和释放状态。
+`start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve [REPO] WORLD`。`REPO` 省略时取当前工作目录下的 `anvil-vault-repo`。**回滚默认启用**；只做备份的部署请显式加 `--no-rollback`（旧脚本如果依靠省略开关来禁用，现在必须修改）。`--allow-rollback` 仍可显式传入，二者不能同时使用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 和 `ctl` 通过本地 Unix Domain Socket `REPO/service.sock` 向常驻 Rust 服务发送命令。Java 示例使用 JDK 17 的 `SocketChannel`，启动和离线恢复使用本地 CLI。`service-v2.db` 持久保存任务、依赖和释放状态。
 
 ### 套接字协议
 
@@ -31,7 +31,11 @@ Linux 和 macOS 使用私有仓库目录，并将套接字权限设为 `0600`。
 | 操作 | Java 提交前 | Rust 返回 `done` 之前 | Java 核验成功之后 |
 | --- | --- | --- | --- |
 | 在线备份 | `save-off`，执行 `save-all flush` 并等到所有保存、异步写入真正结束 | 提交快照和请求回执，结果为正整数快照号 | 执行 `save-on`，然后释放任务 |
-| 回滚 | 对实际游戏 JVM 发 `stop`，确认该进程已正常退出 | 严格全读并提交当前世界的保护快照，再持久恢复目标和切换目录；结果为 `target=N protection=P` | 校验 N 是请求的目标、P 是新保护快照，再启动服务器并释放任务 |
+| 回滚 | 回滚预检通过后，对实际游戏 JVM 发 `stop`，确认该进程已正常退出 | 严格全读并提交当前世界的保护快照，再持久恢复目标和切换目录；结果为 `target=N protection=P` | 校验 N 是请求的目标、P 是新保护快照，再启动服务器并释放任务 |
+
+回滚预检：在选择目标或请求确认前调用 `world-info INSTANCE rollback`，若经过人工确认或倒计时，停服前再查一次。该命令只向正在运行的守护进程查询，不建任务、不占用世界。禁用回滚、实例不符、服务正退出时返回错误。成功的 AVP2 回执为 `AVP2 / INSTANCE / - / rollback-check / info / 活动请求号或 -`；仅在实例匹配且活动请求为 `-` 时继续。错误、无法连接或不认识的回执均不得停服。普通 `world-info` 的格式不变。
+
+预检不是锁，也不授权重启游戏。如果在最后的检查之后守护进程崩溃或改策略重启，提交仍可能失败；若游戏已经停止，保持停服并按恢复流程核实。后端在禁用时拒绝新的回滚任务入队，仍可按原 ID 查询/重取已有回执；执行排队中的任务时再核对本次启动策略。
 
 以下是两次不同的调用时序；尖括号须替换。`world-submit` **只在上述准备完成后**发送。
 
