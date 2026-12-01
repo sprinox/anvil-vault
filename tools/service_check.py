@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 import sqlite3
 import subprocess as sp
+import sys
 import tempfile
 import time
 from contextlib import closing
@@ -62,7 +63,7 @@ def check(exe, tmp, region):
         ctl('submit', 'unprepared', 'rollback', '1', ok=False)
         ctl('world-submit', inst, 'wrong-phase', 'stopped', 'backup', ok=False)
         ctl('world-submit', '0' * 32, 'wrong-instance', 'saved', 'backup', ok=False)
-        sp.run(['javac', '--release', '17', '-d', tmp, ROOT/'examples/java/VaultPeer.java', ROOT/'tests/java/PeerHarness.java', ROOT/'tests/java/ReceiptCheck.java'], check=True, timeout=30)
+        sp.run(['javac', '-encoding', 'UTF-8', '--release', '17', '-d', tmp, ROOT/'examples/java/VaultPeer.java', ROOT/'tests/java/PeerHarness.java', ROOT/'tests/java/ReceiptCheck.java'], check=True, timeout=30)
         sp.run(['java', '-cp', tmp, 'ReceiptCheck'], check=True, timeout=30)
         jvm = sp.Popen(['java', '-cp', tmp, 'PeerHarness', exe, repo, world, inst], stdin=sp.PIPE, stdout=sp.PIPE, text=True)
 
@@ -253,6 +254,7 @@ if __name__ == '__main__':
     parser.add_argument('exe', type=lambda x: Path(x).resolve())
     parser.add_argument('--region', type=Path, help='also test a disposable copy of this real MCA file')
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='anvil-service-') as tmp:
+    # Leave room for the repository and socket name in Darwin's sockaddr_un.
+    with tempfile.TemporaryDirectory(prefix='anvil-service-', dir='/tmp' if sys.platform == 'darwin' else None) as tmp:
         check(args.exe, Path(tmp), args.region)
     print('service and independent JVM checks passed')

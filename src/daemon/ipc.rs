@@ -29,6 +29,22 @@ fn endpoint(repo: &Path) -> PathBuf {
     }
     repo.join("service.sock")
 }
+// Darwin 在对端关闭后会拒绝 setsockopt，即使完整响应仍在接收队列里。
+// 等待可读（含挂断）再由唯一的读者读取；不能把挂断本身当成 EOF。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_chunk(s: &mut Socket, buf: &mut [u8], left: Duration) -> io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if poll(&mut [PollFd::new(s, PollFlags::IN)], Some(&timeout))? == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    s.read(buf)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_chunk(s: &mut Socket, buf: &mut [u8], left: Duration) -> io::Result<usize> {
+    s.set_read_timeout(Some(left))?;
+    s.read(buf)
+}
 fn read_frame(s: &mut Socket, max: usize, timeout: Duration) -> Result<Vec<u8>> {
     let until = Instant::now() + timeout;
     // 限制整帧耗时，分段发送也不能无限占住接入线程。
@@ -38,8 +54,7 @@ fn read_frame(s: &mut Socket, max: usize, timeout: Duration) -> Result<Vec<u8>> 
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or(io::ErrorKind::TimedOut)?;
-            s.set_read_timeout(Some(left))?;
-            match s.read(buf) {
+            match read_chunk(s, buf, left) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => buf = &mut buf[n..],
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -138,15 +153,20 @@ impl Server {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let listener = socket()?;
-        listener.bind(&addr)?;
+        let listener = socket().context("create IPC listener")?;
+        listener
+            .bind(&addr)
+            .with_context(|| format!("bind {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("set permissions on {}", path.display()))?;
         }
-        listener.listen(32)?;
-        listener.set_nonblocking(true)?;
+        listener.listen(32).context("listen on IPC socket")?;
+        listener
+            .set_nonblocking(true)
+            .context("configure IPC listener")?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let repo = repo.to_owned();
@@ -200,6 +220,32 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn read_queued_reply_after_peer_exit() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+        let (mut writer, reader) = UnixStream::pair()?;
+        writer.write_all(b"\0\0\0\x03abc")?;
+        drop(writer); // 先关闭，确保不会靠线程调度偶然通过。
+        assert_eq!(
+            read_frame(&mut reader.into(), RESPONSE, Duration::from_secs(2))?,
+            b"abc"
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stalled_partial_frame_times_out() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+        let (mut writer, reader) = UnixStream::pair()?;
+        writer.write_all(b"\0")?;
+        let err = read_frame(&mut reader.into(), RESPONSE, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
     #[test]
     fn invalid_frame_and_existing_file_are_rejected() -> Result<()> {
         let repo = tempfile::tempdir()?;
@@ -211,9 +257,14 @@ mod tests {
         let server = Server::start(repo.path(), true)?;
         for header in [0u32, REQUEST as u32 + 1] {
             let mut client = socket()?;
-            client.connect(&SockAddr::unix(&path)?)?;
-            client.write_all(&header.to_be_bytes())?;
-            let reply = read_frame(&mut client, RESPONSE, Duration::from_secs(2))?;
+            client
+                .connect(&SockAddr::unix(&path)?)
+                .context("connect IPC test client")?;
+            client
+                .write_all(&header.to_be_bytes())
+                .context("write test header")?;
+            let reply = read_frame(&mut client, RESPONSE, Duration::from_secs(2))
+                .context("read IPC error reply")?;
             assert_eq!(reply[0], 1);
         }
         drop(server);
