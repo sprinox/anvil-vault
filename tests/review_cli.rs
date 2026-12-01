@@ -14,6 +14,26 @@ fn cli(args: &[&str], repo: &Path, tail: &[&Path]) -> Result<Output> {
 }
 
 #[test]
+fn public_usage_omits_private_import_protocol() -> Result<()> {
+    for args in [vec![], vec!["--help"], vec!["-h"], vec!["unknown-command"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_anvil-vault"))
+            .args(args)
+            .output()?;
+        let usage = if out.status.success() {
+            out.stdout
+        } else {
+            out.stderr
+        };
+        let usage = String::from_utf8(usage)?;
+        assert!(usage.contains("anvil-vault backup"));
+        for private in ["prime-import-db", "FINGERPRINT", "--mca-cache-mib"] {
+            assert!(!usage.contains(private));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_repo_resolves_from_cwd_without_initializing_or_crossing_repos() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let cwd = tmp.path();

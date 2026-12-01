@@ -19,7 +19,7 @@ PB 行是直接导入子进程从启动到退出的时间，不含最终 `verify
 
 ## 复测方法
 
-1. 新旧版本分别 `init` 空仓库。使用完全相同的离线 PB 源、数据库指纹、配置和内存参数运行 `prime-import-db`；不要用已导入的仓库续跑作速度比较。交错分卷用 `overall-final/prime`，loose MCA 用 `profile-parent-wide-20261126-214007/prime`。
+1. 新旧版本分别 `init` 空仓库。用相同的离线 PB 源、配置和内存预算运行导入器，仅比较原生导入阶段；不要用已导入的仓库续跑作速度比较。交错分卷用 `overall-final/prime`，loose MCA 用 `profile-parent-wide-20261126-214007/prime`。
 2. 分别记录进程墙钟、工作集和逐版 JSON；对新旧仓库运行 `SELECT id,root FROM snapshots ORDER BY id` 及 `SELECT key,seal FROM objects JOIN frames USING(id) ORDER BY key`，并逐个比对分卷 SHA-256。不要直接对比 SQLite 文件哈希。
 3. 新库独立运行 `verify`。逐个 `restore` 到新目录，按相对路径比对目录项和每个文件的 SHA-256；13 版使用独立输入目录 `3826` 至 `3838`，loose 样本的原文 SHA-256 来自该测试源的 PB 文件记录。大型序列依次恢复、核对、释放临时目录，无需一次性落地整段历史。
 4. 原生备份在新库依次输入 `3826`、`3827`；在线无变化测试必须使用后台服务的 `saved backup` 而不是 `backup-full`。只有同一操作和同一安全模式的结果才适合比较。

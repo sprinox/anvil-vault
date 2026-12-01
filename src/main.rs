@@ -27,7 +27,6 @@ anvil-vault space [REPO]
 anvil-vault compact [REPO]
 anvil-vault rebuild-index [REPO]
 anvil-vault repair-mirror [REPO]
-anvil-vault prime-import-db [REPO] SOURCE_ROOT FINGERPRINT [--memory-mib N] [--mca-cache-mib N]
 anvil-vault start|serve [REPO] WORLD [--no-rollback | --allow-rollback] (rollback enabled by default)
 anvil-vault ctl [REPO] submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | resolve-rollback ID
 anvil-vault ctl [REPO] world-info [INSTANCE rollback] | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-page INSTANCE PAGE normal|all | world-snapshot INSTANCE ID | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID";

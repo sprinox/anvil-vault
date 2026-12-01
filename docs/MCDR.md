@@ -6,7 +6,7 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 
 1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、与插件同一版本的 `anvil-vault`。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
 2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。回滚默认启用。只做备份时用 `start REPO WORLD --no-rollback`：`!!av back` 和 `!!av back ID` 会在选择快照、请求确认、倒计时或停服之前被拒绝，不生成 `pending.json`。后端离线或不支持预检时也不会停服。原有只靠省略开关来禁用回滚的启动脚本，更新时务必补上 `--no-rollback`。
-3. 把 `AnvilVault-v0.1.0.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
+3. 把同一发布中的 `AnvilVault-v<版本>.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
 4. 执行 `!!av status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
 
 最小配置示意，替换为 `world-info` 给出的实际实例号。
@@ -27,8 +27,8 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 | 命令（省略前缀） | MCDR 等级 | 行为 |
 | --- | ---: | --- |
 | `help` | 0 | 显示用法 |
-| `make [备注]` | 1 | 创建手动严格备份，备注允许中文和空格，上限 4096 UTF-8 字节 |
-| `list [页码] [--all]` | 1 | 按时间从新到旧，同秒按 ID 降序，每页 10 条。默认隐藏本库生成的回滚前保护快照。可点击详情或下一页 |
+| `make [备注]` | 1 | 创建手动备份，是否逐版严格校验取决于 `verify_on_backup`，备注允许中文和空格，上限 4096 UTF-8 字节 |
+| `list [页码] [--all]` | 1 | 按时间从新到旧，同秒按 ID 降序，每页 10 条。默认隐藏本库生成的回滚前保护快照。游戏内可点击编号查看详情，点击绿色 `[>]` 或红色 `[x]` 可填入回滚或删除命令（仍需按回车，并通过原有权限和确认）。翻页按钮同样填入命令。控制台显示可输入的翻页命令 |
 | `show <ID>` | 1 | 显示快照号、本机时间、类型及备注。ID 接受 `17` 或 `#17` |
 | `status` | 1 | 显示前端正在进行的操作、本地处置阶段与后端未释放世界请求号 |
 | `back [ID]` | 2 | 无参数时选择最新的非 `rollback-protection` 快照。确认的是显示的固定 ID。显式 ID 可以恢复保护快照 |
@@ -111,7 +111,9 @@ Prime Backup 1.14.0 的 `blob_allocator.py` 对 `BlobFileChanged` 总共尝试�
 ```text
 python -m mcdreforged pack -i mcdr -o dist --ignore-patterns "**/__pycache__/**" "*.pyc"
 python tests/test_mcdr.py -v
-python tests/mcdr_smoke.py PATH_TO_ANVIL_VAULT dist/AnvilVault-v0.1.0.mcdr
+python tests/mcdr_smoke.py PATH_TO_ANVIL_VAULT dist/AnvilVault-v0.2.0.mcdr
 ```
+
+聊天中的快捷操作使用填入命令而非直接执行：玩家需要按回车发送，写操作仍走原权限、固定 ID、确认和回滚前检查。
 
 烟测在临时目录创建真实仓库，启动 Rust 守护服务，由真实 MCDR 加载打包好的插件，驱动一个读写标准输入输出的模拟游戏进程。测试覆盖玩家聊天与权限、备份备注、确认取消、文件回滚、保护快照、整库校验和删除。单元测试覆盖不正常退出、掉线重发、重载、错误回执和最后一名玩家离开。目标 Minecraft 发行版、模组的写盘完成时点和本地化日志需在该服务端演练。

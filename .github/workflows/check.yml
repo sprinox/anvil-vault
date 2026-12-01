@@ -1,13 +1,25 @@
 name: checks
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
 jobs:
   native:
+    env:
+      PYTHONUTF8: '1'
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
       - run: rustup update stable
       - run: rustup default stable
       - run: rustup component add rustfmt clippy
@@ -19,7 +31,6 @@ jobs:
         shell: bash
         env:
           ANVIL_VAULT_EXE: target/release/anvil-vault${{ runner.os == 'Windows' && '.exe' || '' }}
-          PYTHONUTF8: '1'
         run: |
           py=python3
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
@@ -37,10 +48,101 @@ jobs:
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64 && otool -L target/release/anvil-vault
       - if: runner.os == 'Linux'
+        name: Build static Linux asset
+        shell: bash
         run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --locked --target x86_64-unknown-linux-musl
           exe=target/x86_64-unknown-linux-musl/release/anvil-vault
-          ! readelf -l "$exe" | grep -q INTERP
+          readelf -l "$exe" > "$RUNNER_TEMP/elf-headers"
+          if grep -q INTERP "$RUNNER_TEMP/elf-headers"; then echo "not a static executable" >&2; exit 1; fi
           "$exe" --help
+      - if: runner.os == 'Windows'
+        name: Package and smoke-test MCDR plugin
+        shell: pwsh
+        run: |
+          python -m pip install "mcdreforged==2.16.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $crate = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $manifest = Get-Content mcdr/mcdreforged.plugin.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $crate) { throw "MCDR version $($manifest.version) does not match crate version $crate" }
+          python -m mcdreforged pack -i mcdr -o dist --ignore-patterns "**/__pycache__/**" "*.pyc"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = "dist/AnvilVault-v$crate.mcdr"
+          if (-not (Test-Path $package)) { throw "Plugin package missing: $package" }
+          python tests/test_mcdr.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/mcdr_smoke.py target/release/anvil-vault.exe $package
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "MCDR_PACKAGE=$package" >> $env:GITHUB_ENV
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD 'dist-assets'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          if ($env:RUNNER_OS -eq 'Windows') {
+            Copy-Item target/release/anvil-vault.exe (Join-Path $stage 'anvil-vault-windows-x64.exe')
+            Copy-Item -LiteralPath $env:MCDR_PACKAGE -Destination $stage
+          } elseif ($env:RUNNER_OS -eq 'Linux') {
+            Copy-Item target/release/anvil-vault (Join-Path $stage 'anvil-vault-linux-x64')
+            Copy-Item target/x86_64-unknown-linux-musl/release/anvil-vault (Join-Path $stage 'anvil-vault-linux-x64-musl')
+          } else {
+            Copy-Item target/release/anvil-vault (Join-Path $stage 'anvil-vault-macos-arm64')
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ runner.os }}-${{ runner.arch }}
+          path: dist-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: native
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish after all checks pass
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          plugin_asset=(AnvilVault-v*.mcdr)
+          [[ ${#plugin_asset[@]} -eq 1 ]]
+          version=${plugin_asset[0]#AnvilVault-v}
+          version=${version%.mcdr}
+          assets=(anvil-vault-windows-x64.exe anvil-vault-linux-x64 anvil-vault-linux-x64-musl anvil-vault-macos-arm64 "${plugin_asset[0]}")
+          for file in "${assets[@]}"; do [[ -s "$file" ]] || { echo "Missing $file" >&2; exit 1; }; done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          assets+=(SHA256SUMS.txt)
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tag="v${version}-pre.${GITHUB_RUN_NUMBER}"
+            title="Anvil Vault ${version} pre-release ${GITHUB_RUN_NUMBER}"
+            create_args=(--target "$GITHUB_SHA" --prerelease --title "$title" --notes "Automated pre-release from the main branch after all platform checks passed.")
+          else
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]
+            [[ "${tag#v}" == "$version" ]] || {
+              echo "Release tag $tag does not match packaged version $version" >&2
+              exit 1
+            }
+            title="Anvil Vault ${tag}"
+            create_args=(--verify-tag --generate-notes --title "$title")
+            if [[ "${tag%%+*}" == *-* ]]; then create_args+=(--prerelease); fi
+          fi
+          # Do not overwrite published assets (including on a rerun).
+          gh release create "$tag" "${assets[@]}" "${create_args[@]}"

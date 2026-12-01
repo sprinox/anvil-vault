@@ -33,7 +33,8 @@ def commands(rt):
         return positive(ctx['id'].removeprefix('#'))
 
     def show(src, ctx):
-        rt.launch(src, '快照详情', lambda: src.reply(rt.peer.snapshot(sid(ctx)).display()), read=True)
+        rt.launch(src, '快照详情', lambda: src.reply(rt.peer.snapshot(sid(ctx)).component(
+            prefix, interactive=src.is_player, can_manage=src.has_permission(2))), read=True)
 
     def back(src, ctx):
         rt.launch(src, '回滚', lambda: rt.world(src, target=sid(ctx) if 'id' in ctx else 0))
@@ -46,10 +47,11 @@ def commands(rt):
                 pages = (total + 9) // 10
                 src.reply(f'共 {total} 份备份' + (f'，第 {page}/{pages} 页' if pages else ''))
                 for item in items:
-                    src.reply(RText(item.display()).c(RAction.run_command, f'{prefix} show {item.id}'))
+                    src.reply(item.component(prefix, interactive=src.is_player, can_manage=src.has_permission(2)))
                 if page < pages:
                     cmd = f'{prefix} list {page + 1}' + (' --all' if show_all else '')
-                    src.reply(RText('下一页  ' + cmd).c(RAction.run_command, cmd))
+                    src.reply(RText('下一页  ' + cmd).c(RAction.suggest_command, cmd)
+                              .h('点击填入下一页命令，按回车发送'))
             rt.launch(src, '备份列表', work, read=True)
         return run
 

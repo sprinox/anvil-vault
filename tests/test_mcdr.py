@@ -12,6 +12,43 @@ from anvil_vault.peer import Peer, Snapshot, TransportError
 from anvil_vault.runtime import DEFAULTS, Runtime
 
 
+class ComponentTests(unittest.TestCase):
+    def test_snapshot_buttons_only_suggest_commands_and_keep_prime_colors(self):
+        row = Snapshot(7, 100, 'manual', '备注\n第二行')
+        nodes = row.component('!!av', interactive=True, can_manage=True).to_json_object()
+        serialized = json.dumps(nodes, ensure_ascii=False)
+        self.assertIn('"color": "gold"', serialized)
+        self.assertIn('"color": "dark_green"', serialized)
+        self.assertIn('"color": "red"', serialized)
+        actions = []
+
+        def visit(value):
+            if isinstance(value, dict):
+                if value.get('clickEvent'):
+                    actions.append(value['clickEvent'])
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+
+        visit(nodes)
+        self.assertEqual({item['action'] for item in actions}, {'suggest_command'})
+        self.assertEqual({item['value'] for item in actions}, {
+            '!!av show 7', '!!av back 7', '!!av delete 7',
+        })
+        console = row.component('!!av')
+        self.assertNotIn('clickEvent', json.dumps(console.to_json_object()))
+        self.assertIn('\\n', console.to_plain_text())
+
+    def test_reader_sees_details_but_no_management_actions(self):
+        row = Snapshot(8, 100, 'rollback-protection', '')
+        component = row.component('!!vault', interactive=True, can_manage=False)
+        self.assertIn('!!vault show 8', json.dumps(component.to_json_object()))
+        self.assertNotIn('[>]', component.to_plain_text())
+        self.assertNotIn('[x]', component.to_plain_text())
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
+from mcdreforged.api.all import RAction, RColor, RText, RTextList
+
 
 class TransportError(Exception):
     pass
@@ -29,13 +31,37 @@ class Snapshot(NamedTuple):
             raise ValueError('未知的快照类型')
         return cls(positive(sid), int(created), kind, bytes.fromhex(note).decode())
 
-    def display(self):
+    def timestamp(self):
         try:
-            stamp = datetime.fromtimestamp(self.created).strftime('%Y-%m-%d %H:%M:%S')
+            return datetime.fromtimestamp(self.created).strftime('%Y-%m-%d %H:%M:%S')
         except (ValueError, OverflowError, OSError):
-            stamp = str(self.created)
-        # 转义换行、控制字符，防止导入的备注在控制台伪装成另一条消息。
-        return f'#{self.id}  {stamp}  {self.kind}  {self.note!r}'
+            return str(self.created)
+
+    def component(self, prefix, *, interactive=False, can_manage=False):
+        """创建安全的聊天组件；所有点击只填入命令，不会直接执行写操作。"""
+        colors = {
+            'automatic': RColor.dark_aqua,
+            'manual': RColor.gold,
+            'imported': RColor.light_purple,
+            'rollback-protection': RColor.dark_gray,
+        }
+        detail = RText(f'#{self.id}', RColor.gold)
+        if interactive:
+            detail.h('点击填入详情命令，按回车发送').c(RAction.suggest_command, f'{prefix} show {self.id}')
+        parts = [RText('[', RColor.gray), detail, RText(']', RColor.gray)]
+        if interactive and can_manage:
+            restore = RText(' [>]', RColor.dark_green)
+            restore.h('点击填入回滚命令；按回车后仍需确认目标、权限及倒计时')
+            restore.c(RAction.suggest_command, f'{prefix} back {self.id}')
+            delete = RText(' [x]', RColor.red).h('点击填入删除命令；按回车后仍需确认')
+            delete.c(RAction.suggest_command, f'{prefix} delete {self.id}')
+            parts.extend((restore, delete))
+        parts.extend((
+            RText('  ' + self.timestamp(), RColor.aqua),
+            RText('  ' + self.kind, colors[self.kind]),
+            RText('  ' + repr(self.note), RColor.white),
+        ))
+        return RTextList(*parts)
 
 
 class Peer:

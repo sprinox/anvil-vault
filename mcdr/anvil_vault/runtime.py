@@ -7,6 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
+from mcdreforged.api.all import RAction, RColor, RText, RTextList
+
 from .peer import Peer, TransportError, positive
 
 
@@ -197,7 +199,18 @@ class Runtime:
             p = self.prompt = {'owner': source, 'state': 'open'}
             if item.kind == 'imported':
                 source.reply('PB 导入快照仅保留时间与备注，请人工核对原临时、保护标签及恢复目录范围')
-            source.reply(f'{action} 目标 {item.display()}。{self.cfg["confirm_seconds"]} 秒内输入 {prefix} confirm 或 {prefix} abort')
+            target = item.component(prefix)
+            message = RTextList(RText(f'{action} 目标 ', RColor.gold), target,
+                                RText(f'。{self.cfg["confirm_seconds"]} 秒内确认或取消：', RColor.yellow))
+            if source.is_player:
+                confirm = RText('[确认]', RColor.dark_green).h('点击填入确认命令；按回车确认')
+                confirm.c(RAction.suggest_command, prefix + ' confirm')
+                abort = RText('[取消]', RColor.red).h('点击填入取消命令；按回车取消')
+                abort.c(RAction.suggest_command, prefix + ' abort')
+                message.append(' ', confirm, ' ', abort)
+            else:
+                message.append(f'输入 {prefix} confirm 或 {prefix} abort')
+            source.reply(message)
             if not self.cv.wait_for(lambda: self.closed.is_set() or p['state'] != 'open', self.cfg['confirm_seconds']):
                 raise RuntimeError('确认超时')
             self.check_open()
