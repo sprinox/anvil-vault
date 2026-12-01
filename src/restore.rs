@@ -11,30 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn flush_regions(pending: &mut Vec<(PathBuf, store::DecodeJob)>, written: &mut u64) -> Result<()> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    std::thread::scope(|scope| -> Result<()> {
-        let mut workers = Vec::new();
-        for (dest, job) in pending.drain(..) {
-            workers.push((dest, scope.spawn(move || job.decode())));
-        }
-        // Keep writes sequential even when the codecs finish out of order.
-        for (dest, w) in workers {
-            let (_, bytes, _) = w
-                .join()
-                .map_err(|_| anyhow::anyhow!("region decoder stopped"))?
-                .with_context(|| dest.display().to_string())?;
-            let mut file = File::create_new(dest)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            *written += bytes.len() as u64;
-        }
-        Ok(())
-    })
-}
-
 fn write_file(
     db: &Connection,
     file: &mut File,
@@ -42,6 +18,7 @@ fn write_file(
     page: &[u8],
     depth: u16,
     written: &mut u64,
+    max_workers: usize,
 ) -> Result<()> {
     ensure!(depth < 20, "file manifest too deep");
     if kind == DATA {
@@ -51,7 +28,7 @@ fn write_file(
     }
     ensure!(matches!(kind, FILE | FILE_INDEX), "expected file manifest");
     // Bytes already restored are a lower bound on save size, even without trusting a size hint.
-    let workers = ((*written / (16 << 20)) + 1).min(4) as usize;
+    let workers = (((*written / (16 << 20)) + 1).min(4) as usize).min(max_workers);
     if kind == FILE && workers > 1 {
         let mut keys = Vec::new();
         tree::children(page, FILE, |_, key| {
@@ -81,7 +58,7 @@ fn write_file(
     tree::children(page, kind, |_, key| {
         let (child, bytes) = store::load(db, &key)?;
         ensure!(tree::legal_edge(kind, child), "invalid file edge");
-        write_file(db, file, child, &bytes, depth + 1, written)
+        write_file(db, file, child, &bytes, depth + 1, written, max_workers)
     })
 }
 struct DirectoryPage {
@@ -108,60 +85,75 @@ impl DirectoryPage {
         })
     }
 }
-fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8]) -> Result<()> {
+fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8], workers: usize) -> Result<()> {
     // 每层只保留一个有界清单页。不要在系统栈上嵌套数据库解码、文件 I/O 和目录回调。
     let mut stack = vec![DirectoryPage::new(kind, page, 0, 0)?];
     let mut path = path.to_owned();
-    let mut written = 0;
-    let mut pending = Vec::new();
-    while let Some(top) = stack.last_mut() {
-        let Some((name, key)) = top.entries.next() else {
-            if top.depth != 0 && top.page_depth == 0 {
-                path.pop();
-            }
-            stack.pop();
-            continue;
-        };
-        let job = store::DecodeJob::read(db, key)?;
-        if let Some(name) = &name
-            && job.is_region()
-            && written >= 256 << 20
-        {
-            pending.push((path.join(name), job));
-            let workers = (1 + written / (256 << 20)).min(4) as usize;
-            if pending.len() >= workers {
-                flush_regions(&mut pending, &mut written)?;
-            }
-            continue;
-        }
-        flush_regions(&mut pending, &mut written)?;
-        let (child, bytes, _) = job.decode()?;
-        ensure!(tree::legal_edge(top.kind, child), "invalid directory edge");
-        if let Some(name) = name {
-            let dest = path.join(name);
-            match child {
-                DIR | DIR_INDEX => {
-                    let next = DirectoryPage::new(child, &bytes, top.depth + 1, 0)
-                        .with_context(|| dest.display().to_string())?;
-                    fs::create_dir(&dest).with_context(|| dest.display().to_string())?;
-                    path = dest;
+    let mut ordinary_written = 0;
+    let mut pending_regions = 0;
+    store::region_queue::run(
+        workers,
+        |submit| {
+            while let Some(top) = stack.last_mut() {
+                let Some((name, key)) = top.entries.next() else {
+                    if top.depth != 0 && top.page_depth == 0 {
+                        path.pop();
+                    }
+                    stack.pop();
+                    continue;
+                };
+                let job = store::DecodeJob::read(db, key)?;
+                if let Some(name) = &name
+                    && job.is_region()
+                {
+                    pending_regions = submit(path.join(name), job)?;
+                    continue;
+                }
+                let (child, bytes, _) = job.decode()?;
+                ensure!(tree::legal_edge(top.kind, child), "invalid directory edge");
+                if let Some(name) = name {
+                    let dest = path.join(name);
+                    match child {
+                        DIR | DIR_INDEX => {
+                            let next = DirectoryPage::new(child, &bytes, top.depth + 1, 0)
+                                .with_context(|| dest.display().to_string())?;
+                            fs::create_dir(&dest).with_context(|| dest.display().to_string())?;
+                            path = dest;
+                            stack.push(next);
+                        }
+                        DATA | FILE | FILE_INDEX => {
+                            let mut file = File::create_new(&dest)
+                                .with_context(|| dest.display().to_string())?;
+                            // 避免普通块和区域队列同时各开满一组工作线程。
+                            let spare = workers.saturating_sub(pending_regions).max(1);
+                            write_file(
+                                db,
+                                &mut file,
+                                child,
+                                &bytes,
+                                0,
+                                &mut ordinary_written,
+                                spare,
+                            )
+                            .with_context(|| dest.display().to_string())?;
+                            file.flush()?;
+                        }
+                        _ => bail!("unexpected child type"),
+                    }
+                } else {
+                    let next = DirectoryPage::new(child, &bytes, top.depth, top.page_depth + 1)?;
                     stack.push(next);
                 }
-                DATA | FILE | FILE_INDEX => {
-                    let mut file =
-                        File::create_new(&dest).with_context(|| dest.display().to_string())?;
-                    write_file(db, &mut file, child, &bytes, 0, &mut written)
-                        .with_context(|| dest.display().to_string())?;
-                    file.flush()?;
-                }
-                _ => bail!("unexpected child type"),
             }
-        } else {
-            let next = DirectoryPage::new(child, &bytes, top.depth, top.page_depth + 1)?;
-            stack.push(next);
-        }
-    }
-    flush_regions(&mut pending, &mut written)
+            Ok(())
+        },
+        |dest: PathBuf, bytes| {
+            let mut file = File::create_new(&dest).with_context(|| dest.display().to_string())?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            Ok(())
+        },
+    )
 }
 pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> {
     restore(db, repo, id, out, false)
@@ -235,7 +227,13 @@ pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: b
     let tmp = tempfile::Builder::new()
         .prefix(".anvil-restore-")
         .tempdir_in(&parent)?;
-    directory(&tx, tmp.path(), kind, &page)?;
+    directory(
+        &tx,
+        tmp.path(),
+        kind,
+        &page,
+        crate::resources::WorkerBudget::restore_workers(repo),
+    )?;
     tx.commit()?;
     if durable {
         sync_tree(tmp.path())?;

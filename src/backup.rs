@@ -486,7 +486,12 @@ fn tracked_inner(
     build_directories(&tx, cfg)?;
     let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
     if cfg.strict {
-        crate::maintenance::strict_root(&tx, root, (bytes / 8).min(64 << 20) as usize)?;
+        crate::maintenance::strict_root(
+            &tx,
+            root,
+            (bytes / 8).min(64 << 20) as usize,
+            budget.verify_workers().min(16),
+        )?;
     }
     let created = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)?

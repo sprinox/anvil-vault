@@ -70,6 +70,16 @@ impl WorkerBudget {
         fitted
     }
 
+    /// 恢复不依赖备份时的目录扫描。缺失或损坏的调优配置不能妨碍救援，保守退到单线程。
+    pub fn restore_workers(repo: &std::path::Path) -> usize {
+        let plan = || -> Result<usize> {
+            let cfg = Options::parse(&std::fs::read_to_string(repo.join("vault.conf"))?)?;
+            let budget = Self::new(Some(cfg.memory_mib.unwrap_or(2048)), Some(0))?;
+            Ok(budget.verify_workers().min(cfg.workers).min(16))
+        };
+        plan().unwrap_or(1)
+    }
+
     pub fn verify_workers(&self) -> usize {
         self.workers(192)
     }
@@ -102,6 +112,22 @@ mod tests {
         assert_eq!(default.cache_bytes, 211 << 20);
         assert_eq!(WorkerBudget::for_backup(auto, 0, true).cache_bytes, 0);
         assert!(Options::parse("memory_mib=12").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_respects_small_budgets_and_survives_missing_or_invalid_config() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let conf = repo.path().join("vault.conf");
+        assert_eq!(WorkerBudget::restore_workers(repo.path()), 1);
+        for text in [
+            "workers=invalid",
+            "workers=1",
+            "workers=auto\nmemory_mib=256",
+        ] {
+            std::fs::write(&conf, text)?;
+            assert_eq!(WorkerBudget::restore_workers(repo.path()), 1);
+        }
         Ok(())
     }
 

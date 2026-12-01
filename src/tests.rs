@@ -250,6 +250,73 @@ fn sample_region(rev: u8) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn concurrent_region_verification_and_restore_fail_closed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let cfg = Options::default();
+    let mut names = Vec::new();
+    let tx = db.transaction()?;
+    for rev in 0..5 {
+        let bytes = sample_region(rev)?;
+        let key = store::digest(tree::DATA, &bytes);
+        store::insert(
+            &tx,
+            key,
+            tree::DATA,
+            bytes.len(),
+            Frame::region(&bytes, cfg, None)?,
+        )?;
+        names.push((format!("r{rev}.mca"), key, bytes));
+    }
+    let mut dir = tree::Builder::new(tree::DIR, cfg);
+    for (name, key, _) in &names {
+        dir.push(&tx, Some(name), *key)?;
+    }
+    let root = dir.finish(&tx)?;
+    // 写事务尚未提交；从其他 SQLite 连接取帧会漏掉这组对象。
+    assert_eq!(maintenance::strict_root(&tx, root, 0, 2)?, 6);
+    let good = store::publish(&tx, root)?;
+    volume::commit(tx)?;
+    let world = tmp.path().join("world");
+    restore::run(&mut db, &repo, good, &world)?;
+    let tx = db.transaction()?;
+    // 帧封签合法，原文散列却与对象键不符；即使其他区域已写入暂存也不得发布。
+    let wrong = store::digest(tree::DATA, b"not a region");
+    let raw = &names[0].2;
+    store::insert(
+        &tx,
+        wrong,
+        tree::DATA,
+        raw.len(),
+        Frame::region(raw, cfg, None)?,
+    )?;
+    let mut dir = tree::Builder::new(tree::DIR, cfg);
+    for (name, key, _) in &names {
+        dir.push(&tx, Some(name), *key)?;
+    }
+    dir.push(&tx, Some("z-bad.mca"), wrong)?;
+    let bad_root = dir.finish(&tx)?;
+    // 直接写入损坏的测试快照，同时覆盖读取既存坏库的恢复路径。
+    let bad = store::publish(&tx, bad_root)?;
+    volume::commit(tx)?;
+    let tx = db.transaction()?;
+    let err = maintenance::strict_root(&tx, bad_root, 0, 2).unwrap_err();
+    assert!(format!("{err:#}").contains("object checksum mismatch"));
+    tx.rollback()?;
+    let out = tmp.path().join("broken");
+    let err = restore::restore(&mut db, &repo, bad, &out, true).unwrap_err();
+    assert!(format!("{err:#}").contains("object checksum mismatch"));
+    assert!(!out.exists());
+    assert_eq!(tmp.path().read_dir()?.count(), 2); // 只余原有仓库及正确恢复的 world。
+    for (name, _, bytes) in names {
+        assert_eq!(fs::read(world.join(name))?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn region_queue_keeps_duplicate_keys_and_write_order_until_flush() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("repo");
@@ -334,7 +401,7 @@ fn region_chains_roll_over_and_survive_gc() -> Result<()> {
     {
         let tx = db.transaction()?;
         let root = store::snapshot(&tx, 2)?;
-        assert_eq!(maintenance::strict_root(&tx, root, 64 << 20)?, 3);
+        assert_eq!(maintenance::strict_root(&tx, root, 64 << 20, 2)?, 3);
         let base = store::digest(tree::DATA, &sample_region(0)?);
         let tip = store::digest(tree::DATA, &sample_region(1)?);
         let mut cache = store::AuditDecoder::new(1 << 20);
@@ -346,7 +413,7 @@ fn region_chains_roll_over_and_survive_gc() -> Result<()> {
             "UPDATE frames SET seal=zeroblob(32) WHERE id=(SELECT id FROM objects WHERE key=?)",
             [base],
         )?;
-        assert!(maintenance::strict_root(&tx, root, 64 << 20).is_err());
+        assert!(maintenance::strict_root(&tx, root, 64 << 20, 2).is_err());
         tx.rollback()?;
     }
     maintenance::delete(&mut db, 1, 1)?;
@@ -385,7 +452,7 @@ fn strict_refuses_unreadable_reuse_without_publishing() -> Result<()> {
     let key = store::digest(tree::DATA, b"same bytes");
     {
         let tx = db.transaction()?;
-        assert_eq!(maintenance::strict_root(&tx, root, 0)?, 2);
+        assert_eq!(maintenance::strict_root(&tx, root, 0, 2)?, 2);
         tx.commit()?;
     }
     for victim in [root, key] {

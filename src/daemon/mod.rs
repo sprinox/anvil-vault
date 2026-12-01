@@ -316,7 +316,12 @@ impl Service {
                     let guard = queue::number(&existing)?;
                     let root = store::snapshot(&db, guard)
                         .context("protection snapshot no longer exists")?;
-                    maintenance::strict_root(&db, root, 0)?;
+                    maintenance::strict_root(
+                        &db,
+                        root,
+                        0,
+                        crate::resources::WorkerBudget::restore_workers(&self.repo),
+                    )?;
                     guard
                 } else {
                     let mut cfg =

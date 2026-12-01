@@ -1,3 +1,4 @@
+pub(crate) mod region_queue;
 use crate::{
     codec::{Frame, Options},
     tree,

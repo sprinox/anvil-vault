@@ -215,7 +215,7 @@ fn read_plan_groups_interleaved_chains_without_expanding_scope() -> Result<()> {
 
 /// Pending keys live on disk. Descending insertion order means all parents are
 /// visited before their children, including when a subtree has multiple owners.
-pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
+pub fn strict_root(db: &Connection, root: Key, budget: usize, workers: usize) -> Result<u64> {
     let _timer = crate::metrics::time(&crate::metrics::STRICT_VERIFY_US);
     db.execute_batch("CREATE TEMP TABLE pending_verify(id INTEGER PRIMARY KEY); CREATE TEMP TABLE verify_data(id INTEGER PRIMARY KEY)")?;
     ensure!(
@@ -264,13 +264,27 @@ pub fn strict_root(db: &Connection, root: Key, budget: usize) -> Result<u64> {
     plan_region_reads(db, true)?;
     {
         let mut stmt = db.prepare(
-            "SELECT o.key,coalesce(f.needed,0) FROM verify_data d JOIN objects o USING(id)
+            "SELECT o.key,coalesce(f.needed,0),f.head IS NULL AND coalesce(v.codec BETWEEN 9 AND 14,0)
+             FROM verify_data d JOIN objects o USING(id) LEFT JOIN frames v ON v.id=d.id
              LEFT JOIN verify_family f ON f.id=d.id ORDER BY coalesce(f.head,d.id),d.id",
         )?;
         let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            decoder.load(db, r.get(0)?, r.get(1)?)?;
-        }
+        // 独立区域并行回放。差分族仍按祖先顺序使用同一个已校验缓存，避免反复重建基帧。
+        store::region_queue::run(
+            workers,
+            |submit| {
+                while let Some(r) = rows.next()? {
+                    let key = r.get(0)?;
+                    if workers > 1 && r.get::<_, bool>(2)? {
+                        submit((), store::DecodeJob::read(db, key)?)?;
+                    } else {
+                        decoder.load(db, key, r.get(1)?)?;
+                    }
+                }
+                Ok(())
+            },
+            |(), _| Ok(()),
+        )?;
     }
     db.execute_batch(
         "DROP TABLE pending_verify; DROP TABLE verify_data; DROP TABLE verify_family",
