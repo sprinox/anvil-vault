@@ -58,6 +58,15 @@ impl Fixture {
         crate::restore::run(&mut self.db, &self.repo, id, &out)?;
         Ok(fs::read(out.join(name))?)
     }
+    fn warned(&mut self, path: &str) -> Result<i64> {
+        let warnings = std::cell::RefCell::new(String::new());
+        let id = self.run_with_warning(&|s| {
+            warnings.borrow_mut().push_str(s);
+            Ok(())
+        })?;
+        assert!(warnings.borrow().contains(path), "{}", warnings.borrow());
+        Ok(id)
+    }
     fn failed(&mut self, what: &str) -> Result<()> {
         let e = self.run().unwrap_err();
         assert!(format!("{e:#}").contains(what), "{e:#}");
@@ -117,7 +126,7 @@ fn only_the_changed_file_retries_and_the_new_bytes_restore() -> Result<()> {
     Ok(())
 }
 #[test]
-fn never_publishes_a_continuously_mutating_file() -> Result<()> {
+fn omits_only_the_continuously_mutating_file() -> Result<()> {
     let mut f = Fixture::new()?;
     fs::write(f.repo.join(POLICY), "hot.dat\n")?;
     HOOK.set(Some(|point, p| {
@@ -126,14 +135,14 @@ fn never_publishes_a_continuously_mutating_file() -> Result<()> {
             fs::write(p, vec![42; 4 + HOT.get()]).unwrap();
         }
     }));
-    f.failed("across 3 capture attempts: hot.dat")?;
+    let id = f.warned("hot.dat")?;
     assert_eq!(HOT.get(), 3);
-    HOOK.set(None);
-    assert_eq!(f.run()?, 1);
+    assert_eq!(f.restored(id, "cold.dat")?, b"fixed");
+    assert!(!f._tmp.path().join("out/hot.dat").exists());
     Ok(())
 }
 #[test]
-fn ordinary_file_changed_after_capture_prevents_publication() -> Result<()> {
+fn ordinary_file_changed_after_capture_warns_and_restores_captured_bytes() -> Result<()> {
     let mut f = Fixture::new()?;
     let _writer = fs::OpenOptions::new()
         .write(true)
@@ -151,7 +160,9 @@ fn ordinary_file_changed_after_capture_prevents_publication() -> Result<()> {
                 .unwrap();
         }
     }));
-    f.failed("before publication")
+    let id = f.warned("hot.dat")?;
+    assert_eq!(f.restored(id, "hot.dat")?, b"AAAA");
+    Ok(())
 }
 #[test]
 fn independent_file_preserves_captured_bytes_after_a_late_write() -> Result<()> {
@@ -164,14 +175,14 @@ fn independent_file_preserves_captured_bytes_after_a_late_write() -> Result<()> 
             fs::write(root.join("hot.dat"), b"later").unwrap();
         }
     }));
-    let id = f.run()?;
+    let id = f.warned("hot.dat")?;
     assert_eq!(f.restored(id, "hot.dat")?, original);
     assert_eq!(f.io.spool_read.get(), 2 * original.len() as u64);
     assert_eq!(f.io.spool_write.get(), original.len() as u64);
     Ok(())
 }
 #[test]
-fn independent_file_replacement_and_disappearance_never_publish() -> Result<()> {
+fn independent_file_replacement_and_disappearance_warn() -> Result<()> {
     for replace in [false, true] {
         let mut f = Fixture::new()?;
         fs::write(f.repo.join(POLICY), "hot.dat")?;
@@ -185,7 +196,8 @@ fn independent_file_replacement_and_disappearance_never_publish() -> Result<()> 
                 }
             }
         }));
-        f.failed("hot.dat")?;
+        let id = f.warned("hot.dat")?;
+        assert_eq!(f.restored(id, "hot.dat")?, b"AAAA");
     }
     Ok(())
 }
@@ -214,7 +226,10 @@ fn notices_new_directory_member_even_if_mtime_is_restored() -> Result<()> {
             }
         }
     }));
-    f.failed("before publication")
+    let id = f.warned("提交前源已变化")?;
+    assert_eq!(f.restored(id, "hot.dat")?, b"AAAA");
+    assert!(!f._tmp.path().join("out/new.dat").exists());
+    Ok(())
 }
 #[test]
 fn invalid_policy_is_fail_closed_and_offline_ignores_it() -> Result<()> {
@@ -238,7 +253,10 @@ fn late_failure_preserves_committed_pack_bytes_and_snapshot() -> Result<()> {
             fs::write(root.join("hot.dat"), b"changed again").unwrap();
         }
     }));
-    assert!(f.run().is_err());
+    assert!(
+        f.run_with_warning(&|_| anyhow::bail!("cannot persist warning"))
+            .is_err()
+    );
     assert_eq!(fs::read(pack)?, original);
     assert_eq!(fs::read_dir(f.repo.join("packs"))?.count(), 1);
     crate::volume::check_catalog(&f.db)?;
@@ -291,7 +309,7 @@ fn stable_stats_restore_captured_bytes_and_warn_only_if_changed() -> Result<()> 
 }
 
 #[test]
-fn late_write_to_incomplete_stats_or_replacement_fails_closed() -> Result<()> {
+fn late_write_to_incomplete_stats_or_replacement_warns() -> Result<()> {
     for replace in [false, true] {
         let mut f = Fixture::new()?;
         fs::create_dir_all(f.world.join("players/stats"))?;
@@ -306,7 +324,11 @@ fn late_write_to_incomplete_stats_or_replacement_fails_closed() -> Result<()> {
                 fs::write(p, "{\"later\":1}").unwrap();
             }
         }));
-        f.failed("before publication")?;
+        let id = f.warned("12345678-abcd")?;
+        assert_eq!(
+            f.restored(id, STATS)?,
+            if replace { "{}" } else { "{" }.as_bytes()
+        );
     }
     Ok(())
 }

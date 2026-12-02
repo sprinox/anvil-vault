@@ -30,7 +30,7 @@ fn open_dir(path: &Path) -> Result<Dir> {
     }
 }
 fn dir_token(dir: &Dir) -> Result<Vec<u8>> {
-    Ok(version::entry(&dir.try_clone()?.into_std_file(), true)?.token(false))
+    Ok(version::entry(&dir.try_clone()?.into_std_file(), true)?.token())
 }
 fn open_file(dir: &Dir, name: &std::ffi::OsStr) -> Result<File> {
     let mut opts = OpenOptions::new();
@@ -57,6 +57,14 @@ impl Source {
             dir_token(&dir)?;
         }
         Ok(dir)
+    }
+    // 在线扫描期间父目录也可能被换为链接。入库前从原世界句柄逐级复核文件身份。
+    pub(super) fn file_version(&self, rel: &Path) -> Result<version::Version> {
+        let dir = self.directory(rel.parent().context("missing parent")?)?;
+        version::handle(&open_file(
+            &dir,
+            rel.file_name().context("missing file name")?,
+        )?)
     }
     /// 以目录句柄逐级打开普通文件。源不可读或内容不同，交给仓库重建。
     pub(crate) fn matching_region(&self, rel: &Path, size: usize, key: &Key) -> Option<Vec<u8>> {
@@ -114,14 +122,7 @@ impl Source {
             } else {
                 ensure!(ty.is_file(), "special file: {}", rel.display());
                 let v = version::handle(&open_file(dir, name.as_ref())?)?;
-                insert.execute(params![
-                    *id,
-                    name,
-                    rel.to_str(),
-                    false,
-                    v.size,
-                    v.token(false)
-                ])?;
+                insert.execute(params![*id, name, rel.to_str(), false, v.size, v.token()])?;
                 bytes = bytes.checked_add(v.size).context("source too large")?;
                 rel.pop();
             }
@@ -140,7 +141,7 @@ impl Source {
         let dir = self.directory(path.parent().context("missing file parent")?)?;
         let mut file = open_file(&dir, path.file_name().context("missing file name")?)?;
         ensure!(
-            version::handle(&file)?.token(false) == token,
+            version::handle(&file)?.token() == token,
             "source replaced or changed since scan"
         );
         crate::metrics::add(&crate::metrics::SOURCE_BYTES, size);
@@ -156,7 +157,7 @@ impl Source {
             blocks(db, &mut file, path, rel, size, pending)?
         };
         ensure!(
-            version::handle(&file)?.token(false) == token,
+            version::handle(&file)?.token() == token,
             "source changed during capture"
         );
         Ok(key)
@@ -173,7 +174,7 @@ impl Source {
                 let name = child.get_ref(0)?.as_str()?;
                 let f = open_file(&dir, name.as_ref())?;
                 ensure!(
-                    version::handle(&f)?.token(false) == child.get_ref(1)?.as_blob()?,
+                    version::handle(&f)?.token() == child.get_ref(1)?.as_blob()?,
                     "file changed before publication: {}",
                     Path::new(rel).join(name).display()
                 );

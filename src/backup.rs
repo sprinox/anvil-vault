@@ -43,7 +43,7 @@ fn stamp(m: &Metadata) -> Result<i64> {
     };
     Ok(ns.try_into()?)
 }
-fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
+fn scan_live(db: &Connection, root: &Path, warnings: &mut live::Warnings) -> Result<u64> {
     let mut size = 0u64;
     let mut rel = std::path::PathBuf::new();
     let mut dirs: Vec<(i64, fs::ReadDir)> = Vec::new();
@@ -51,7 +51,7 @@ fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
         db.prepare_cached("INSERT INTO scan(parent,name,rel,dir,size,mtime) VALUES(?,?,?,?,?,?)")?;
     loop {
         let (parent, name) = if let Some((id, entries)) = dirs.last_mut() {
-            let Some(entry) = entries.next().transpose()? else {
+            let Some(entry) = entries.next() else {
                 dirs.pop();
                 rel.pop();
                 if dirs.is_empty() {
@@ -59,10 +59,17 @@ fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
                 }
                 continue;
             };
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 filename"))?;
+            let name = match entry {
+                Ok(entry) => entry.file_name(),
+                Err(e) => {
+                    warnings.add(&root.join(&rel), format!("目录项读取失败，跳过该项（{e}）"));
+                    continue;
+                }
+            };
+            let Ok(name) = name.into_string() else {
+                warnings.add(&root.join(&rel), "跳过非 UTF-8 名称");
+                continue;
+            };
             if rel.as_os_str().is_empty() && name == "session.lock" {
                 continue;
             }
@@ -73,9 +80,26 @@ fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
             (0, String::new())
         };
         let path = root.join(&rel);
-        let m = metadata(&path)?;
+        let entry = (|| -> Result<_> {
+            let m = metadata(&path)?;
+            let entries = if m.is_dir() {
+                Some(fs::read_dir(&path)?)
+            } else {
+                None
+            };
+            Ok((stamp(&m)?, m, entries))
+        })();
+        let (mtime, m, entries) = match entry {
+            Ok(entry) => entry,
+            Err(e) if parent != 0 => {
+                warnings.add(&path, format!("未收录（{e:#}）"));
+                rel.pop();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if m.is_dir() {
-            tree::check_dir_depth(dirs.len()).with_context(|| path.display().to_string())?;
+            tree::check_dir_depth(dirs.len())?;
         }
         insert.execute(params![
             parent,
@@ -83,10 +107,10 @@ fn scan_live(db: &Connection, root: &Path) -> Result<u64> {
             rel.to_str(),
             m.is_dir(),
             m.len(),
-            stamp(&m)?
+            mtime
         ])?;
-        if m.is_dir() {
-            dirs.push((db.last_insert_rowid(), fs::read_dir(path)?));
+        if let Some(entries) = entries {
+            dirs.push((db.last_insert_rowid(), entries));
         } else {
             size = size.checked_add(m.len()).context("source too large")?;
             rel.pop();
@@ -511,13 +535,14 @@ fn tracked_inner(
     if let Some(t) = tracker.as_deref_mut() {
         t.begin(&tx, &src, cfg)?;
     }
-    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB,stable_stats INTEGER DEFAULT 0);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
+    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
+    let mut warnings = live::Warnings::default();
     let bytes = {
         let _t = crate::metrics::time(&crate::metrics::SCAN_US);
         if let Some(source) = &offline {
             source.scan(&tx)?
         } else {
-            scan_live(&tx, &src)?
+            scan_live(&tx, &src, &mut warnings)?
         }
     };
     #[cfg(test)]
@@ -541,6 +566,8 @@ fn tracked_inner(
             repo: &repo,
             cfg,
             policy: live::Policy::load(&repo)?,
+            source: OfflineSource::new(&src)?,
+            warnings: std::cell::RefCell::new(&mut warnings),
         })
     } else {
         None
@@ -554,6 +581,9 @@ fn tracked_inner(
         offline.as_ref(),
         &mut tracker,
     )?;
+    if live_world {
+        tx.execute("DELETE FROM scan WHERE dir=0 AND node IS NULL", [])?;
+    }
     build_directories(&tx, cfg)?;
     let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
     if cfg.strict {
@@ -573,18 +603,25 @@ fn tracked_inner(
     }
     tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE prior;")?;
     let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
-    let policy = online.map(|r| r.policy);
+    drop(online);
     crate::volume::commit_checked(tx, |tx| {
         let check = crate::metrics::time(&crate::metrics::SOURCE_RECHECK_US);
         if let Some(source) = &offline {
             source.validate(tx)?;
         }
-        if let Some(t) = tracker.as_deref_mut() {
-            t.validate(&src).context(LiveCaptureFailure)?;
-        }
-        if let Some(policy) = policy
-            && let Some(message) = policy.validate(tx, &src, io).context(LiveCaptureFailure)?
+        if let Some(t) = tracker.as_deref_mut()
+            && let Err(e) = t.validate(&src)
         {
+            warnings.add(
+                &src,
+                format!("增量依据已变化，保留捕获结果并清空缓存（{e:#}）"),
+            );
+            t.reset();
+        }
+        if live_world {
+            live::validate(tx, &src, io, &mut warnings)?;
+        }
+        if let Some(message) = warnings.message() {
             if let Some(record) = on_source_warning {
                 record(&message).context(LiveCaptureFailure)?;
             } else {
@@ -617,36 +654,29 @@ fn write_files(
         while let Some(r) = rows.next()? {
             let rel: String = r.get(1)?;
             let path = src.join(&rel);
-            let (key, version, content, stable_stats) = if let Some(online) = online {
-                let (key, version) = online
-                    .file(&path, &rel, tracker.as_deref_mut(), &mut pending)
-                    .with_context(|| format!("online capture: {rel}"))
-                    .context(LiveCaptureFailure)?;
-                (
-                    key,
-                    Some(version.version),
-                    version.content,
-                    version.stable_stats,
-                )
+            let (key, version, content) = if let Some(online) = online {
+                match online.file(&path, &rel, tracker.as_deref_mut(), &mut pending) {
+                    Ok((key, witness)) => (key, Some(witness.version), witness.content),
+                    Err(e) if e.is::<live::SourceIssue>() => {
+                        online
+                            .warnings
+                            .borrow_mut()
+                            .add(&path, format!("未收录（{e:#}）"));
+                        continue;
+                    }
+                    Err(e) => return Err(e.context(format!("online capture: {rel}"))),
+                }
             } else {
                 let token = r.get::<_, Vec<u8>>(3)?;
                 let source = offline.context("missing offline source")?;
                 let key = source
                     .encode(tx, &rel, r.get(2)?, &token, &mut pending)
                     .with_context(|| format!("offline capture: {rel}"))?;
-                (key, Some(token), None, false)
+                (key, Some(token), None)
             };
             pending.make_room(tx)?;
-            tx.prepare_cached(
-                "UPDATE scan SET node=?,version=?,content=?,stable_stats=? WHERE id=?",
-            )?
-            .execute(params![
-                key,
-                version,
-                content,
-                stable_stats,
-                r.get::<_, i64>(0)?
-            ])?;
+            tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
+                .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
         }
         pending.flush(tx)
     })

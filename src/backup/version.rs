@@ -10,17 +10,11 @@ pub(super) struct Version {
     changed: i128,
 }
 impl Version {
-    pub fn matches_identity(&self, token: &[u8]) -> bool {
-        token.starts_with(&self.identity)
-    }
-    pub fn token(&self, independent: bool) -> Vec<u8> {
-        // 独立文件只放宽捕获完成后的原地修改，不能放宽消失、换名替换或类型变化。
+    pub fn token(&self) -> Vec<u8> {
         let mut out = self.identity.clone();
-        if !independent {
-            out.extend(self.size.to_le_bytes());
-            out.extend(self.modified.to_le_bytes());
-            out.extend(self.changed.to_le_bytes());
-        }
+        out.extend(self.size.to_le_bytes());
+        out.extend(self.modified.to_le_bytes());
+        out.extend(self.changed.to_le_bytes());
         out
     }
 }
@@ -110,14 +104,6 @@ mod platform {
             changed: basic.ChangeTime.into(),
         })
     }
-    pub fn named(p: &Path) -> Result<Version> {
-        handle(
-            &OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(p)?,
-        )
-    }
     pub fn open(p: &Path, independent: bool) -> Result<(File, bool)> {
         let mut opts = OpenOptions::new();
         opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
@@ -136,7 +122,9 @@ mod platform {
         }
     }
 }
-pub(super) use platform::{entry, named, open};
+#[cfg(unix)]
+pub(super) use platform::named;
+pub(super) use platform::{entry, open};
 pub(super) fn handle(f: &File) -> Result<Version> {
     entry(f, false)
 }
