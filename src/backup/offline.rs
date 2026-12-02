@@ -153,7 +153,7 @@ impl Source {
             drop(timing);
             region_bytes(db, raw, path, rel, pending)?
         } else {
-            blocks(db, &mut file, path, rel, size, pending.block_options())?
+            blocks(db, &mut file, path, rel, size, pending)?
         };
         ensure!(
             version::handle(&file)?.token(false) == token,

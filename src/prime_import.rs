@@ -447,7 +447,7 @@ impl ImportWriter<'_> {
                 &native,
                 rel,
                 blob.raw_size,
-                pending.block_options(),
+                pending,
             )?;
             let _t = crate::metrics::time(&crate::metrics::PB_INPUT_US);
             input.finish()?;
@@ -503,9 +503,7 @@ fn build_tree(
                     .file(blob, path, cfg, stats, &mut pending)
                     .with_context(|| format!("Prime file {path:?}"))?;
                 stats.region_batch_peak = stats.region_batch_peak.max(pending.len());
-                if pending.len() > 0 && pending.len() >= cfg.region_workers {
-                    pending.flush(db)?;
-                }
+                pending.make_room(db)?;
                 file_nodes.insert(path.clone(), node);
             }
         }

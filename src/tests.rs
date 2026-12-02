@@ -357,6 +357,75 @@ fn region_queue_keeps_duplicate_keys_and_write_order_until_flush() -> Result<()>
 }
 
 #[test]
+fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Result<()> {
+    fn frames(window: usize, rolling: bool) -> Result<Vec<(store::Key, i64, Vec<u8>)>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        store::init(&repo)?;
+        let mut db = store::open(&repo)?;
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
+        let cfg = Options {
+            region_workers: window,
+            recipe_workers: window,
+            ..Options::default()
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let mut q = backup::RegionQueue::new(scope, cfg, None, None);
+            // 普通文件和完整区域共享 DATA 键。覆盖批中、跨批、重复键以及损坏 MCA 回退。
+            for (ext, rev) in [
+                ("mca", 0),
+                ("dat", 0),
+                ("mca", 1),
+                ("mca", 0),
+                ("mca", 2),
+                ("dat", 2),
+                ("mca", 3),
+                ("mca", 4),
+                ("mca", 5),
+                ("mca", 6),
+                ("bad.mca", 7),
+                ("dat", 6),
+                ("mca", 8),
+            ] {
+                let path = std::path::Path::new(if ext == "dat" { "copy.bin" } else { "r.mca" });
+                let mut raw = sample_region(rev)?;
+                if ext == "dat" {
+                    let key = store::digest(tree::DATA, &raw);
+                    assert_eq!(
+                        backup::blocks(&tx, &raw[..], path, ext, raw.len() as u64, &mut q)?,
+                        key
+                    );
+                } else {
+                    if ext == "bad.mca" {
+                        raw[..4].fill(255);
+                    }
+                    let key = store::digest(tree::DATA, &raw);
+                    assert_eq!(backup::region_bytes(&tx, raw, path, ext, &mut q)?, key);
+                }
+                if rolling {
+                    q.make_room(&tx)?;
+                } else if q.len() == window {
+                    q.flush(&tx)?;
+                }
+                assert!(q.len() < window);
+            }
+            q.flush(&tx)
+        })?;
+        let rows = tx
+            .prepare("SELECT key,codec,seal FROM objects JOIN frames USING(id) ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 9);
+        Ok(rows)
+    }
+    for window in [1, 3] {
+        assert_eq!(frames(window, true)?, frames(window, false)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn region_chains_roll_over_and_survive_gc() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("repo");

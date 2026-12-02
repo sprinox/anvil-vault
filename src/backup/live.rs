@@ -199,15 +199,8 @@ impl Image {
             Self::Memory(raw) if region_eligible(path, size, reader.cfg) => {
                 region_bytes(db, raw, path, rel, jobs)
             }
-            Self::Memory(raw) => blocks(db, raw.as_slice(), path, rel, size, jobs.block_options()),
-            Self::Spool(f) => blocks(
-                db,
-                Count(f, &reader.io.spool_read),
-                path,
-                rel,
-                size,
-                jobs.block_options(),
-            ),
+            Self::Memory(raw) => blocks(db, raw.as_slice(), path, rel, size, jobs),
+            Self::Spool(f) => blocks(db, Count(f, &reader.io.spool_read), path, rel, size, jobs),
         }
     }
 }

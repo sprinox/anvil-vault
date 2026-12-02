@@ -103,8 +103,10 @@ pub(crate) fn blocks(
     path: &Path,
     rel: &str,
     size: u64,
-    cfg: Options,
+    pending: &mut RegionQueue<'_, '_>,
 ) -> Result<Key> {
+    pending.flush_due(db)?;
+    let cfg = pending.block_options();
     let is_mca = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("mca"));
@@ -211,15 +213,44 @@ struct RegionJob {
     base: Option<(Key, store::DecodeJob)>,
 }
 
-// 一个快照一个作用域。前端只保留最后一份待编码输入；更早的任务和输入读取重叠。
-// SQLite 可见性仍按原批次推进，重复键、基线选择和落盘顺序不依赖线程完成顺序。
+impl RegionJob {
+    fn encode(
+        self,
+        cfg: Options,
+        parents: Option<&store::RegionParents>,
+        source: Option<&dyn store::ParentSource>,
+    ) -> Result<Frame> {
+        let Self { key, raw, base } = self;
+        if let Some(cache) = parents {
+            return cache.encode_region(key, raw, base, cfg, source);
+        }
+        let base = base
+            .map(|(k, job)| {
+                let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
+                job.decode().map(|(_, b, _)| (k, b))
+            })
+            .transpose()?;
+        Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))
+    }
+}
+
+// 每个线程一次只接一份输入。结果可以先算完，但只有协调线程能按提交顺序写 SQLite。
+struct Encoder {
+    jobs: std::sync::mpsc::Sender<(RegionJob, usize)>,
+    frames: std::sync::mpsc::Receiver<Result<Frame>>,
+}
+
 pub(crate) struct RegionQueue<'s, 'env> {
     scope: &'s std::thread::Scope<'s, 'env>,
     cfg: Options,
     parents: Option<&'s store::RegionParents>,
     source: Option<&'s dyn store::ParentSource>,
     staged: Option<RegionJob>,
-    running: Vec<(Key, usize, std::thread::ScopedJoinHandle<'s, Result<Frame>>)>,
+    running: std::collections::VecDeque<(Key, usize, Encoder)>,
+    idle: Vec<Encoder>,
+    // 已到原批次落盘边界、尚未写完的前缀。普通文件写入前必须排空这部分，
+    // 否则相同 DATA 键可能被另一种编码抢先写入，改变压缩率或分卷顺序。
+    due: usize,
 }
 
 impl<'s, 'env> RegionQueue<'s, 'env> {
@@ -235,7 +266,9 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             parents,
             source,
             staged: None,
-            running: Vec::new(),
+            running: Default::default(),
+            idle: Vec::new(),
+            due: 0,
         }
     }
 
@@ -243,20 +276,12 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         self.running.len() + usize::from(self.staged.is_some())
     }
 
-    fn active(&self) -> usize {
-        self.running
-            .iter()
-            .filter(|(_, _, t)| !t.is_finished())
-            .count()
-    }
-
-    pub(crate) fn block_options(&self) -> Options {
-        // 同一前端接着处理普通文件时，扣掉正在编码的整区占用的块槽。
+    fn block_options(&self) -> Options {
         let (block, region) = self.cfg.encoder_slots_mib();
         let workers = self
             .cfg
             .workers
-            .saturating_sub(self.active() * region.div_ceil(block))
+            .saturating_sub(self.running.len() * region.div_ceil(block))
             .max(1);
         Options {
             workers,
@@ -269,50 +294,95 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             || self.running.iter().any(|(k, ..)| k == key)
     }
 
-    fn push(&mut self, job: RegionJob) {
+    fn push(&mut self, job: RegionJob) -> Result<()> {
         if let Some(prev) = self.staged.replace(job) {
-            self.start(prev, 1);
+            self.start(prev, 1)?;
         }
+        // 只按新到的非重复区域计数；跨过整批边界时，整批才应对普通文件可见。
+        if self.len() - self.due == self.cfg.region_workers {
+            self.due = self.len();
+        }
+        Ok(())
     }
 
-    fn start(&mut self, RegionJob { key, raw, base }: RegionJob, lanes: usize) {
-        let (parents, source) = (self.parents, self.source);
-        let cfg = Options {
-            recipe_workers: lanes,
-            ..self.cfg
-        };
-        let n = raw.len();
-        self.running.push((
-            key,
-            n,
-            self.scope.spawn(move || -> Result<Frame> {
-                if let Some(cache) = parents {
-                    return cache.encode_region(key, raw, base, cfg, source);
+    fn encoder(&self) -> Result<Encoder> {
+        let (jobs, recv) = std::sync::mpsc::channel::<(RegionJob, usize)>();
+        let (send, frames) = std::sync::mpsc::channel();
+        let (parents, source, cfg) = (self.parents, self.source, self.cfg);
+        std::thread::Builder::new().spawn_scoped(self.scope, move || {
+            for (job, lanes) in recv {
+                let cfg = Options {
+                    recipe_workers: lanes,
+                    ..cfg
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.encode(cfg, parents, source)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("region encoder panicked")));
+                let failed = result.is_err();
+                if send.send(result).is_err() || failed {
+                    break;
                 }
-                let base = base
-                    .map(|(k, j)| {
-                        let _t = crate::metrics::time(&crate::metrics::PARENT_DECODE_US);
-                        j.decode().map(|(_, b, _)| (k, b))
-                    })
-                    .transpose()?;
-                Frame::region(&raw, cfg, base.as_ref().map(|(k, b)| (*k, b.as_slice())))
-            }),
-        ));
+            }
+        })?;
+        Ok(Encoder { jobs, frames })
+    }
+
+    fn start(&mut self, job: RegionJob, lanes: usize) -> Result<()> {
+        let worker = match self.idle.pop() {
+            Some(w) => w,
+            None => self.encoder()?,
+        };
+        let (key, n) = (job.key, job.raw.len());
+        worker
+            .jobs
+            .send((job, lanes))
+            .map_err(|_| anyhow::anyhow!("region encoder stopped"))?;
+        self.running.push_back((key, n, worker));
+        Ok(())
+    }
+
+    fn write_front(&mut self, db: &Connection) -> Result<()> {
+        let (key, n, worker) = self.running.pop_front().context("missing pending region")?;
+        let wait = crate::metrics::time(&crate::metrics::REGION_WAIT_US);
+        let frame = worker.frames.recv().context("region encoder stopped")??;
+        drop(wait);
+        store::insert(db, key, DATA, n, frame)?;
+        self.idle.push(worker);
+        self.due = self.due.saturating_sub(1);
+        Ok(())
+    }
+
+    // 已完成但未消费的帧也占用窗口。只等最早的一帧，不等其余任务一起结束。
+    pub(crate) fn make_room(&mut self, db: &Connection) -> Result<()> {
+        if self.len() >= self.cfg.region_workers
+            && let Some(job) = self.staged.take()
+        {
+            self.start(job, 1)?;
+            debug_assert!(self.due > 0);
+            self.write_front(db)?;
+        }
+        Ok(())
+    }
+
+    fn flush_due(&mut self, db: &Connection) -> Result<()> {
+        while self.due > 0 {
+            self.write_front(db)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn flush(&mut self, db: &Connection) -> Result<()> {
-        if let Some(last) = self.staged.take() {
-            // 零星改动的单个大区仍可独占配方并行度；其余未完成的文件各留一个槽。
-            let active = self.active();
-            self.start(last, self.cfg.recipe_workers.saturating_sub(active).max(1));
+        if let Some(job) = self.staged.take() {
+            let lanes = self
+                .cfg
+                .recipe_workers
+                .saturating_sub(self.running.len())
+                .max(1);
+            self.start(job, lanes)?;
         }
-        for (key, n, thread) in self.running.drain(..) {
-            let wait = crate::metrics::time(&crate::metrics::REGION_WAIT_US);
-            let frame = thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("region encoder stopped"))??;
-            drop(wait);
-            store::insert(db, key, DATA, n, frame)?;
+        while !self.running.is_empty() {
+            self.write_front(db)?;
         }
         Ok(())
     }
@@ -345,14 +415,14 @@ pub(crate) fn region_bytes(
     if !crate::region::valid(&raw) {
         let size = raw.len() as u64;
         crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
-        return blocks(db, raw.as_slice(), path, rel, size, pending.block_options());
+        return blocks(db, raw.as_slice(), path, rel, size, pending);
     }
     let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=? AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([rel], |r| r.get(0)).optional()?;
     let base = prior
         .map(|k| store::DecodeJob::read_for_extension(db, k).map(|job| job.map(|j| (k, j))))
         .transpose()?
         .flatten();
-    pending.push(RegionJob { key, raw, base });
+    pending.push(RegionJob { key, raw, base })?;
     Ok(key)
 }
 
@@ -566,9 +636,7 @@ fn write_files(
                     .with_context(|| format!("offline capture: {rel}"))?;
                 (key, Some(token), None, false)
             };
-            if pending.len() > 0 && pending.len() >= cfg.region_workers {
-                pending.flush(tx)?;
-            }
+            pending.make_room(tx)?;
             tx.prepare_cached(
                 "UPDATE scan SET node=?,version=?,content=?,stable_stats=? WHERE id=?",
             )?
