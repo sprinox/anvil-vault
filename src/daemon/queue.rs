@@ -196,12 +196,14 @@ pub fn enqueue(
             })?,
             "service is draining or stopped"
         );
+        // 给排空队列的 stop 留一个位置。它入队后便关闭入口。
         ensure!(
-            tx.query_one(
-                "SELECT count(*)<4096 FROM jobs WHERE state='queued'",
-                [],
-                |r| r.get::<_, bool>(0)
-            )?,
+            op == "stop"
+                || tx.query_one(
+                    "SELECT count(*)<4096 FROM jobs WHERE state='queued'",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
             "queue full"
         );
         if let Some(d) = dep {
@@ -229,6 +231,22 @@ pub fn enqueue(
 }
 pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Result<()> {
     match args {
+        ["stop"] => {
+            let id: String =
+                db.query_row("SELECT 'stop-' || lower(hex(randomblob(16)))", [], |r| {
+                    r.get(0)
+                })?;
+            match enqueue(db, &id, &["stop"], None) {
+                Ok((_, state, result)) => emit(out, &id, &state, &result),
+                Err(err) => {
+                    // 重复 stop 时返回正在排空队列的同一请求号。
+                    let active: Option<String> = db.query_row("SELECT req FROM jobs WHERE op='stop' AND (SELECT v FROM settings WHERE k='accepting')='0' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+                    let id = active.ok_or(err)?;
+                    let (state, result) = line(db, &id)?;
+                    emit(out, &id, &state, &result)
+                }
+            }
+        }
         ["submit", id, rest @ ..] => {
             let (_, state, result) = enqueue(db, id, rest, None)?;
             emit(out, id, &state, &result)

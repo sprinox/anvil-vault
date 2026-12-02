@@ -65,6 +65,14 @@ def run(root, exe, package, *, allow_rollback):
         try:
             assert b'ready' in daemon.stdout.readline()
             inst = ctl('world-info').split('\t')[1]
+            # 禁用回滚分支由插件从离线状态启动；另一分支连接正在运行的进程。
+            if not allow_rollback:
+                request = ctl('stop').split('\t')[1]
+                assert daemon.wait(timeout=10) == 0
+                assert ctl('status', request).endswith('\tdone\tdrained')
+                assert '\toffline' in ctl('stop')
+                mismatch = subprocess.run([exe, 'ctl', repo, 'ensure-running', '0' * 32], capture_output=True)
+                assert mismatch.returncode and '\toffline\t' in ctl('health')
             (plugin / 'config.json').write_text(json.dumps({'executable': str(exe), 'repository': str(repo),
                 'instance': inst, 'countdown_seconds': 1, 'save_timeout_seconds': 10}), encoding='utf8')
             proc = subprocess.Popen([sys.executable, '-u', '-m', 'mcdreforged', 'start'], cwd=root,
@@ -99,7 +107,10 @@ def run(root, exe, package, *, allow_rollback):
                 send('stop')
                 assert proc.wait(timeout=20) == 0
                 assert daemon.wait(timeout=10) == 0
-                assert '\toffline\t' in ctl('health')
+                until = time.monotonic() + 10
+                while '\toffline\t' not in ctl('health'):
+                    assert time.monotonic() < until, 'daemon did not exit'
+                    time.sleep(.05)
                 assert '\tdone\t' in ctl('status', 'verify-before-exit')
 
             try:
@@ -169,9 +180,10 @@ def run(root, exe, package, *, allow_rollback):
                 proc.stdin.close()
                 proc.stdout.close()
         finally:
-            if daemon.poll() is None:
+            try:
+                ctl('stop')
+            finally:
                 try:
-                    ctl('submit', 'smoke-stop', 'stop')
                     daemon.wait(timeout=5)
                 except (OSError, subprocess.SubprocessError):
                     daemon.kill()

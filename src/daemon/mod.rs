@@ -442,7 +442,7 @@ fn detach_caller_pipes() -> Result<()> {
     }
     Ok(())
 }
-fn start(repo: &Path, args: &[OsString]) -> Result<()> {
+fn start(repo: &Path, args: &[OsString]) -> Result<String> {
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -475,8 +475,7 @@ fn start(repo: &Path, args: &[OsString]) -> Result<()> {
             repo.join("service.log").display()
         );
     }
-    print!("{ready}");
-    Ok(())
+    Ok(ready)
 }
 fn offline_command(args: &[&str]) -> bool {
     let args = match args {
@@ -485,7 +484,7 @@ fn offline_command(args: &[&str]) -> bool {
     };
     matches!(
         args,
-        ["health" | "jobs"] | ["resolve-rollback" | "status", _] | ["wait", _, ..]
+        ["health" | "jobs" | "stop"] | ["resolve-rollback" | "status", _] | ["wait", _, ..]
     )
 }
 fn dispatch(
@@ -495,6 +494,10 @@ fn dispatch(
     rollback_policy: Option<bool>,
 ) -> Result<()> {
     let online = rollback_policy.is_some();
+    if !online && args == ["stop"] {
+        writeln!(out, "AV1\t-\toffline\t")?;
+        return Ok(());
+    }
     let mut db = queue::open(repo, false)?;
     let args = if let ["admin", inst, operation @ ..] = args {
         peer::instance(&db, inst)?;
@@ -515,6 +518,21 @@ fn dispatch(
             resolve_locked(repo, id)?;
             writeln!(out, "AV1\t{id}\tresolved\toperator-confirmed world")?;
             Ok(())
+        }
+        ["ensure-running", inst] if online => {
+            peer::instance(&db, inst)?;
+            if setting(&db, "accepting")? == "0" {
+                writeln!(out, "draining")?;
+                Ok(())
+            } else {
+                peer::control(
+                    out,
+                    &mut db,
+                    repo,
+                    &["world-info"],
+                    rollback_policy.unwrap(),
+                )
+            }
         }
         ["health"] => {
             let state = if online { "online" } else { "offline" };
@@ -555,6 +573,30 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     if cmd == "ctl" {
         let mut out = std::io::stdout().lock();
+        if let ["ensure-running", inst] = text.as_slice() {
+            // 服务可能刚开始监听，或仍在排空上一轮 stop。只在取得进程锁后尝试启动。
+            let since = std::time::Instant::now();
+            loop {
+                if singleton(&repo).is_ok() {
+                    // 子进程在自己的独占锁内复核实例和启动策略。并发启动由该锁裁决。
+                    if let Err(err) = start(&repo, &[OsString::from(inst), "--resume".into()])
+                        && singleton(&repo).is_ok()
+                    {
+                        return Err(err);
+                    }
+                }
+                match ipc::call(&repo, &text) {
+                    Ok(reply) if reply != b"draining\n" => return Ok(out.write_all(&reply)?),
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_none() => return Err(e),
+                    _ => (),
+                }
+                ensure!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "service still starting or draining"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         // 只有确认服务已停止并持有独占锁时，才能直接检查持久回执或解除回滚阻断。
         if offline_command(&text)
             && let Ok(_lock) = singleton(&repo)
@@ -578,22 +620,46 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
             Err(err) => Err(err),
         };
     }
-    let allow_rollback = match text.as_slice() {
-        [_] | [_, "--allow-rollback"] => true,
-        [_, "--no-rollback"] => false,
-        _ => bail!("start|serve [REPO] WORLD [--no-rollback | --allow-rollback]"),
-    };
     if cmd == "start" {
-        return start(&repo, args);
+        ensure!(
+            matches!(
+                text.as_slice(),
+                [_] | [_, "--no-rollback" | "--allow-rollback"]
+            ),
+            "invalid start arguments"
+        );
+        print!("{}", start(&repo, args)?);
+        return Ok(());
     }
     let _owner = singleton(&repo)?;
-    let mut q = queue::open(&repo, true)?;
+    let resume = matches!(text.as_slice(), [_, "--resume"]);
+    let mut q = queue::open(&repo, !resume)?;
+    let (world, allow_rollback) = match text.as_slice() {
+        [inst, "--resume"] => {
+            peer::instance(&q, inst)?;
+            // 旧服务只记录了世界路径。无法还原其启动开关时，从只备份模式启动。
+            let policy: Option<String> = q
+                .query_row("SELECT v FROM settings WHERE k='allow_rollback'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let allow = match policy.as_deref() {
+                Some("1") => true,
+                None | Some("0") => false,
+                _ => bail!("invalid saved rollback policy"),
+            };
+            (PathBuf::from(setting(&q, "world")?), allow)
+        }
+        [world] | [world, "--allow-rollback"] => (PathBuf::from(world), true),
+        [world, "--no-rollback"] => (PathBuf::from(world), false),
+        _ => bail!("invalid serve arguments"),
+    };
     if let Some(id) = peer::fence(&q)? {
         bail!(
             "interrupted rollback {id}; keep server stopped, recover the selected world, then ctl resolve-rollback {id}"
         );
     }
-    let world = Path::new(text[0]).canonicalize()?;
+    let world = world.canonicalize()?;
     ensure!(
         world.is_dir()
             && world.parent().is_some()
@@ -622,6 +688,10 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         allow_rollback,
     };
     let _ipc = ipc::Server::start(&s.repo, allow_rollback)?;
+    q.execute(
+        "INSERT OR REPLACE INTO settings VALUES('allow_rollback',?)",
+        [if allow_rollback { "1" } else { "0" }],
+    )?;
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {

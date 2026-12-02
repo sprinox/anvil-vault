@@ -19,7 +19,7 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
    .\anvil-vault-windows-x64.exe ctl D:/mc-backups world-info
    ```
 
-   首次加载插件会生成 `config/anvil_vault/config.json`。填入后端程序和仓库的绝对路径，以及 `AVP2` 后面的 32 位实例号。保存后执行 `!!MCDR plugin reload anvil_vault`，再用 `!!av status` 检查连接。例如：
+   首次加载插件会生成 `config/anvil_vault/config.json`。填入后端程序和仓库的绝对路径，以及 `AVP2` 后面的 32 位实例号。保存后执行 `!!MCDR plugin reload anvil_vault`，再用 `!!av status` 检查连接。此后 MCDR 启动时会自动启动离线的后端，正常退出时也会通知后端排空队列并停止。例如：
 
    ```json
    {

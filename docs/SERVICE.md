@@ -111,7 +111,7 @@ admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
 
 ## 其他任务
 
-`ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`rebuild-index` 独占重建索引，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。
+`ctl REPO submit ID OP [ARGS] [--after ID]` 提交维护任务；不能绕过 `world-submit` 发起世界任务。`list [cursor]` 返回最多 256 行，`verify` 校验，`compact` 整理，`rebuild-index` 独占重建索引，`restore SNAP` / `restore-durable SNAP` 恢复到世界同级的新目录 `.anvil-out-实例-请求号`。`delete SNAP` / `delete-range LO HI` 删除版本，`watch` 返回追踪统计；`stop` 排空已提交的作业并退出。直接执行 `ctl [REPO] stop` 会返回停机请求号，排空期间再次执行可查询同一请求，已离线则返回 `offline`。`ctl [REPO] ensure-running INSTANCE` 连接已绑定的服务或按保存的世界目录和回滚策略启动它，成功后返回 `world-info` 回执。`status ID`、`wait ID [ms]`、`jobs`、`cancel ID` 用于查询和取消；这些管理输出保持 `AV1`，不是 Java 写入许可。`health` 独立检查进程锁和回滚栅栏。
 
 作业按提交顺序串行；`--after` 只能引用已存在、最终成功的前置任务，否则跳过。运行中的作业不可取消。已受理的任务可在服务重启后按回执恢复。已生成的保护快照是可独立列出、恢复和验证的正式版本，不是临时目录；它仍可被显式删除。不要在未核实恢复结果前执行覆盖保护版本的清理策略。
 

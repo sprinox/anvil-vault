@@ -3,7 +3,7 @@ import re
 
 from mcdreforged.api.all import GreedyText, Integer, Literal, RAction, RText, Text
 
-from .peer import positive
+from .peer import TransportError, positive
 from .runtime import DEFAULTS, Runtime
 
 runtime = None
@@ -78,6 +78,13 @@ def on_load(server, prev_module):
     runtime = rt
     if rt.journal.path.exists():
         server.logger.warning('发现 pending.json，写操作已暂停，请核对游戏状态和原请求回执')
+    if cfg['repository'] and cfg['instance']:
+        try:
+            state, _ = rt.peer.message('-', 'info', 'ensure-running', rt.peer.instance)
+            if state != 'info':
+                raise ValueError('后端启动回执无效')
+        except (TransportError, ValueError, KeyError) as exc:
+            server.logger.warning(f'后端启动或连接失败，请检查服务日志并重载插件：{exc}')
     rt.schedule()
 
 
