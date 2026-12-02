@@ -6,6 +6,12 @@ on:
   pull_request:
 permissions:
   contents: read
+# PR 更新后只保留最新一轮。每次 main/tag 推送仍独立完成检查和发布。
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RUSTUP_TOOLCHAIN: stable
 jobs:
   native:
     env:
@@ -20,10 +26,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: rustup update stable
-      - run: rustup default stable
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --check
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked -- --include-ignored
       - run: cargo build --release --locked
@@ -47,17 +56,6 @@ jobs:
         run: python3 tools/crash_check.py target/release/anvil-vault
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64 && otool -L target/release/anvil-vault
-      - if: runner.os == 'Linux'
-        name: Build static Linux asset
-        shell: bash
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --locked --target x86_64-unknown-linux-musl
-          exe=target/x86_64-unknown-linux-musl/release/anvil-vault
-          readelf -l "$exe" > "$RUNNER_TEMP/elf-headers"
-          if grep -q INTERP "$RUNNER_TEMP/elf-headers"; then echo "not a static executable" >&2; exit 1; fi
-          "$exe" --help
       - if: runner.os == 'Windows'
         name: Package and smoke-test MCDR plugin
         shell: pwsh
@@ -86,7 +84,6 @@ jobs:
             Copy-Item -LiteralPath $env:MCDR_PACKAGE -Destination $stage
           } elseif ($env:RUNNER_OS -eq 'Linux') {
             Copy-Item target/release/anvil-vault (Join-Path $stage 'anvil-vault-linux-x64')
-            Copy-Item target/x86_64-unknown-linux-musl/release/anvil-vault (Join-Path $stage 'anvil-vault-linux-x64-musl')
           } else {
             Copy-Item target/release/anvil-vault (Join-Path $stage 'anvil-vault-macos-arm64')
           }
@@ -97,9 +94,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - name: Build and check static Linux asset
+        shell: bash
+        run: |
+          if ! command -v musl-gcc >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+          fi
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          exe=target/x86_64-unknown-linux-musl/release/anvil-vault
+          readelf -l "$exe" > "$RUNNER_TEMP/elf-headers"
+          if grep -q INTERP "$RUNNER_TEMP/elf-headers"; then echo "not a static executable" >&2; exit 1; fi
+          "$exe" --help
+          mkdir -p dist-assets
+          cp "$exe" dist-assets/anvil-vault-linux-x64-musl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-Linux-musl
+          path: dist-assets/anvil-vault-linux-x64-musl
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: native
+    needs: [native, musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
