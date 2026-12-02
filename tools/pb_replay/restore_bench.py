@@ -1,0 +1,141 @@
+"""Compare full restores from the two repositories of a completed paired replay."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import random
+import secrets
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import blake3
+
+HERE = Path(__file__).resolve().parent
+AV = HERE / 'anvil-vault.exe'
+PB = HERE / 'PrimeBackup-v1.14.0.pyz'
+IDS = ('source_id', 'pb_id', 'av_id')
+METRICS = ('files', 'directories', 'logical_bytes')
+
+
+def population(run):
+    for rel in ('pb/prime_backup.db', 'pb.json', 'av/CURRENT.avc', 'snapshots.csv', 'report.json'):
+        if not (run / rel).is_file():
+            raise ValueError(f'Missing {run / rel}; select the original paired replay output folder')
+    report = json.loads((run / 'report.json').read_text(encoding='utf8'))
+    with (run / 'snapshots.csv').open(encoding='utf-8-sig', newline='') as f:
+        rows = [{k: int(row[k]) for k in IDS + METRICS} for row in csv.DictReader(f)]
+    if not rows or report['state'] != 'complete' or not len(rows) == report['total'] == report['completed']:
+        raise ValueError('Expected a complete paired replay and its entire snapshots.csv')
+    for k in IDS:
+        if (len({r[k] for r in rows}) != len(rows) or any(r[k] <= 0 for r in rows)
+                or rows[-1][k] != report['last'][k]):
+            raise ValueError(f'Inconsistent snapshot mapping: {k}')
+    if hashlib.sha256(AV.read_bytes()).hexdigest() != report['av_exe_sha256']:
+        raise ValueError('AV executable differs from the one used to create these repositories')
+    return rows
+
+
+def manifest(root, row):
+    # 比较相对路径、空目录、长度及文件内容；不把 mtime/ACL 当成内容差异。
+    files = directories = total = 0
+    entries = {}
+    def fail(error):
+        raise error
+    for base, dirs, names in os.walk(root, onerror=fail):
+        base = Path(base)
+        for name in dirs:
+            entries[(base / name).relative_to(root).as_posix()] = None
+        directories += len(dirs)
+        for name in names:
+            path = base / name
+            length = path.stat().st_size
+            h = blake3.blake3()
+            with path.open('rb') as f:
+                while block := f.read(1 << 20):
+                    h.update(block)
+            entries[path.relative_to(root).as_posix()] = (length, h.digest())
+            files += 1
+            total += length
+    if (files, directories, total) != tuple(row[k] for k in METRICS):
+        raise ValueError(f'Restored tree size/count differs from snapshots.csv: {root}')
+    return entries
+
+
+def run_bench(run, out, count, seed):
+    rows = population(run)
+    if not 1 <= count <= len(rows):
+        raise ValueError(f'Choose --count between 1 and {len(rows)} (requested {count})')
+    if out.is_relative_to(run) or run.is_relative_to(out):
+        raise ValueError('Choose a NEW output folder separate from the replay repositories')
+    rng = random.Random(seed)
+    picks = rng.sample(rows, count)
+    pb_first = rng.choice([True, False])
+    out.mkdir(parents=True, exist_ok=False)
+    report = dict(state='running', seed=seed, selected_source_ids=[r['source_id'] for r in picks],
+                  completed=0, total=count, mode='full restore to empty directory; CLI wall clock')
+    def save():
+        tmp = out / 'report.tmp'
+        tmp.write_text(json.dumps(report, indent=2), encoding='utf8')
+        tmp.replace(out / 'restore-report.json')
+    save()
+    times = {'pb': [], 'av': []}
+    try:
+        with (out / 'engine.log').open('wb') as log, (out / 'restores.csv').open('x', encoding='utf-8-sig', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=(*IDS, *METRICS, 'first', 'pb_s', 'av_s', 'verified'))
+            writer.writeheader(); f.flush()
+            for i, row in enumerate(picks):
+                order = ('pb', 'av') if pb_first == (i % 2 == 0) else ('av', 'pb')
+                report.update(current_source_id=row['source_id']); save()
+                print(f'[{i+1}/{count}] source #{row["source_id"]}: {order[0]} then {order[1]}', flush=True)
+                result = dict(row, first=order[0])
+                # 只清理本轮新建的临时目录；不在 live 或仓库中恢复。
+                with tempfile.TemporaryDirectory(dir=out, prefix='pair-') as tmp:
+                    root = Path(tmp)
+                    for engine in order:
+                        dest = root / engine
+                        cmd = ([sys.executable, '-B', '-X', 'utf8', PB, '-d', run/'pb', '-c', run/'pb.json',
+                                'extract', str(row['pb_id']), '.', '-r', '-o', dest] if engine == 'pb' else
+                               [AV, 'restore', run/'av', str(row['av_id']), dest])
+                        if engine == 'pb':
+                            dest.mkdir()  # PB 将选中的子树释放到已有目录；AV 创建目标。
+                        log.write(f'\nsource #{row["source_id"]} {engine}\n'.encode()); log.flush()
+                        start = time.perf_counter()
+                        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+                        result[engine+'_s'] = round(time.perf_counter() - start, 6)
+                    expected = manifest(root/'pb', row)
+                    actual = manifest(root/'av', row)
+                    if expected != actual:
+                        path = next(k for k in expected.keys() | actual.keys() if k not in expected or k not in actual or expected[k] != actual[k])
+                        raise ValueError(f'Restore mismatch: source #{row["source_id"]}, {path}')
+                writer.writerow(dict(result, verified=True)); f.flush()
+                for engine in times:
+                    times[engine].append(result[engine+'_s'])
+                report['completed'] = i+1; save()
+                print(f'  PB {result["pb_s"]:.3f}s | AV {result["av_s"]:.3f}s | verified', flush=True)
+        for engine, t in times.items():
+            report[engine] = dict(total_s=sum(t), median_s=statistics.median(t), p95_s=sorted(t)[math.ceil(.95*len(t))-1])
+        report.update(state='complete', av_faster=sum(a < p for a,p in zip(times['av'], times['pb'])))
+    except (Exception, KeyboardInterrupt) as err:
+        report.update(state='failed', error=repr(err)); raise
+    finally:
+        save()
+    print(f'Total: PB {sum(times["pb"]):.2f}s | AV {sum(times["av"]):.2f}s; results: {out}')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('replay', nargs='?', help='completed paired replay output, not original pb_files')
+    ap.add_argument('output', nargs='?', help='new folder for reports and temporary restored worlds')
+    ap.add_argument('--count', type=int, default=20)
+    ap.add_argument('--seed', type=int, help='reuse a seed to reproduce selection and order')
+    args = ap.parse_args()
+    run = Path((args.replay or input('Completed replay folder: ')).strip().strip('"')).resolve(strict=True)
+    out = Path(args.output).resolve() if args.output else run.with_name('restore-'+datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+    run_bench(run, out, args.count, secrets.randbits(53) if args.seed is None else args.seed)

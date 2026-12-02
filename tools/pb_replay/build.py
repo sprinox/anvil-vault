@@ -12,7 +12,7 @@ def build(out, pyz, deps, exe):
     shutil.copytree(base/'Lib',rt/'Lib',ignore=skip); shutil.copytree(deps,rt/'Lib/site-packages',ignore=skip)
     shutil.copytree(base/'DLLs',rt/'DLLs',ignore=shutil.ignore_patterns('*test*','*.ico','tk*','_tk*','tcl*'))
     (rt/f'python{sys.version_info.major}{sys.version_info.minor}._pth').write_text('.\nDLLs\nLib\nLib/site-packages\n..\n',encoding='ascii')
-    for name in ('replay.py','source.py','run.cmd','使用说明.md'): shutil.copy2(here/name,out)
+    for name in ('replay.py','source.py','run.cmd','restore_bench.py','restore.cmd','使用说明.md'): shutil.copy2(here/name,out)
     for p in (pyz,exe,here.parent/'repo_measure.py'): shutil.copy2(p,out/p.name)
     with zipfile.ZipFile(pyz) as z:
         for n in z.namelist():

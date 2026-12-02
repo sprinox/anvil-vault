@@ -27,5 +27,15 @@ def check(pkg, tmp):
     assert int(rows[1]['unchanged'])>=1 and json.loads((out/'report.json').read_text(encoding='utf8'))['last_snapshot_verified']
     assert old==(db.stat().st_size,db.stat().st_mtime_ns,db.read_bytes())
 
+    restored = tmp/'restore-bench'
+    sp.run([python,'-B','-X','utf8',pkg/'restore_bench.py',out,restored,'--count','3','--seed','42'],check=True)
+    report = json.loads((restored/'restore-report.json').read_text('utf8'))
+    with (restored/'restores.csv').open(encoding='utf-8-sig') as fp: pairs = list(csv.DictReader(fp))
+    assert report['state']=='complete' and report['completed']==len(pairs)==3
+    assert set(report['selected_source_ids'])=={int(r['source_id']) for r in rows}
+    assert all(r['verified']=='True' for r in pairs) and pairs[0]['first']==pairs[2]['first']!=pairs[1]['first']
+    assert not list(restored.glob('pair-*'))
+
+
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(prefix='pbtest-') as td: check(Path(sys.argv[1]).resolve(),Path(td))
