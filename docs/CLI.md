@@ -15,7 +15,7 @@ anvil-vault ctl --repo D:\mc-history world-info
 
 ## 从源码构建
 
-在项目根目录使用 Rust stable，执行 `cargo build --release --locked`。Windows 使用 MSVC 工具链，生成 `target/release/anvil-vault.exe`；Linux 和 macOS 生成 `target/release/anvil-vault`。Windows 构建使用静态 CRT。Linux 如需静态版本，使用 `x86_64-unknown-linux-musl` 目标和 musl C 工具链。各平台的构建和检查命令见 [CI 配置](../.github/workflows/check.yml)。
+在项目根目录使用 Rust stable，执行 `cargo build --release --locked`。Windows 使用 MSVC 工具链，生成 `target/release/anvil-vault.exe`；Linux 和 macOS 生成 `target/release/anvil-vault`。Windows 构建使用静态 CRT。Linux 如需静态版本，使用 `x86_64-unknown-linux-musl` 目标和 musl C 工具链。`main` 预发布和版本标签发布在各平台产物与 MCDR 插件打包成功后执行。完整测试独立运行，结果见同一提交的 `checks`。[发布配置](../.github/workflows/check.yml) · [测试配置](../.github/workflows/tests.yml)
 
 ## 备份和校验
 

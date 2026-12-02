@@ -1,0 +1,69 @@
+name: checks
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+# PR 更新后只保留最新一轮测试。
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RUSTUP_TOOLCHAIN: stable
+jobs:
+  native:
+    env:
+      PYTHONUTF8: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked -- --include-ignored
+      - run: cargo build --release --locked
+      - name: Publication and depth regressions
+        shell: bash
+        env:
+          ANVIL_VAULT_EXE: target/release/anvil-vault${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" tools/check_v3_recovery.py "$ANVIL_VAULT_EXE"
+          "$py" tools/test_publication.py
+          "$py" tools/test_import_prime_backup.py PrimeBackupInventoryTests.test_directory_depth_at_publication
+      - if: runner.os == 'Windows'
+        run: python tools/service_check.py target/release/anvil-vault.exe
+      - if: runner.os != 'Windows'
+        run: python3 tools/service_check.py target/release/anvil-vault
+      - if: runner.os == 'Windows'
+        run: python tools/crash_check.py target/release/anvil-vault.exe
+      - if: runner.os != 'Windows'
+        run: python3 tools/crash_check.py target/release/anvil-vault
+      - if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64 && otool -L target/release/anvil-vault
+      - if: runner.os == 'Windows'
+        name: Package MCDR plugin
+        shell: pwsh
+        run: ./tools/ci_pack_mcdr.ps1
+      - if: runner.os == 'Windows'
+        name: Test MCDR plugin
+        shell: pwsh
+        run: |
+          python tests/test_mcdr.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/mcdr_smoke.py target/release/anvil-vault.exe $env:MCDR_PACKAGE

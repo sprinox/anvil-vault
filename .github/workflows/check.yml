@@ -1,4 +1,4 @@
-name: checks
+name: release
 on:
   push:
     branches: ['**']
@@ -6,14 +6,15 @@ on:
   pull_request:
 permissions:
   contents: read
-# PR 更新后只保留最新一轮。每次 main/tag 推送仍独立完成检查和发布。
+# 普通分支和 PR 只检查 musl 构建。main 和版本标签另外打包发布。
 concurrency:
-  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  group: packaging-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   RUSTUP_TOOLCHAIN: stable
 jobs:
-  native:
+  build:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     env:
       PYTHONUTF8: '1'
     strategy:
@@ -23,57 +24,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - if: runner.os == 'Windows'
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - if: runner.os == 'Linux'
-        run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --release --locked -- --include-ignored
       - run: cargo build --release --locked
-      - name: Publication and depth regressions
-        shell: bash
-        env:
-          ANVIL_VAULT_EXE: target/release/anvil-vault${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
-          "$py" tools/check_v3_recovery.py "$ANVIL_VAULT_EXE"
-          "$py" tools/test_publication.py
-          "$py" tools/test_import_prime_backup.py PrimeBackupInventoryTests.test_directory_depth_at_publication
-      - if: runner.os == 'Windows'
-        run: python tools/service_check.py target/release/anvil-vault.exe
-      - if: runner.os != 'Windows'
-        run: python3 tools/service_check.py target/release/anvil-vault
-      - if: runner.os == 'Windows'
-        run: python tools/crash_check.py target/release/anvil-vault.exe
-      - if: runner.os != 'Windows'
-        run: python3 tools/crash_check.py target/release/anvil-vault
       - if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64 && otool -L target/release/anvil-vault
       - if: runner.os == 'Windows'
-        name: Package and smoke-test MCDR plugin
+        name: Package MCDR plugin
         shell: pwsh
-        run: |
-          python -m pip install "mcdreforged==2.16.3"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $crate = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          $manifest = Get-Content mcdr/mcdreforged.plugin.json -Raw | ConvertFrom-Json
-          if ($manifest.version -ne $crate) { throw "MCDR version $($manifest.version) does not match crate version $crate" }
-          python -m mcdreforged pack -i mcdr -o dist --ignore-patterns "**/__pycache__/**" "*.pyc"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $package = "dist/AnvilVault-v$crate.mcdr"
-          if (-not (Test-Path $package)) { throw "Plugin package missing: $package" }
-          python tests/test_mcdr.py -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/mcdr_smoke.py target/release/anvil-vault.exe $package
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "MCDR_PACKAGE=$package" >> $env:GITHUB_ENV
+        run: ./tools/ci_pack_mcdr.ps1
       - name: Stage release assets
         shell: pwsh
         run: |
@@ -117,7 +83,8 @@ jobs:
           "$exe" --help
           mkdir -p dist-assets
           cp "$exe" dist-assets/anvil-vault-linux-x64-musl
-      - uses: actions/upload-artifact@v7
+      - if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: actions/upload-artifact@v7
         with:
           name: release-Linux-musl
           path: dist-assets/anvil-vault-linux-x64-musl
@@ -126,7 +93,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [native, musl]
+    needs: [build, musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -139,7 +106,7 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
-      - name: Publish after all checks pass
+      - name: Publish release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,7 +126,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             tag="v${version}-pre.${GITHUB_RUN_NUMBER}"
             title="Anvil Vault ${version} pre-release ${GITHUB_RUN_NUMBER}"
-            create_args=(--target "$GITHUB_SHA" --prerelease --title "$title" --notes "Automated pre-release from the main branch after all platform checks passed.")
+            create_args=(--target "$GITHUB_SHA" --prerelease --title "$title" --notes "Automated pre-release from the main branch at $GITHUB_SHA. Tests run separately.")
           else
             tag="$GITHUB_REF_NAME"
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]
