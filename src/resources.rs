@@ -137,13 +137,14 @@ mod tests {
         let path = std::path::Path::new("region/r.0.0.MCA");
         let eligible =
             |cfg: Options, size, file_size| region_eligible(path, file_size, cfg.fit(size));
-        let cfg = Options::parse("mca_min_world_mib=32")?;
+        let cfg = Options::default();
         let threshold = 32 << 20;
         assert!(!eligible(cfg, threshold - 1, 8192));
         assert!(eligible(cfg, threshold, 8192));
         assert!(!eligible(cfg, threshold, 8191));
-        assert!(!eligible(Options::default(), (272 << 20) - 1, 8192));
-        assert!(eligible(Options::default(), 272 << 20, 8192));
+        let custom = Options::parse("mca_min_world_mib=272")?;
+        assert!(!eligible(custom, (272 << 20) - 1, 8192));
+        assert!(eligible(custom, 272 << 20, 8192));
         let low = Options::parse("mca_min_world_mib=0")?;
         assert!(!eligible(low, (6 << 20) - 1, 8192));
         assert!(eligible(low, 6 << 20, 8192));

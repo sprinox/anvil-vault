@@ -21,7 +21,7 @@ compression=zstd
 # lzma2_region_preset=5
 preprocess=exact-zlib
 # Minimum logical snapshot size for whole MCA encoding (MiB)
-# mca_min_world_mib=272
+# mca_min_world_mib=32
 workers=auto
 # Stopped-world rollback: staged (default) or in-place
 rollback_mode=staged

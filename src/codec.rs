@@ -53,7 +53,7 @@ impl Default for Options {
             lzma2_preset: 5,
             lzma2_region_preset: 5,
             mca: true,
-            mca_min_world_mib: 272,
+            mca_min_world_mib: 32,
             workers: 4,
             region_workers: 0,
             recipe_workers: 1,
