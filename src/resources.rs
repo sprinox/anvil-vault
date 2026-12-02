@@ -132,6 +132,29 @@ mod tests {
     }
 
     #[test]
+    fn whole_region_threshold_uses_snapshot_bytes_and_respects_codec_policy() -> Result<()> {
+        use crate::backup::region_eligible;
+        let path = std::path::Path::new("region/r.0.0.MCA");
+        let eligible =
+            |cfg: Options, size, file_size| region_eligible(path, file_size, cfg.fit(size));
+        let cfg = Options::parse("mca_min_world_mib=32")?;
+        let threshold = 32 << 20;
+        assert!(!eligible(cfg, threshold - 1, 8192));
+        assert!(eligible(cfg, threshold, 8192));
+        assert!(!eligible(cfg, threshold, 8191));
+        assert!(!eligible(Options::default(), (272 << 20) - 1, 8192));
+        assert!(eligible(Options::default(), 272 << 20, 8192));
+        let low = Options::parse("mca_min_world_mib=0")?;
+        assert!(!eligible(low, (6 << 20) - 1, 8192));
+        assert!(eligible(low, 6 << 20, 8192));
+        for config in ["compression=store", "preprocess=off"] {
+            assert!(!eligible(Options::parse(config)?, 272 << 20, 8192));
+        }
+        assert!(Options::parse("mca_min_world_mib=-1").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn changing_worker_budget_preserves_encoding_policy() -> Result<()> {
         let mut plan = WorkerBudget::new(Some(4096), None)?;
         plan.cores = 24;

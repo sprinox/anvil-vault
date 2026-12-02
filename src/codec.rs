@@ -27,6 +27,7 @@ pub struct Options {
     pub lzma2_preset: u32,
     pub lzma2_region_preset: u32,
     pub mca: bool,
+    pub mca_min_world_mib: u32,
     pub workers: usize,
     pub region_workers: usize,
     pub recipe_workers: usize,
@@ -52,6 +53,7 @@ impl Default for Options {
             lzma2_preset: 5,
             lzma2_region_preset: 5,
             mca: true,
+            mca_min_world_mib: 272,
             workers: 4,
             region_workers: 0,
             recipe_workers: 1,
@@ -86,6 +88,9 @@ impl Options {
                 ("lzma2_region_preset", n) => cfg.lzma2_region_preset = level(k, n, 0, 9)? as u32,
                 ("preprocess", "exact-zlib") => cfg.mca = true,
                 ("preprocess", "off") => cfg.mca = false,
+                ("mca_min_world_mib", n) => {
+                    cfg.mca_min_world_mib = n.parse().context("invalid mca_min_world_mib")?;
+                }
                 ("workers", "auto") => {
                     cfg.workers = std::thread::available_parallelism().map_or(1, usize::from)
                 }
@@ -143,9 +148,12 @@ impl Options {
         self.workers = self
             .workers
             .min((budget.saturating_sub(12 << 20) / (32 << 20)).max(1) as usize);
-        self.region_workers = self
-            .workers
-            .min((budget.saturating_sub(32 << 20) / (512 << 20)) as usize);
+        // fit 只决定整区是否可用。实际并发由 WorkerBudget 扣除缓存后计算。
+        self.region_workers = usize::from(
+            self.mca
+                && self.mode != CompressionMode::Store
+                && bytes >= (u64::from(self.mca_min_world_mib) << 20),
+        );
         self
     }
 }
