@@ -51,7 +51,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `allow_imported_rollback` | false | PB 导入记录默认不允许通过聊天回滚。先把目标导出到临时目录，确认顶层和当前世界完全一致，再设为 true。不会自动剥掉一层 `world/` |
-| `save_off_regex` / `save_on_regex` | `Automatic saving is now disabled` / `enabled`，允许 `System chat: ` 前缀 | 修改语言、服务端或代理后，用该服真实输出配置完整正则列表 |
+| `save_off_regex` / `save_on_regex` | `Automatic saving is now disabled` / `enabled`，以及 `Saving is already turned off` / `on`，允许 `System chat: ` 前缀 | 修改语言、服务端或代理后，用该服真实输出配置完整正则列表 |
 | `saved_regex` | `Saved the game`、`Saved the world`、`System chat: Saved the game` | 每个表达式都对 handler 解析后的完整消息执行 `fullmatch` |
 | `save_timeout_seconds` / `stop_timeout_seconds` | 600 / 180 | 每个保存确认步骤和正常停服的最长等待秒数 |
 | `confirm_seconds` / `countdown_seconds` | 60 / 10 | 确认有效期和回滚停服前倒计时 |

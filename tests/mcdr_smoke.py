@@ -24,7 +24,7 @@ log('Starting minecraft server version 1.20.4')
 log('Done (0.200s)! For help, type "help"')
 for line in sys.stdin:
     cmd = line.strip().removeprefix('execute at @p run ')
-    if cmd == 'save-off': log('Automatic saving is now disabled')
+    if cmd == 'save-off': log('Saving is already turned off')
     elif cmd == 'save-all flush':
         log('<Alex> Saved the game')
         log('await-flush')

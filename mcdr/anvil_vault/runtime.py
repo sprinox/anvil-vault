@@ -15,9 +15,9 @@ from .peer import Peer, TransportError, positive
 DEFAULTS = {
     'allow_imported_rollback': False, 'prefix': '!!av', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
     'verify_on_backup': False,
-    'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled'],
+    'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled', '(?:System chat: )?Saving is already turned off'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
-    'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled'],
+    'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled', '(?:System chat: )?Saving is already turned on'],
     'save_timeout_seconds': 600, 'stop_timeout_seconds': 180,
     'confirm_seconds': 60, 'countdown_seconds': 10, 'interval_minutes': 0, 'require_player_activity': False,
 }
@@ -65,6 +65,10 @@ class Runtime:
             values = config[name + '_regex']
             if not isinstance(values, list) or not values:
                 raise ValueError('请配置保存回执正则 ' + name)
+            # MCDR 会保留磁盘上的旧默认列表；仅补齐原默认值，服主定制的匹配规则按原样使用。
+            defaults = DEFAULTS[name + '_regex']
+            if name in ('save_off', 'save_on') and values == defaults[:1]:
+                values = defaults
             self.patterns[name] = [re.compile(s) for s in values]
         for name in ('confirm_seconds', 'stop_timeout_seconds', 'save_timeout_seconds', 'countdown_seconds', 'interval_minutes'):
             minimum = 0 if name in ('countdown_seconds', 'interval_minutes') else 1
@@ -181,6 +185,9 @@ class Runtime:
     def status(self, source):
         with self.cv:
             name = self.writer or '空闲'
+            if self.listening:
+                command = {'save_off': 'save-off', 'saved': 'save-all flush', 'save_on': 'save-on'}[self.listening]
+                name += f'（等待 {command} 回执）'
         source.reply(f'前端：{name}')
         if self.journal.path.exists():
             data = json.loads(self.journal.path.read_text(encoding='utf8'))

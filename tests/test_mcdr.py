@@ -105,6 +105,25 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Snapshot.parse("1\t100\tlegacy\t")
 
+    def test_already_off_and_on_with_previous_default_config(self):
+        cfg = dict(self.cfg, save_off_regex=['(?:System chat: )?Automatic saving is now disabled'],
+                   save_on_regex=['(?:System chat: )?Automatic saving is now enabled'])
+        rt = Runtime(self.game, cfg)
+        rt.peer = self.rt.peer
+        rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        def ack(cmd):
+            text = {'save-off': 'Saving is already turned off', 'save-all flush': 'Saved the game',
+                    'save-on': 'System chat: Saving is already turned on'}[cmd]
+            if cmd == 'save-all flush':
+                rt.peer.message.assert_not_called()
+            rt.info(SimpleNamespace(is_from_server=True, is_user=False, content=text))
+        self.game.execute.side_effect = ack
+        _, text = rt.world(self.src)
+        self.assertIn('#7', text)
+        self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
+                         ['save-off', 'save-all flush', 'save-on'])
+        self.assertFalse(rt.journal.path.exists())
+
     def test_save_timeout_and_reload(self):
         def chat(cmd):
             if cmd == 'save-off':
