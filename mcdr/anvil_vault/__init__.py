@@ -106,6 +106,11 @@ def on_player_left(server, player):
         runtime.player(player, False)
 
 
+def on_mcdr_stop(server):
+    if runtime is not None:
+        runtime.shutdown()
+
+
 def on_unload(server):
     if runtime is not None:
         runtime.close()

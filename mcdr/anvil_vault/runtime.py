@@ -94,6 +94,20 @@ class Runtime:
             self.closed.set()
             self.cv.notify_all()
 
+    def shutdown(self):
+        self.close()
+        request = 'mcdr-stop-' + uuid.uuid4().hex
+        try:
+            # 退出回调同步等入队回执，排空队列由后端自行完成。
+            state, result = self.peer.message(request, 'stop', 'world-admin-submit',
+                                              self.peer.instance, request, 'stop')
+            if state != 'queued' or result:
+                raise ValueError(f'意外的 stop 回执 {state!r} {result!r}')
+        except (TransportError, ValueError, KeyError) as exc:
+            self.server.logger.warning(f'未能确认后端接收 stop（{request}）：{exc}')
+        else:
+            self.server.logger.info(f'后端已接收 stop（{request}），将排空队列后退出')
+
     def check_open(self):
         if self.closed.is_set():
             raise RuntimeError('插件正在卸载')

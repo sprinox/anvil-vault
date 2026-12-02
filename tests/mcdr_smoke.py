@@ -94,6 +94,14 @@ def run(root, exe, package, *, allow_rollback):
             def terminal():
                 assert ctl('world-info').endswith('\t-')
                 assert not (plugin / 'pending.json').exists()
+            def exit_mcdr():
+                ctl('submit', 'verify-before-exit', 'verify')
+                send('stop')
+                assert proc.wait(timeout=20) == 0
+                assert daemon.wait(timeout=10) == 0
+                assert '\toffline\t' in ctl('health')
+                assert '\tdone\t' in ctl('status', 'verify-before-exit')
+
             try:
                 expect('Done (0.200s)')
                 if not allow_rollback:
@@ -112,8 +120,7 @@ def run(root, exe, package, *, allow_rollback):
                     send('!!av back 1')
                     expect('--no-rollback')
                     terminal()
-                    send('stop')
-                    assert proc.wait(timeout=20) == 0
+                    exit_mcdr()
                     return
                 send('!!av list')
                 expect('共 1 份备份')
@@ -148,8 +155,7 @@ def run(root, exe, package, *, allow_rollback):
                 send('!!av confirm')
                 expect('delete 2 完成')
                 terminal()
-                send('stop')
-                assert proc.wait(timeout=20) == 0
+                exit_mcdr()
             finally:
                 if proc.poll() is None:
                     try:

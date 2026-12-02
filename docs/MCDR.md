@@ -9,6 +9,8 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 3. 把同一发布中的 `AnvilVault-v<版本>.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
 4. 执行 `!!av status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
 
+MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端接收后停止接收新任务，按队列顺序完成已有任务并退出。只重启游戏或热重载插件时，后端继续运行。下次启动 MCDR 时，需要按第 2 步启动后端。
+
 最小配置示意，替换为 `world-info` 给出的实际实例号。
 
 ```json

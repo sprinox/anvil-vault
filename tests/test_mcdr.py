@@ -5,9 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcdr'))
+import anvil_vault
 from anvil_vault.peer import Peer, Snapshot, TransportError
 from anvil_vault.runtime import DEFAULTS, Runtime
 
@@ -78,6 +79,27 @@ class LifecycleTests(unittest.TestCase):
         self.game.get_server_pid.return_value = None
         self.rt.lifecycle(code)
         return True
+
+    def test_game_stop_and_plugin_unload_keep_daemon_available(self):
+        with patch.object(anvil_vault, 'runtime', self.rt):
+            anvil_vault.on_server_stop(self.game, 0)
+            self.assertFalse(self.rt.closed.is_set())
+            anvil_vault.on_unload(self.game)
+        self.assertTrue(self.rt.closed.is_set())
+        self.rt.peer.message.assert_not_called()
+
+    def test_mcdr_stop_transport_failure_logs_request_and_preserves_pending(self):
+        self.rt.peer.message.side_effect = TransportError('offline')
+        self.rt.journal.save({'id': 'pending-world-job'}, 'prepare')
+        with patch.object(anvil_vault, 'runtime', self.rt):
+            anvil_vault.on_mcdr_stop(self.game)
+            anvil_vault.on_unload(self.game)
+        self.rt.peer.message.assert_called_once()
+        request, op, verb, instance, job, arg = self.rt.peer.message.call_args.args
+        self.assertEqual((op, verb, instance, job, arg),
+                         ('stop', 'world-admin-submit', self.cfg['instance'], request, 'stop'))
+        self.assertIn(request, self.game.logger.warning.call_args.args[0])
+        self.assertTrue(self.rt.journal.path.exists())
 
     def test_rejects_retired_snapshot_kind(self):
         with self.assertRaises(ValueError):
