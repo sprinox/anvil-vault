@@ -113,9 +113,25 @@ fn inflate(payload: &[u8]) -> Option<Vec<u8>> {
     (out.len() as u64 <= LIMIT && decoder.total_in() == payload.len() as u64).then_some(out)
 }
 fn deflate(data: &[u8], level: u8) -> Result<Vec<u8>> {
-    let mut e = ZlibEncoder::new(Vec::new(), Compression::new(level.into()));
-    e.write_all(data)?;
-    Ok(e.finish()?)
+    // 每个线程保留最近使用等级的 zlib 工作区。reset 结束当前流，清空字典并返回本区块的输出。
+    type Encoder = ZlibEncoder<Vec<u8>>;
+    thread_local! { static ENCODER: std::cell::RefCell<Option<(u8, Encoder)>> = const { std::cell::RefCell::new(None) }; }
+    ENCODER.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|(previous, _)| *previous != level) {
+            *slot = Some((
+                level,
+                Encoder::new(Vec::new(), Compression::new(level.into())),
+            ));
+        }
+        let (_, encoder) = slot.as_mut().unwrap();
+        let result = encoder
+            .write_all(data)
+            .and_then(|()| encoder.reset(Vec::new()));
+        if result.is_err() {
+            *slot = None;
+        }
+        Ok(result?)
+    })
 }
 fn exact_recipe(payload: &[u8]) -> Option<(u8, Vec<u8>)> {
     let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
@@ -424,5 +440,32 @@ fn parallel_recipes_preserve_wire_order_and_stop_on_error() -> Result<()> {
     let parsed = AnvilInput::new(&new).unwrap();
     let err = visit_records(&parsed, None, 8, |_, _| None, |_| anyhow::bail!("stop")).unwrap_err();
     assert_eq!(err.to_string(), "stop");
+    Ok(())
+}
+
+#[test]
+fn reused_zlib_streams_match_independent_encoders() -> Result<()> {
+    let mut seed = 317u32;
+    let noise: Vec<u8> = (0..131073)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    for level in (0..=9).chain([6, 1, 6]) {
+        for data in [
+            &noise[..],
+            &noise[..0],
+            &noise[..16384],
+            &noise[..32769],
+            &[0; 65536],
+        ] {
+            let mut reference = ZlibEncoder::new(Vec::new(), Compression::new(level.into()));
+            reference.write_all(data)?;
+            assert_eq!(deflate(data, level)?, reference.finish()?);
+        }
+    }
     Ok(())
 }
