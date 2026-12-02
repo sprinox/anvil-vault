@@ -314,6 +314,9 @@ impl DecodeJob {
         crate::metrics::add(&crate::metrics::PARENT_REJECT_BYTES, total as u64);
         Ok(None)
     }
+    pub fn raw_len(&self) -> usize {
+        self.layers[0].size
+    }
     pub fn is_region(&self) -> bool {
         self.layers[0].frame.is_region()
     }

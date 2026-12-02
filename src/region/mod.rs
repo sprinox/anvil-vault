@@ -338,7 +338,15 @@ fn restore_slots(
         let prior = old.as_ref().and_then(|o| o.payload(slot));
         let record = next()?;
         let payload = match record {
-            Record::Same => prior.context("missing prior slot")?.1.to_vec(),
+            Record::Same => {
+                let previous = prior.context("missing prior slot")?.1;
+                ensure!(
+                    previous.len() == r.len(),
+                    "prior slot {slot} length mismatch"
+                );
+                data[r].copy_from_slice(previous);
+                continue;
+            }
             Record::Stored(v) => v,
 
             Record::Fields(..) => anyhow::bail!("field reference outside AMCP4"),

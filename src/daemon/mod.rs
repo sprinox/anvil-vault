@@ -312,7 +312,7 @@ impl Service {
                 let target = queue::number(n)?;
                 store::snapshot(&db, target)?;
                 let guard_key = format!("{request}:protection");
-                let protection = if let Some(existing) = read_receipt(&db, &guard_key)? {
+                let (protection, source) = if let Some(existing) = read_receipt(&db, &guard_key)? {
                     let guard = queue::number(&existing)?;
                     let root = store::snapshot(&db, guard)
                         .context("protection snapshot no longer exists")?;
@@ -322,12 +322,12 @@ impl Service {
                         0,
                         crate::resources::WorkerBudget::restore_workers(&self.repo),
                     )?;
-                    guard
+                    (guard, None)
                 } else {
                     let mut cfg =
                         Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
                     cfg.strict = true;
-                    backup::tracked(
+                    let guard = backup::tracked(
                         &mut db,
                         &self.repo,
                         &self.world,
@@ -341,7 +341,8 @@ impl Service {
                             format!("Protection before rollback request {id} to snapshot {target}"),
                         )?,
                     )
-                    .context("cannot commit strict protection snapshot; world untouched")?
+                    .context("cannot commit strict protection snapshot; world untouched")?;
+                    (guard, backup::OfflineSource::new(&self.world).ok())
                 };
                 let receipt = format!("target={target} protection={protection}");
                 // Visible even if the process dies between renames. Running is not a restart grant.
@@ -352,7 +353,15 @@ impl Service {
                 let old = self.output("old", id);
                 self.tracker = Tracker::default();
                 let result = (|| -> Result<()> {
-                    restore::restore(&mut db, &self.repo, target, &stage, true)?;
+                    restore::restore_with_source(
+                        &mut db,
+                        &self.repo,
+                        target,
+                        &stage,
+                        true,
+                        source.as_ref(),
+                    )?;
+                    drop(source);
                     backup::absent(&old)?;
                     ensure!(
                         self.world.canonicalize()? == self.world && stage.canonicalize()? == stage,

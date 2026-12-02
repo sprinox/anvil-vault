@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Source {
+pub(crate) struct Source {
     root: Dir,
     path: PathBuf,
 }
@@ -57,6 +57,21 @@ impl Source {
             dir_token(&dir)?;
         }
         Ok(dir)
+    }
+    /// 以目录句柄逐级打开普通文件。源不可读或内容不同，交给仓库重建。
+    pub(crate) fn matching_region(&self, rel: &Path, size: usize, key: &Key) -> Option<Vec<u8>> {
+        if size > crate::region::MAX_REGION {
+            return None;
+        }
+        let dir = self.directory(rel.parent()?).ok()?;
+        let mut file = open_file(&dir, rel.file_name()?).ok()?;
+        if version::handle(&file).ok()?.size != size as u64 {
+            return None;
+        }
+        let mut raw = vec![0; size];
+        file.read_exact(&mut raw).ok()?;
+        (file.read(&mut [0]).ok()? == 0 && crate::store::digest(tree::DATA, &raw) == *key)
+            .then_some(raw)
     }
     pub fn scan(&self, db: &Connection) -> Result<u64> {
         const INSERT: &str =

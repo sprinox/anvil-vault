@@ -123,7 +123,11 @@ fn main() -> Result<()> {
     let cmd = args[0].to_str().context("invalid command")?;
     let (repo, args) = split_repo(cmd, &args[1..])?;
     if matches!(cmd, "start" | "serve" | "ctl") {
-        return daemon::command(cmd, repo, args);
+        let result = daemon::command(cmd, repo, args);
+        if cmd == "serve" && metrics::enabled() {
+            metrics::report();
+        }
+        return result;
     }
     if cmd == "init" && args.is_empty() {
         return store::init(repo);

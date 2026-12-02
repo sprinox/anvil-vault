@@ -85,10 +85,17 @@ impl DirectoryPage {
         })
     }
 }
-fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8], workers: usize) -> Result<()> {
+fn directory(
+    db: &Connection,
+    root: &Path,
+    kind: u8,
+    page: &[u8],
+    workers: usize,
+    source: Option<&crate::backup::OfflineSource>,
+) -> Result<()> {
     // 每层只保留一个有界清单页。不要在系统栈上嵌套数据库解码、文件 I/O 和目录回调。
     let mut stack = vec![DirectoryPage::new(kind, page, 0, 0)?];
-    let mut path = path.to_owned();
+    let mut path = root.to_owned();
     let mut ordinary_written = 0;
     let mut pending_regions = 0;
     store::region_queue::run(
@@ -106,7 +113,28 @@ fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8], workers: usize
                 if let Some(name) = &name
                     && job.is_region()
                 {
-                    pending_regions = submit(path.join(name), job)?;
+                    let dest = path.join(name);
+                    // 新保护快照发布的 hints 只筛选候选；实读字节必须匹配目标清单的对象键。
+                    if let Some(source) = source {
+                        let rel = dest.strip_prefix(root)?;
+                        let matches: bool = db
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM hints WHERE path=? AND root=?)",
+                            )?
+                            .query_row(rusqlite::params![rel.to_str(), key], |r| r.get(0))?;
+                        if matches
+                            && let Some(raw) = source.matching_region(rel, job.raw_len(), &key)
+                        {
+                            write_region(&dest, &raw)?;
+                            crate::metrics::add(&crate::metrics::ROLLBACK_REUSED_REGIONS, 1);
+                            crate::metrics::add(
+                                &crate::metrics::ROLLBACK_REUSED_BYTES,
+                                raw.len() as u64,
+                            );
+                            continue;
+                        }
+                    }
+                    pending_regions = submit(dest, job)?;
                     continue;
                 }
                 let (child, bytes, _) = job.decode()?;
@@ -147,13 +175,14 @@ fn directory(db: &Connection, path: &Path, kind: u8, page: &[u8], workers: usize
             }
             Ok(())
         },
-        |dest: PathBuf, bytes| {
-            let mut file = File::create_new(&dest).with_context(|| dest.display().to_string())?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            Ok(())
-        },
+        |dest: PathBuf, bytes| write_region(&dest, &bytes),
     )
+}
+fn write_region(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = File::create_new(dest).with_context(|| dest.display().to_string())?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
 }
 pub fn run(db: &mut Connection, repo: &Path, id: i64, out: &Path) -> Result<()> {
     restore(db, repo, id, out, false)
@@ -207,6 +236,17 @@ fn sync_tree(path: &Path) -> Result<()> {
 }
 
 pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: bool) -> Result<()> {
+    restore_with_source(db, repo, id, out, durable, None)
+}
+
+pub(crate) fn restore_with_source(
+    db: &mut Connection,
+    repo: &Path,
+    id: i64,
+    out: &Path,
+    durable: bool,
+    source: Option<&crate::backup::OfflineSource>,
+) -> Result<()> {
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -227,15 +267,19 @@ pub fn restore(db: &mut Connection, repo: &Path, id: i64, out: &Path, durable: b
     let tmp = tempfile::Builder::new()
         .prefix(".anvil-restore-")
         .tempdir_in(&parent)?;
+    let restore_timer = crate::metrics::time(&crate::metrics::RESTORE_TREE_US);
     directory(
         &tx,
         tmp.path(),
         kind,
         &page,
         crate::resources::WorkerBudget::restore_workers(repo),
+        source,
     )?;
+    drop(restore_timer);
     tx.commit()?;
     if durable {
+        let _timer = crate::metrics::time(&crate::metrics::RESTORE_SYNC_US);
         sync_tree(tmp.path())?;
     }
     absent(&out)?;
@@ -291,5 +335,57 @@ fn publishing_never_replaces_an_existing_destination() -> Result<()> {
     assert!(rename_new(&a, &b).is_err());
     assert_eq!(fs::read(a)?, b"new");
     assert_eq!(fs::read(b)?, b"old");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_reuses_verified_bytes_and_recovers_from_a_stale_hint() -> Result<()> {
+    use crate::{
+        backup::OfflineSource,
+        codec::{Frame, Options},
+    };
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    let tx = db.transaction()?;
+    let name = "r.0.0.mca";
+    let bytes = vec![0; 12288];
+    let key = store::digest(DATA, &bytes);
+    let cfg = Options::default();
+    let frame = Frame::region(&bytes, cfg, None)?;
+    assert!(frame.is_region());
+    store::insert(&tx, key, DATA, bytes.len(), frame)?;
+    let mut page = tree::Builder::new(DIR, cfg);
+    page.push(&tx, Some(name), key)?;
+    let root = page.finish(&tx)?;
+    let id = store::publish(&tx, root)?;
+    tx.execute(
+        "INSERT INTO hints VALUES(?,?)",
+        rusqlite::params![name, key],
+    )?;
+    crate::volume::commit(tx)?;
+    let world = tmp.path().join("world");
+    fs::create_dir(&world)?;
+    let src = OfflineSource::new(&world)?;
+    for (i, contents) in [Some(bytes.clone()), Some(vec![1; bytes.len()]), None]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(contents) = contents {
+            fs::write(world.join(name), contents)?;
+        } else {
+            fs::remove_file(world.join(name))?;
+        }
+        assert_eq!(
+            src.matching_region(Path::new(name), bytes.len(), &key)
+                .is_some(),
+            i == 0
+        );
+        let out = tmp.path().join(format!("out{i}"));
+        restore_with_source(&mut db, &repo, id, &out, false, Some(&src))?;
+        assert_eq!(fs::read(out.join(name))?, bytes);
+    }
     Ok(())
 }

@@ -1,6 +1,7 @@
 mod live;
 mod offline;
 pub(crate) use live::LiveIo;
+pub(crate) use offline::Source as OfflineSource;
 mod version;
 use crate::{
     codec::{BLOCK, Frame, Options},
