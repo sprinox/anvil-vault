@@ -19,6 +19,7 @@ pub enum CompressionMode {
 }
 #[derive(Clone, Copy)]
 pub struct Options {
+    pub rollback_in_place: bool,
     pub unix_tracking: UnixTracking,
     pub mode: CompressionMode,
     pub zstd_level: i32,
@@ -43,6 +44,7 @@ pub enum UnixTracking {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            rollback_in_place: false,
             unix_tracking: UnixTracking::Full,
             mode: CompressionMode::Zstd,
             zstd_level: 16,
@@ -70,6 +72,8 @@ impl Options {
             let (k, v) = line.split_once('=').context("expected key=value")?;
             let k = k.trim();
             match (k, v.trim()) {
+                ("rollback_mode", "staged") => cfg.rollback_in_place = false,
+                ("rollback_mode", "in-place") => cfg.rollback_in_place = true,
                 ("unix_tracking", "full") => cfg.unix_tracking = UnixTracking::Full,
                 ("unix_tracking", "mtime") => cfg.unix_tracking = UnixTracking::Mtime,
                 ("unix_tracking", "watch") => cfg.unix_tracking = UnixTracking::Watch,

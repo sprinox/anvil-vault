@@ -21,6 +21,8 @@ compression=zstd
 # lzma2_region_preset=5
 preprocess=exact-zlib
 workers=auto
+# Stopped-world rollback: staged (default) or in-place
+rollback_mode=staged
 # Optional backup budgets in MiB
 # memory_mib=4096
 # mca_cache_mib=512

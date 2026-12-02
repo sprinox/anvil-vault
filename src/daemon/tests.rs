@@ -28,6 +28,7 @@ fn recover_at_publication_boundaries() -> Result<()> {
         ("backup", "before-job-result"),
         ("rollback 1", "after-protection"),
         ("rollback 1", "between-renames"),
+        ("rollback 1", "during-inplace"),
         ("rollback 1", "before-job-result"),
     ] {
         let tmp = tempfile::tempdir()?;
@@ -38,6 +39,9 @@ fn recover_at_publication_boundaries() -> Result<()> {
         store::init(&repo)?;
         backup::run(&mut store::open(&repo)?, &repo, &world, Options::default())?;
         fs::write(world.join("level.dat"), b"newer")?;
+        if point == "during-inplace" {
+            fs::write(repo.join("vault.conf"), "rollback_mode=in-place")?;
+        }
         let q = queue::open(&repo, true)?;
         let inst = setting(&q, "instance")?;
         q.execute(
@@ -101,7 +105,12 @@ fn recover_at_publication_boundaries() -> Result<()> {
                 assert_eq!(peer::fence(&q)?.as_deref(), Some("job"));
                 assert!(command("serve", &repo, &[world.clone().into_os_string()]).is_err());
                 let old = world.with_file_name(format!(".anvil-old-{inst}-job"));
-                assert_eq!(fs::read(old.join("level.dat"))?, b"newer");
+                if point == "during-inplace" {
+                    assert!(!old.exists());
+                    assert_eq!(fs::read(world.join("level.dat"))?, b"saved");
+                } else {
+                    assert_eq!(fs::read(old.join("level.dat"))?, b"newer");
+                }
                 if point == "between-renames" {
                     assert!(!world.exists());
                     assert!(resolve_locked(&repo, "job").is_err());

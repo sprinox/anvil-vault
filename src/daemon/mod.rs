@@ -312,7 +312,8 @@ impl Service {
                 let target = queue::number(n)?;
                 store::snapshot(&db, target)?;
                 let guard_key = format!("{request}:protection");
-                let (protection, source) = if let Some(existing) = read_receipt(&db, &guard_key)? {
+                let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
+                let (protection, fresh) = if let Some(existing) = read_receipt(&db, &guard_key)? {
                     let guard = queue::number(&existing)?;
                     let root = store::snapshot(&db, guard)
                         .context("protection snapshot no longer exists")?;
@@ -322,10 +323,8 @@ impl Service {
                         0,
                         crate::resources::WorkerBudget::restore_workers(&self.repo),
                     )?;
-                    (guard, None)
+                    (guard, false)
                 } else {
-                    let mut cfg =
-                        Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
                     cfg.strict = true;
                     let guard = backup::tracked(
                         &mut db,
@@ -342,7 +341,7 @@ impl Service {
                         )?,
                     )
                     .context("cannot commit strict protection snapshot; world untouched")?;
-                    (guard, backup::OfflineSource::new(&self.world).ok())
+                    (guard, true)
                 };
                 let receipt = format!("target={target} protection={protection}");
                 // Visible even if the process dies between renames. Running is not a restart grant.
@@ -353,6 +352,22 @@ impl Service {
                 let old = self.output("old", id);
                 self.tracker = Tracker::default();
                 let result = (|| -> Result<()> {
+                    if cfg.rollback_in_place {
+                        return restore::inplace::apply(
+                            &mut db,
+                            &self.world,
+                            protection,
+                            target,
+                            fresh,
+                            crate::resources::WorkerBudget::restore_workers(&self.repo),
+                            || peer::intent(q, id),
+                        );
+                    }
+                    let source = if fresh {
+                        backup::OfflineSource::new(&self.world).ok()
+                    } else {
+                        None
+                    };
                     restore::restore_with_source(
                         &mut db,
                         &self.repo,
@@ -574,7 +589,9 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     let _owner = singleton(&repo)?;
     let mut q = queue::open(&repo, true)?;
     if let Some(id) = peer::fence(&q)? {
-        bail!("interrupted rollback {id}; inspect retained worlds, then ctl resolve-rollback {id}");
+        bail!(
+            "interrupted rollback {id}; keep server stopped, recover the selected world, then ctl resolve-rollback {id}"
+        );
     }
     let world = Path::new(text[0]).canonicalize()?;
     ensure!(
@@ -648,6 +665,11 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn inplace_checkpoint() {
+    tests::checkpoint("during-inplace");
 }
 
 #[cfg(test)]

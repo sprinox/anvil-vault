@@ -1,3 +1,4 @@
+pub(crate) mod inplace;
 use crate::{
     backup::absent,
     store::{self, Key},

@@ -50,7 +50,7 @@ impl Source {
             path,
         })
     }
-    fn directory(&self, rel: &Path) -> Result<Dir> {
+    pub(crate) fn directory(&self, rel: &Path) -> Result<Dir> {
         let mut dir = self.root.try_clone()?;
         for name in rel.iter() {
             dir = dir.open_dir_nofollow(name)?;
