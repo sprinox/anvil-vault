@@ -1,0 +1,132 @@
+[
+  {
+    "snapshot": "3826",
+    "backup_s": 137.659,
+    "restore_s": 130.531,
+    "repo_bytes": 742449170,
+    "prime_bytes": 998092566,
+    "sha256_verified": true,
+    "backup_peak_ws": 623398912,
+    "restore_peak_ws": 168718336
+  },
+  {
+    "snapshot": "3827",
+    "backup_s": 8.768,
+    "restore_s": 137.174,
+    "repo_bytes": 743788562,
+    "prime_bytes": 1063474800,
+    "sha256_verified": true,
+    "backup_peak_ws": 521334784,
+    "restore_peak_ws": 169201664
+  },
+  {
+    "snapshot": "3828",
+    "backup_s": 8.943,
+    "restore_s": 132.794,
+    "repo_bytes": 744357906,
+    "prime_bytes": 1084861542,
+    "sha256_verified": true,
+    "backup_peak_ws": 487981056,
+    "restore_peak_ws": 169127936
+  },
+  {
+    "snapshot": "3829",
+    "backup_s": 13.203,
+    "restore_s": 139.116,
+    "repo_bytes": 746016786,
+    "prime_bytes": 1134192099,
+    "sha256_verified": true,
+    "backup_peak_ws": 529465344,
+    "restore_peak_ws": 169230336
+  },
+  {
+    "snapshot": "3830",
+    "backup_s": 13.041,
+    "restore_s": 147.768,
+    "repo_bytes": 746328082,
+    "prime_bytes": 1167597961,
+    "sha256_verified": true,
+    "backup_peak_ws": 511254528,
+    "restore_peak_ws": 168194048
+  },
+  {
+    "snapshot": "3831",
+    "backup_s": 36.362,
+    "restore_s": 154.129,
+    "repo_bytes": 765943826,
+    "prime_bytes": 1278289761,
+    "sha256_verified": true,
+    "backup_peak_ws": 402649088,
+    "restore_peak_ws": 168960000
+  },
+  {
+    "snapshot": "3832",
+    "backup_s": 20.146,
+    "restore_s": 167.101,
+    "repo_bytes": 814133266,
+    "prime_bytes": 1368497113,
+    "sha256_verified": true,
+    "backup_peak_ws": 388186112,
+    "restore_peak_ws": 168706048
+  },
+  {
+    "snapshot": "3833",
+    "backup_s": 22.439,
+    "restore_s": 169.472,
+    "repo_bytes": 814833682,
+    "prime_bytes": 1433223335,
+    "sha256_verified": true,
+    "backup_peak_ws": 439635968,
+    "restore_peak_ws": 169390080
+  },
+  {
+    "snapshot": "3834",
+    "backup_s": 29.886,
+    "restore_s": 179.369,
+    "repo_bytes": 829337618,
+    "prime_bytes": 1497627896,
+    "sha256_verified": true,
+    "backup_peak_ws": 334368768,
+    "restore_peak_ws": 169590784
+  },
+  {
+    "snapshot": "3835",
+    "backup_s": 24.65,
+    "restore_s": 178.768,
+    "repo_bytes": 830259218,
+    "prime_bytes": 1541242716,
+    "sha256_verified": true,
+    "backup_peak_ws": 480436224,
+    "restore_peak_ws": 169635840
+  },
+  {
+    "snapshot": "3836",
+    "backup_s": 10.634,
+    "restore_s": 179.231,
+    "repo_bytes": 830488594,
+    "prime_bytes": 1546887430,
+    "sha256_verified": true,
+    "backup_peak_ws": 138891264,
+    "restore_peak_ws": 168792064
+  },
+  {
+    "snapshot": "3837",
+    "backup_s": 14.273,
+    "restore_s": 178.046,
+    "repo_bytes": 830681106,
+    "prime_bytes": 1560778099,
+    "sha256_verified": true,
+    "backup_peak_ws": 373313536,
+    "restore_peak_ws": 169353216
+  },
+  {
+    "snapshot": "3838",
+    "backup_s": 15.564,
+    "restore_s": 180.127,
+    "repo_bytes": 830812178,
+    "prime_bytes": 1578498167,
+    "sha256_verified": true,
+    "backup_peak_ws": 494419968,
+    "restore_peak_ws": 168849408
+  }
+]
