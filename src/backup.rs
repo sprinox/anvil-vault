@@ -551,11 +551,36 @@ fn tracked_inner(
     }
     let fitted = cfg.fit(bytes);
     let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
-    let budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
+    let mut budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
+    if cfg.memory_mib.is_none()
+        && whole_regions_enabled(fitted)
+        && !tx.query_one("SELECT EXISTS(SELECT 1 FROM snapshots)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        // 候选只用于估算并发。实际编码仍逐个检查 MCA 布局，损坏或伪装的文件照常备份。
+        let candidates: usize = tx.query_one(
+            "SELECT count(*) FROM (SELECT 1 FROM scan WHERE dir=0 AND size BETWEEN 8192 AND ?1 AND lower(substr(name,-4))='.mca' LIMIT ?2)",
+            (crate::region::MAX_REGION, budget.cores), |r| r.get(0),
+        )?;
+        if candidates > 1
+            && let Some(free) = crate::resources::available_mib()
+        {
+            budget.tune_first_regions(fitted.encoder_slots_mib().1, candidates, free);
+        }
+    }
     if let Some(cache) = parents.as_deref_mut() {
         cache.resize(budget.cache_bytes);
     }
     let cfg = budget.encoding_options(fitted);
+    if crate::metrics::enabled() {
+        eprintln!(
+            "backup_memory_mib={} mca_cache_limit_mib={} region_workers={}",
+            budget.memory_mib.unwrap_or(0),
+            budget.cache_bytes >> 20,
+            cfg.region_workers
+        );
+    }
     let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
     let scratch_stats = LiveIo::default();
     let io = io.unwrap_or(&scratch_stats);

@@ -2,6 +2,32 @@
 use crate::codec::Options;
 use anyhow::{Context, Result, ensure};
 
+const FIXED_MIB: usize = 96;
+const AUTO_MAX_MIB: usize = 4096;
+// 只限制空库首备的额外预算。大世界的基础预算和显式配置仍可调度更多线程。
+const FIRST_BACKUP_SLOTS: usize = 6;
+
+/// 首版扫描完成后取一次物理内存余量，Linux 同时考虑当前进程所在的 cgroup。
+pub(crate) fn available_mib() -> Option<usize> {
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+    let bytes = system.available_memory();
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        let pid = sysinfo::get_current_pid().ok()?;
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            false,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        system
+            .process(pid)?
+            .cgroup_limits()
+            .map_or(bytes, |limit| bytes.min(limit.free_memory))
+    };
+    usize::try_from(bytes >> 20).ok()
+}
+
 #[derive(Clone, Copy)]
 pub struct WorkerBudget {
     pub cores: usize,
@@ -33,7 +59,7 @@ impl WorkerBudget {
     }
 
     pub fn for_backup(cfg: Options, bytes: u64, persistent_regions: bool) -> Self {
-        let default_mib = (bytes.saturating_mul(2).min(4 << 30) >> 20) as usize;
+        let default_mib = ((bytes.saturating_mul(2) >> 20).min(AUTO_MAX_MIB as u64)) as usize;
         let memory_mib = cfg.memory_mib.unwrap_or(default_mib);
         let cache_mib = if persistent_regions {
             cfg.mca_cache_mib
@@ -51,11 +77,33 @@ impl WorkerBudget {
         }
     }
 
+    /// 空库首备没有历史可复用。只为实际可并行的区域扩充编码预算，父缓存仍按原计划保留。
+    pub(crate) fn tune_first_regions(
+        &mut self,
+        slot_mib: usize,
+        candidates: usize,
+        available: usize,
+    ) {
+        let slots = candidates.min(self.cores).min(FIRST_BACKUP_SLOTS);
+        let cache = self.cache_bytes >> 20;
+        let target = FIXED_MIB + cache + slots * slot_mib;
+        // 给 JVM 和系统留至少 1 GiB，并保留当前可用量的至少四分之一。
+        let allowance = available.saturating_sub(1024.max(available / 4));
+        let budget = self
+            .memory_mib
+            .unwrap_or(0)
+            .max(target)
+            .min(AUTO_MAX_MIB)
+            .min(allowance);
+        self.memory_mib = Some(budget);
+        self.cache_bytes = cache.min(budget.saturating_sub(256)) << 20;
+    }
+
     fn workers(&self, per_worker_mib: usize) -> usize {
         self.memory_mib.map_or(self.cores, |mib| {
             let work = mib - (self.cache_bytes >> 20);
             self.cores
-                .min((work.saturating_sub(96) / per_worker_mib).max(1))
+                .min((work.saturating_sub(FIXED_MIB) / per_worker_mib).max(1))
         })
     }
 
@@ -113,6 +161,35 @@ mod tests {
         assert_eq!(WorkerBudget::for_backup(auto, 0, true).cache_bytes, 0);
         assert!(Options::parse("memory_mib=12").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn first_backup_keeps_cache_small_and_leaves_host_headroom() {
+        let base = WorkerBudget {
+            cores: 12,
+            memory_mib: Some(442),
+            cache_bytes: 110 << 20,
+        };
+        for (regions, free, expected, slots) in [
+            (100, 8192, 2126, 6),
+            (4, 8192, 1486, 4),
+            (12, 4096, 2126, 6),
+            (12, 2048, 1024, 2),
+            (12, 800, 0, 1),
+        ] {
+            let mut plan = base;
+            plan.tune_first_regions(320, regions, free);
+            assert_eq!(plan.memory_mib, Some(expected));
+            assert_eq!(plan.workers(320), slots);
+            assert_eq!(plan.cache_bytes >> 20, if expected == 0 { 0 } else { 110 });
+        }
+        let mut many_cores = WorkerBudget {
+            cores: 64,
+            memory_mib: Some(4096),
+            ..base
+        };
+        many_cores.tune_first_regions(384, 100, 65536);
+        assert_eq!(many_cores.memory_mib, Some(AUTO_MAX_MIB));
     }
 
     #[test]

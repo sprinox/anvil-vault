@@ -22,6 +22,7 @@ tempfile = "3"
 socket2 = "0.6"
 cap-std = "4"
 cap-fs-ext = "4"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [profile.release]
 lto = "thin"
