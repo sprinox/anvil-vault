@@ -128,7 +128,10 @@ def bench(src, out, limit, stat_reuse):
 
 if __name__=='__main__':
     if sys.argv[1:2]==['--pb-worker']: pb_worker(Path(sys.argv[2])); sys.exit()
-    ap=argparse.ArgumentParser(); ap.add_argument('source',nargs='?'); ap.add_argument('output',nargs='?'); ap.add_argument('--limit',type=int); ap.add_argument('--pb-stat-reuse',action='store_true'); args=ap.parse_args()
+    ap=argparse.ArgumentParser(); ap.add_argument('source',nargs='?'); ap.add_argument('output',nargs='?'); ap.add_argument('--limit',type=int)
+    ap.add_argument('--pb-stat-reuse', action=argparse.BooleanOptionalAction, default=True,
+                    help='reuse PB files with unchanged attributes (default: enabled)')
+    args=ap.parse_args()
     if args.limit is not None and args.limit<1: ap.error('--limit must be positive')
     src=Path((args.source or input('Offline pb_files folder: ')).strip().strip('"')).resolve(strict=True)
     if src.is_file() and src.name=='prime_backup.db': src=src.parent

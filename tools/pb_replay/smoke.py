@@ -15,23 +15,31 @@ def check(pkg, tmp):
     def pb_cmd(*args): sp.run([python,'-X','utf8',pb,'-d',src,'-c',config,*args],check=True,stdout=sp.DEVNULL)
     pb_cmd('init'); (world/'unchanged').write_bytes(b'stable'); f=world/'r.0.0.mca'
     f.write_bytes(os.urandom(512*1024)); (world/'gone').write_bytes(b'gone'); pb_cmd('make','-s',root)
+    pb_cmd('make','-s',root)  # Stable pair for the default PB attribute-reuse test.
     original_mtime=f.stat().st_mtime_ns
     with f.open('r+b') as fp: fp.seek(4096); fp.write(b'edit')
     os.utime(f,ns=(original_mtime,original_mtime)); (world/'gone').unlink(); (world/'gone').mkdir(); pb_cmd('make','-s',root)
     pb_cmd('make','-s',root)
     db=src/'prime_backup.db'; old=(db.stat().st_size,db.stat().st_mtime_ns,db.read_bytes())
-    out=tmp/'out'; sp.run([python,'-X','utf8',replay,src,out],check=True)
+    reuse_out = tmp/'reuse'
+    sp.run([pkg/'run.cmd', src, reuse_out, '--limit', '2'], check=True)
+    settings = json.loads((reuse_out/'pb.json').read_text('utf8'))
+    result = json.loads((reuse_out/'report.json').read_text('utf8'))
+    assert settings['backup']['reuse_stat_unchanged_file'] and result['pb_stat_reuse'] and result['last_snapshot_verified']
+    # For the equal-size/equal-mtime edit, use the full-content comparison mode.
+    out=tmp/'out'; sp.run([python,'-X','utf8',replay,src,out,'--no-pb-stat-reuse'],check=True)
+    assert json.loads((out/'report.json').read_text('utf8'))['pb_stat_reuse'] is False
     with (out/'snapshots.csv').open(encoding='utf-8-sig') as fp: rows=list(csv.DictReader(fp))
-    assert len(rows)==3 and int(rows[1]['written_bytes'])==4096 and int(rows[1]['removed'])==1, rows
-    assert int(rows[2]['written_bytes'])==int(rows[2]['decoded_bytes'])==0
-    assert int(rows[1]['unchanged'])>=1 and json.loads((out/'report.json').read_text(encoding='utf8'))['last_snapshot_verified']
+    assert len(rows)==4 and int(rows[2]['written_bytes'])==4096 and int(rows[2]['removed'])==1, rows
+    assert int(rows[3]['written_bytes'])==int(rows[3]['decoded_bytes'])==0
+    assert int(rows[2]['unchanged'])>=1 and json.loads((out/'report.json').read_text(encoding='utf8'))['last_snapshot_verified']
     assert old==(db.stat().st_size,db.stat().st_mtime_ns,db.read_bytes())
 
     restored = tmp/'restore-bench'
-    sp.run([python,'-B','-X','utf8',pkg/'restore_bench.py',out,restored,'--count','3','--seed','42'],check=True)
+    sp.run([python,'-B','-X','utf8',pkg/'restore_bench.py',out,restored,'--count','4','--seed','42'],check=True)
     report = json.loads((restored/'restore-report.json').read_text('utf8'))
     with (restored/'restores.csv').open(encoding='utf-8-sig') as fp: pairs = list(csv.DictReader(fp))
-    assert report['state']=='complete' and report['completed']==len(pairs)==3
+    assert report['state']=='complete' and report['completed']==len(pairs)==4
     assert set(report['selected_source_ids'])=={int(r['source_id']) for r in rows}
     assert all(r['verified']=='True' for r in pairs) and pairs[0]['first']==pairs[2]['first']!=pairs[1]['first']
     assert not list(restored.glob('pair-*'))
