@@ -88,7 +88,7 @@ def bench(src, out, limit, stat_reuse, baseline=None):
     report = dict(state='running', total=len(ids), completed=0, pb_stat_reuse=stat_reuse, source_hash=source.hash_method, pb_version='1.14.0', av_exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), python=sys.version, rows_file='snapshots.csv')
     report['pb_measurement'] = 'historical' if baseline else 'measured'
     if baseline:
-        report.update(pb_version=previous['pb_version'], pb_baseline_csv_sha256=csv_hash,
+        report.update(source_path=str(src), pb_version=previous['pb_version'], pb_baseline_csv_sha256=csv_hash,
                       pb_baseline_snapshots=previous['total'])
     def save():
         tmp = out/'report.tmp'; tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8'); tmp.replace(out/'report.json')
@@ -177,6 +177,7 @@ if __name__=='__main__':
     ap.add_argument('--pb-stat-reuse', action=argparse.BooleanOptionalAction, default=True,
                     help='reuse PB files with unchanged attributes (default: enabled)')
     ap.add_argument('--pb-baseline', type=Path, help='reuse historical PB measurements from a paired run')
+    ap.add_argument('--restore-sample', action='store_true', help='also benchmark up to 20 full restores after creation')
     args=ap.parse_args()
     if args.pb_baseline and not args.pb_stat_reuse: ap.error('baseline requires stat reuse')
     if args.limit is not None and args.limit<1: ap.error('--limit must be positive')
@@ -186,3 +187,6 @@ if __name__=='__main__':
     default=src.parent/(('av-only-' if args.pb_baseline else 'pb-av-')+datetime.now().strftime('%Y%m%d-%H%M%S'))
     out=Path(args.output or (input(f'New output folder [Enter: {default}]: ').strip().strip('"') if not args.source else '') or default).resolve()
     print(f'Output: {out}',flush=True); bench(src,out,args.limit,args.pb_stat_reuse,args.pb_baseline); print('Complete:',out/'snapshots.csv')
+    if args.restore_sample:
+        from restore_bench import default_output, run_bench
+        run_bench(out, default_output(out), None, None, src)

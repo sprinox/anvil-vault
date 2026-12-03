@@ -56,30 +56,44 @@ class Source:
     def check(self):
         if self.stamp() != self.initial: raise RuntimeError('Source database changed during replay')
 
+    def snapshot_manifest(self, db, bid):
+        backup = db.get_backup(bid); manifest = {}
+        folded = set(); files = db.get_backup_files(backup)
+        if len(files) != backup.file_count: raise ValueError(f'Incomplete manifest for #{bid}')
+        for f in files:
+            parts = components(f.path); name = '/'.join(parts)
+            if name.casefold() in folded: raise ValueError(f'Windows path collision: {name}')
+            folded.add(name.casefold())
+            if stat.S_ISDIR(f.mode): blob = None
+            elif stat.S_ISREG(f.mode):
+                blob = FileInfo.of(f).blob
+                if blob is None or not re.fullmatch(r'[0-9a-f]+', blob.hash) or len(blob.hash) != DbMetaCache.get_hash_method().value.hex_length:
+                    raise ValueError(f'Invalid blob for {name}')
+            else: raise ValueError(f'Symlink or special file not supported: {name}')
+            if name.lower() == 'session.lock': raise ValueError('AV live excludes root session.lock; refusing unequal inputs')
+            manifest[name] = Entry(blob, None if f.mtime is None else f.mtime_unix_ns)
+        for name in manifest:
+            parent = name.rpartition('/')[0]
+            if parent and (parent not in manifest or manifest[parent].blob is not None):
+                raise ValueError(f'Missing directory for {name}')
+        if sum(v.blob.raw_size for v in manifest.values() if v.blob) != backup.file_raw_size_sum:
+            raise ValueError(f'Wrong total source size for #{bid}')
+        return backup, manifest
+
+    def restore_reference(self, bid, timestamp):
+        self.check()
+        with Session(self.engine) as session:
+            backup, entries = self.snapshot_manifest(DbSession(session), bid)
+            if backup.timestamp != timestamp:
+                raise ValueError(f'Source timestamp mismatch for #{bid}')
+            return {path: (entry.blob.raw_size, entry.blob.hash) if entry.blob else None
+                    for path, entry in entries.items()}
+
     def apply(self, bid, root, old, digests):
         self.check()
         with Session(self.engine) as session:
-            db = DbSession(session); backup = db.get_backup(bid); manifest = {}
-            folded = set(); files = db.get_backup_files(backup)
-            if len(files) != backup.file_count: raise ValueError(f'Incomplete manifest for #{bid}')
-            for f in files:
-                parts = components(f.path); name = '/'.join(parts)
-                if name.casefold() in folded: raise ValueError(f'Windows path collision: {name}')
-                folded.add(name.casefold())
-                if stat.S_ISDIR(f.mode): blob = None
-                elif stat.S_ISREG(f.mode):
-                    blob = FileInfo.of(f).blob
-                    if blob is None or not re.fullmatch(r'[0-9a-f]+', blob.hash) or len(blob.hash) != DbMetaCache.get_hash_method().value.hex_length:
-                        raise ValueError(f'Invalid blob for {name}')
-                else: raise ValueError(f'Symlink or special file not supported: {name}')
-                if name.lower() == 'session.lock': raise ValueError('AV live excludes root session.lock; refusing unequal inputs')
-                manifest[name] = Entry(blob, None if f.mtime is None else f.mtime_unix_ns)
-            for name in manifest:
-                parent = name.rpartition('/')[0]
-                if parent and (parent not in manifest or manifest[parent].blob is not None):
-                    raise ValueError(f'Missing directory for {name}')
-            if sum(v.blob.raw_size for v in manifest.values() if v.blob) != backup.file_raw_size_sum:
-                raise ValueError(f'Wrong total source size for #{bid}')
+            db = DbSession(session)
+            backup, manifest = self.snapshot_manifest(db, bid)
             cnt = dict(added=0, changed=0, unchanged=0, removed=0, retimed=0, written_bytes=0, decoded_bytes=0)
             for name in sorted(old, key=lambda n: -n.count('/')):
                 if name not in manifest or bool(old[name].blob) != bool(manifest[name].blob):
