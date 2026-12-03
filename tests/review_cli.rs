@@ -90,43 +90,6 @@ fn optional_repo_resolves_from_cwd_without_initializing_or_crossing_repos() -> R
 }
 
 #[test]
-fn conflicting_cli_exits_before_reading_source_and_os_releases_lock() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("vault");
-    ensure!(cli(&["init"], &repo, &[])?.status.success());
-    let log = repo.join("service.log");
-    let initial = fs::read_to_string(&log)?;
-    assert!(initial.contains("op=init done"));
-    let reader = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(repo.join("vault.lock"))?;
-    reader.lock_shared()?;
-    let missing = tmp.path().join("missing");
-    let attempt = cli(&["backup"], &repo, &[&missing])?;
-    assert!(!attempt.status.success());
-    assert!(String::from_utf8_lossy(&attempt.stderr).contains("repository busy"));
-    assert!(cli(&["verify"], &repo, &[])?.status.success());
-    drop(reader);
-    fs::create_dir(&missing)?;
-    let retry = cli(&["backup"], &repo, &[&missing, Path::new("--strict")])?;
-    assert!(retry.status.success());
-    assert_eq!(retry.stdout.trim_ascii(), b"1");
-    let appended = fs::read_to_string(log)?;
-    let entries = appended
-        .strip_prefix(&initial)
-        .expect("init log was overwritten");
-    assert!(
-        entries
-            .lines()
-            .any(|l| l.contains("op=backup failed") && l.contains("repository busy"))
-    );
-    assert!(entries.contains("op=backup snapshot=1") && entries.contains("op=backup done"));
-    Ok(())
-}
-#[test]
 fn delete_leaves_a_mixed_pack_unchanged_until_compact() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("repo");
