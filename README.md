@@ -49,6 +49,10 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
 
 这组历史里，AV **少占 74.0% 的磁盘空间，创建总耗时少 51.1%**，逐版对照有 233 次快于 PB。与上一轮 AV 相比，大改动的 29 版省了 2 分 54 秒，后续备份的中位数从 3.83 秒升到 4.83 秒。[逐版分析](docs/benchmarks/incremental-burst-20261203.md#263-版完整回放) · [测试方法](tools/pb_replay/av-only.md)
 
+![AV 与 PB 保存 263 版后的累计磁盘占用](docs/benchmarks/repository-size-263.png)
+
+![AV 与 PB 的单版仓库增长、世界改动量和累计占用与创建耗时](docs/benchmarks/size-time-263.png)
+
 ### 随机还原 20 版（独立测试）
 
 这项测试使用此前创建的仓库（Prime Backup 开启分块、关闭文件属性复用），本轮没有重测。分别把相同的 20 个快照还原到空目录，逐版核对目录结构和文件内容，结果一致。下表不含校验时间；Prime Backup 有 16 版还原更快。
