@@ -7,19 +7,23 @@
 - 目标是已经 `init`、且没有任何快照的 Anvil Vault 仓库。导入期间停止 Anvil Vault daemon 和其他写入程序。发生并发写入时，导入器会在下一个版本拒绝继续。
 - Prime Backup 使用 v4 数据库 schema。SQLite 以只读模式打开；数据库、blob 和 pack 均不会被修改。直接导入程序校验 Prime 数据库哈希方法对应的每个 blob/chunk 内容哈希及逻辑大小，再在 Anvil 仓库事务内发布快照。
 - 导入前停止 Prime Backup/MCDR，并正常关闭其数据库。若 `prime_backup.db-wal` 或 `prime_backup.db-journal` 存在，工具会拒绝开始；不要在源端运行迁移、清理、整理或备份作业。
-- 使用 Python 脚本时需要 Python 3 和已构建的 Anvil Vault 程序；Windows 测试包提供独立导入器 exe，不需要目标机安装 Python。两种方式都不需要 Prime Backup 程序或其依赖。损坏/缺失的 blob 或 pack、不可表示的路径及不支持的文件类型会使当前版本失败，不会发布不完整快照。
+- 使用 Python 脚本时需要 Python 3 和已构建的 Anvil Vault 程序；Windows 发布包提供独立导入器 exe，不需要目标机安装 Python。两种方式都不需要 Prime Backup 程序或其依赖。损坏/缺失的 blob 或 pack、不可表示的路径及不支持的文件类型会使当前版本失败，不会发布不完整快照。
 
 ## 执行
 
-先在新目录初始化目标仓库，再运行：
+Windows x64 从 Release 下载 `anvil-prime-import-windows-x64.zip` 并完整解压，在解压目录打开 PowerShell。目标仓库只在首次导入前初始化一次。
 
 ```powershell
-python tools/import_prime_backup.py `
-  --vault .\target\release\anvil-vault.exe `
-  --repo D:\vault `
-  --source D:\prime_backup\pb_files `
-  --report-json D:\reports\import.json `
-  --memory-mib 4096
+.\anvil-vault.exe init 'D:\vault'
+.\anvil-prime-import.exe --source 'D:\prime_backup\pb_files' --repo 'D:\vault' --memory-mib 4096
+```
+
+Linux 和 macOS 从同一 Release 下载 `import_prime_backup.py` 和对应的主程序。以 Linux x64 为例：
+
+```sh
+chmod +x ./anvil-vault-linux-x64
+./anvil-vault-linux-x64 init /data/vault
+python3 import_prime_backup.py --vault ./anvil-vault-linux-x64 --source /data/pb_files --repo /data/vault
 ```
 
 `--source` 可指向 Prime Backup 存储根目录或其 `prime_backup.db`。导入程序直接按 DB 记录定位散装 blob 和 pack 内 chunk；对发生变化的文件，按原文件偏移串联并验证各段，再按普通备份的文件块边界和 `.mca` 编码规则入库。每次提交也更新同路径上一版的差分基准。完整相同的文件在本次运行内可直接命中已验证的文件节点。小 chunk 的已验证原文缓存上限为 32 MiB 和 4096 项，大于 1 MiB 的段按流读取。缓存被淘汰或程序重启后，数据可以从 Prime 再次读取。报告的 `unique_chunks_decoded` 计入重新解码的次数。完成后执行全仓库 `verify`。中断后使用相同参数重跑；核对仓外断点与原生快照记录后跳过已发布版本，未提交版本会重新处理。不要更改源数据库或存储文件，也不要在目标仓库插入其他快照再续跑。
