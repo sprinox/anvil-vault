@@ -42,7 +42,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 
 ## 保存、回滚和定时备份
 
-在线 `make` 等待 `save-off` 的成功日志，接着执行 `save-all flush`。它收到服务端保存完成日志才向 Rust 提交 `saved backup`。成功回执必须匹配实例、请求 UUID、操作和正整数快照号，之后才执行 `save-on`。最后等待开启自动保存的成功日志，释放世界请求。玩家聊天、控制台输入和部分匹配均不能触发确认。服务端确认后仍有异步写入时，Rust 按下述规则处理。
+在线 `make` 等待 `save-off` 的成功日志，接着执行 `save-all flush`。它收到服务端保存完成日志后，等待 `post_save_delay_ms` 毫秒，再向 Rust 提交 `saved backup`。等待期间保持 `save-off`。成功回执必须匹配实例、请求 UUID、操作和正整数快照号，之后才执行 `save-on`。最后等待开启自动保存的成功日志，释放世界请求。玩家聊天、控制台输入和部分匹配均不能触发确认。服务端确认后仍有异步写入时，Rust 按下述规则处理。
 
 日常手动和自动备份默认 `verify_on_backup: false`。后端仍核对源文件并将分卷、目录与成功回执持久化，节省的是发布前逐个解码新快照可达对象的时间。已有分卷的潜在损坏可能到恢复或校验时才发现。要在每次备份中检查这些对象，在插件 `config.json` 中设置 `"verify_on_backup": true` 并重载插件。需要单独检查整库时执行 `!!av database validate`，校验期间游戏可正常自动保存。停服回滚前的保护备份始终严格校验。
 
@@ -53,6 +53,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 | `allow_imported_rollback` | false | PB 导入记录默认不允许通过聊天回滚。先把目标导出到临时目录，确认顶层和当前世界完全一致，再设为 true。不会自动剥掉一层 `world/` |
 | `save_off_regex` / `save_on_regex` | `Automatic saving is now disabled` / `enabled`，以及 `Saving is already turned off` / `on`，允许 `System chat: ` 前缀 | 修改语言、服务端或代理后，用该服真实输出配置完整正则列表 |
 | `saved_regex` | `Saved the game`、`Saved the world`、`System chat: Saved the game` | 每个表达式都对 handler 解析后的完整消息执行 `fullmatch` |
+| `post_save_delay_ms` | 0 | 在线手动和定时备份在保存回执后的等待毫秒数。设为 `1500` 即等待 1.5 秒，`0` 表示立即提交 |
 | `save_timeout_seconds` / `stop_timeout_seconds` | 600 / 180 | 每个保存确认步骤和正常停服的最长等待秒数 |
 | `confirm_seconds` / `countdown_seconds` | 60 / 10 | 确认有效期和回滚停服前倒计时 |
 | `interval_minutes` | 0 | 大于零启用在线定时备份，类型为 `automatic`。手动备份成功会重新计算间隔。忙、停服和待接管状态跳过本次 |
@@ -69,7 +70,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 
 ## `save-all flush` 回执后的写入
 
-在线备份收到 `save-all flush` 回执后逐个捕获文件。模组仍可能写入，快照中的文件可能来自不同时间。备份完成后 MCDR 恢复自动保存，显示快照号和告警摘要。服务日志记录每项告警，`world-warning` 返回总数及最多八个示例。
+在线备份在保存回执和配置的延迟之后逐个捕获文件。延迟给异步保存留出时间。模组仍可能写入，快照中的文件可能来自不同时间。备份完成后 MCDR 恢复自动保存，显示快照号和告警摘要。服务日志记录每项告警，`world-warning` 返回总数及最多八个示例。
 
 | 源目录情况 | 快照中可以恢复的内容 |
 | --- | --- |

@@ -2,6 +2,7 @@
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -123,6 +124,37 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
                          ['save-off', 'save-all flush', 'save-on'])
         self.assertFalse(rt.journal.path.exists())
+
+    def test_online_backup_waits_after_flush_ack(self):
+        self.cfg['post_save_delay_ms'] = 40
+        def ack(cmd):
+            if cmd == 'save-all flush':
+                self.flush_at = time.monotonic()
+            self.ack(cmd)
+        self.game.execute.side_effect = ack
+        def submit(*args):
+            if args[2] == 'world-submit':
+                self.assertGreaterEqual(time.monotonic() - self.flush_at, 0.04)
+                self.assertEqual([call.args[0] for call in self.game.execute.call_args_list],
+                                 ['save-off', 'save-all flush'])
+                return 'done', '7'
+            return 'released', '7'
+        self.rt.peer.message.side_effect = submit
+        self.rt.world(self.src, automatic=True)
+        self.assertFalse(self.rt.journal.path.exists())
+
+    def test_shutdown_during_post_save_delay_prevents_submit(self):
+        self.cfg['post_save_delay_ms'] = 60000
+        wait = self.rt.cv.wait_for
+        def interrupt(predicate, timeout):
+            if timeout == 60:
+                self.rt.close()
+            return wait(predicate, timeout)
+        with patch.object(self.rt.cv, 'wait_for', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, '卸载'):
+                self.rt.world(self.src)
+        self.rt.peer.message.assert_not_called()
+        self.assertEqual(json.loads(self.rt.journal.path.read_text())['phase'], 'prepare')
 
     def test_save_timeout_and_reload(self):
         def chat(cmd):

@@ -18,7 +18,7 @@ DEFAULTS = {
     'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled', '(?:System chat: )?Saving is already turned off'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
     'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled', '(?:System chat: )?Saving is already turned on'],
-    'save_timeout_seconds': 600, 'stop_timeout_seconds': 180,
+    'save_timeout_seconds': 600, 'post_save_delay_ms': 0, 'stop_timeout_seconds': 180,
     'confirm_seconds': 60, 'countdown_seconds': 10, 'interval_minutes': 0, 'require_player_activity': False,
 }
 
@@ -74,6 +74,9 @@ class Runtime:
             minimum = 0 if name in ('countdown_seconds', 'interval_minutes') else 1
             if type(config[name]) is not int or not minimum <= config[name] <= 525600:
                 raise ValueError('无效配置 ' + name)
+        delay = config['post_save_delay_ms']
+        if type(delay) is not int or not 0 <= delay <= 2**31 - 1:
+            raise ValueError('无效配置 post_save_delay_ms')
         for name in ('allow_imported_rollback', 'require_player_activity', 'verify_on_backup'):
             if type(config[name]) is not bool:
                 raise ValueError('无效的布尔配置：' + name)
@@ -341,6 +344,13 @@ class Runtime:
         if target is None and pid is not None:
             self.acknowledged(generation, pid, 'save-off', 'save_off')
             self.acknowledged(generation, pid, 'save-all flush', 'saved')
+            delay_ms = self.cfg['post_save_delay_ms']
+            if delay_ms:
+                # 等待期间释放条件锁，让停服、重启和插件卸载能立即唤醒工作线程。
+                with self.cv:
+                    self.cv.wait_for(lambda: self.closed.is_set() or self.generation != generation,
+                                     timeout=delay_ms / 1000)
+                    self.assert_game(generation, pid)
         elif target is not None and pid is not None:
             self.stop_cleanly(generation, pid)
             generation += 1
