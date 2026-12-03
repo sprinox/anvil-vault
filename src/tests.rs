@@ -358,7 +358,7 @@ fn region_queue_keeps_duplicate_keys_and_write_order_until_flush() -> Result<()>
 
 #[test]
 fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Result<()> {
-    fn frames(window: usize, rolling: bool) -> Result<Vec<(store::Key, i64, Vec<u8>)>> {
+    fn frames(window: usize, rolling: bool, grow: bool) -> Result<Vec<(store::Key, i64, Vec<u8>)>> {
         let tmp = tempfile::tempdir()?;
         let repo = tmp.path().join("repo");
         store::init(&repo)?;
@@ -388,6 +388,9 @@ fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Res
                 ("dat", 6),
                 ("mca", 8),
             ] {
+                if grow && (ext, rev) == ("mca", 2) {
+                    q.widen_region_window(6);
+                }
                 let path = std::path::Path::new(if ext == "dat" { "copy.bin" } else { "r.mca" });
                 let mut raw = sample_region(rev)?;
                 if ext == "dat" {
@@ -408,7 +411,7 @@ fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Res
                 } else if q.len() == window {
                     q.flush(&tx)?;
                 }
-                assert!(q.len() < window);
+                assert!(q.len() < if grow { 6 } else { window });
             }
             q.flush(&tx)
         })?;
@@ -420,7 +423,9 @@ fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Res
         Ok(rows)
     }
     for window in [1, 3] {
-        assert_eq!(frames(window, true)?, frames(window, false)?);
+        let batch = frames(window, false, false)?;
+        assert_eq!(frames(window, true, false)?, batch);
+        assert_eq!(frames(window, true, true)?, batch);
     }
     Ok(())
 }

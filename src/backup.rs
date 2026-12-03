@@ -269,6 +269,11 @@ pub(crate) struct RegionQueue<'s, 'env> {
     cfg: Options,
     parents: Option<&'s store::RegionParents>,
     source: Option<&'s dyn store::ParentSource>,
+    // 可运行的线程数与普通文件可见的批次边界分别记录，扩容只影响前者。
+    batch_size: usize,
+    burst_budget: Option<crate::resources::WorkerBudget>,
+    observed_regions: usize,
+    observed_bytes: usize,
     staged: Option<RegionJob>,
     running: std::collections::VecDeque<(Key, usize, Encoder)>,
     idle: Vec<Encoder>,
@@ -289,6 +294,10 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             cfg,
             parents,
             source,
+            batch_size: cfg.region_workers,
+            burst_budget: None,
+            observed_regions: 0,
+            observed_bytes: 0,
             staged: None,
             running: Default::default(),
             idle: Vec::new(),
@@ -318,12 +327,50 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             || self.running.iter().any(|(k, ..)| k == key)
     }
 
+    pub(crate) fn widen_region_window(&mut self, slots: usize) {
+        debug_assert!(slots >= self.cfg.region_workers);
+        self.cfg.region_workers = slots;
+        self.cfg.recipe_workers = slots;
+    }
+
+    fn observe_region(&mut self, bytes: usize) {
+        // 到这里已经排除了未改文件、重复键和布局损坏的 MCA。每次快照最多采样一次内存。
+        let Some(mut budget) = self.burst_budget else {
+            return;
+        };
+        self.observed_regions += 1;
+        self.observed_bytes = self.observed_bytes.saturating_add(bytes);
+        if self.observed_regions < crate::resources::AUTO_REGION_SLOTS
+            || self.observed_bytes < 16 << 20
+        {
+            return;
+        }
+        self.burst_budget = None;
+        let Some(free) = crate::resources::available_mib() else {
+            return;
+        };
+        let cache = budget.cache_bytes;
+        budget.tune_region_budget(self.cfg.encoder_slots_mib().1, self.observed_regions, free);
+        let slots = budget.encoding_options(self.cfg).region_workers;
+        // 已分配的父缓存继续计入预算。
+        if budget.cache_bytes == cache && slots > self.cfg.region_workers {
+            self.widen_region_window(slots);
+            if crate::metrics::enabled() {
+                eprintln!(
+                    "burst_region_workers={slots} burst_memory_mib={}",
+                    budget.memory_mib.unwrap_or(0)
+                );
+            }
+        }
+    }
+
     fn push(&mut self, job: RegionJob) -> Result<()> {
+        self.observe_region(job.raw.len());
         if let Some(prev) = self.staged.replace(job) {
             self.start(prev, 1)?;
         }
         // 只按新到的非重复区域计数；跨过整批边界时，整批才应对普通文件可见。
-        if self.len() - self.due == self.cfg.region_workers {
+        if self.len() - self.due == self.batch_size {
             self.due = self.len();
         }
         Ok(())
@@ -390,6 +437,11 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
     }
 
     fn flush_due(&mut self, db: &Connection) -> Result<()> {
+        if self.due == self.len()
+            && let Some(job) = self.staged.take()
+        {
+            self.start(job, 1)?;
+        }
         while self.due > 0 {
             self.write_front(db)?;
         }
@@ -552,12 +604,12 @@ fn tracked_inner(
     let fitted = cfg.fit(bytes);
     let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
     let mut budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
-    if cfg.memory_mib.is_none()
-        && whole_regions_enabled(fitted)
+    let auto_regions = cfg.memory_mib.is_none() && whole_regions_enabled(fitted);
+    let first_regions = auto_regions
         && !tx.query_one("SELECT EXISTS(SELECT 1 FROM snapshots)", [], |r| {
             r.get::<_, bool>(0)
-        })?
-    {
+        })?;
+    if first_regions {
         // 候选只用于估算并发。实际编码仍逐个检查 MCA 布局，损坏或伪装的文件照常备份。
         let candidates: usize = tx.query_one(
             "SELECT count(*) FROM (SELECT 1 FROM scan WHERE dir=0 AND size BETWEEN 8192 AND ?1 AND lower(substr(name,-4))='.mca' LIMIT ?2)",
@@ -566,7 +618,7 @@ fn tracked_inner(
         if candidates > 1
             && let Some(free) = crate::resources::available_mib()
         {
-            budget.tune_first_regions(fitted.encoder_slots_mib().1, candidates, free);
+            budget.tune_region_budget(fitted.encoder_slots_mib().1, candidates, free);
         }
     }
     if let Some(cache) = parents.as_deref_mut() {
@@ -597,15 +649,23 @@ fn tracked_inner(
     } else {
         None
     };
-    write_files(
-        &tx,
-        &src,
-        cfg,
-        parents,
-        online.as_ref(),
-        offline.as_ref(),
-        &mut tracker,
-    )?;
+    std::thread::scope(|scope| {
+        let mut pending = RegionQueue::new(scope, cfg, parents, None);
+        if auto_regions
+            && !first_regions
+            && cfg.region_workers < budget.cores.min(crate::resources::AUTO_REGION_SLOTS)
+        {
+            pending.burst_budget = Some(budget);
+        }
+        write_files(
+            &tx,
+            &src,
+            &mut pending,
+            online.as_ref(),
+            offline.as_ref(),
+            &mut tracker,
+        )
+    })?;
     if live_world {
         tx.execute("DELETE FROM scan WHERE dir=0 AND node IS NULL", [])?;
     }
@@ -665,46 +725,41 @@ fn tracked_inner(
 fn write_files(
     tx: &Connection,
     src: &Path,
-    cfg: Options,
-    parents: Option<&store::RegionParents>,
+    pending: &mut RegionQueue<'_, '_>,
     online: Option<&live::Reader<'_>>,
     offline: Option<&offline::Source>,
     tracker: &mut Option<&mut crate::tracking::Tracker>,
 ) -> Result<()> {
-    std::thread::scope(|scope| -> Result<()> {
-        let mut pending = RegionQueue::new(scope, cfg, parents, None);
-        let mut files =
-            tx.prepare("SELECT id,rel,size,version FROM scan WHERE dir=0 ORDER BY id")?;
-        let mut rows = files.query([])?;
-        while let Some(r) = rows.next()? {
-            let rel: String = r.get(1)?;
-            let path = src.join(&rel);
-            let (key, version, content) = if let Some(online) = online {
-                match online.file(&path, &rel, tracker.as_deref_mut(), &mut pending) {
-                    Ok((key, witness)) => (key, Some(witness.version), witness.content),
-                    Err(e) if e.is::<live::SourceIssue>() => {
-                        online
-                            .warnings
-                            .borrow_mut()
-                            .add(&path, format!("未收录（{e:#}）"));
-                        continue;
-                    }
-                    Err(e) => return Err(e.context(format!("online capture: {rel}"))),
+    let mut files = tx.prepare("SELECT id,rel,size,version FROM scan WHERE dir=0 ORDER BY id")?;
+    let mut rows = files.query([])?;
+    while let Some(r) = rows.next()? {
+        let rel: String = r.get(1)?;
+        let path = src.join(&rel);
+        let (key, version, content) = if let Some(online) = online {
+            match online.file(&path, &rel, tracker.as_deref_mut(), pending) {
+                Ok((key, witness)) => (key, Some(witness.version), witness.content),
+                Err(e) if e.is::<live::SourceIssue>() => {
+                    online
+                        .warnings
+                        .borrow_mut()
+                        .add(&path, format!("未收录（{e:#}）"));
+                    continue;
                 }
-            } else {
-                let token = r.get::<_, Vec<u8>>(3)?;
-                let source = offline.context("missing offline source")?;
-                let key = source
-                    .encode(tx, &rel, r.get(2)?, &token, &mut pending)
-                    .with_context(|| format!("offline capture: {rel}"))?;
-                (key, Some(token), None)
-            };
-            pending.make_room(tx)?;
-            tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
-                .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
-        }
-        pending.flush(tx)
-    })
+                Err(e) => return Err(e.context(format!("online capture: {rel}"))),
+            }
+        } else {
+            let token = r.get::<_, Vec<u8>>(3)?;
+            let source = offline.context("missing offline source")?;
+            let key = source
+                .encode(tx, &rel, r.get(2)?, &token, pending)
+                .with_context(|| format!("offline capture: {rel}"))?;
+            (key, Some(token), None)
+        };
+        pending.make_room(tx)?;
+        tx.prepare_cached("UPDATE scan SET node=?,version=?,content=? WHERE id=?")?
+            .execute(params![key, version, content, r.get::<_, i64>(0)?])?;
+    }
+    pending.flush(tx)
 }
 fn build_directories(tx: &Connection, cfg: Options) -> Result<()> {
     let mut dirs = tx.prepare("SELECT id FROM scan WHERE dir=1 ORDER BY id DESC")?;

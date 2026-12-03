@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 
 const FIXED_MIB: usize = 96;
 const AUTO_MAX_MIB: usize = 4096;
-// 只限制空库首备的额外预算。大世界的基础预算和显式配置仍可调度更多线程。
-const FIRST_BACKUP_SLOTS: usize = 6;
+// 只限制自动扩容的额外预算。大世界的基础预算和显式配置仍可调度更多线程。
+pub(crate) const AUTO_REGION_SLOTS: usize = 6;
 
 /// 首版扫描完成后取一次物理内存余量，Linux 同时考虑当前进程所在的 cgroup。
 pub(crate) fn available_mib() -> Option<usize> {
@@ -77,14 +77,14 @@ impl WorkerBudget {
         }
     }
 
-    /// 空库首备没有历史可复用。只为实际可并行的区域扩充编码预算，父缓存仍按原计划保留。
-    pub(crate) fn tune_first_regions(
+    /// 按可并行的区域数和系统余量调整编码预算。
+    pub(crate) fn tune_region_budget(
         &mut self,
         slot_mib: usize,
         candidates: usize,
         available: usize,
     ) {
-        let slots = candidates.min(self.cores).min(FIRST_BACKUP_SLOTS);
+        let slots = candidates.min(self.cores).min(AUTO_REGION_SLOTS);
         let cache = self.cache_bytes >> 20;
         let target = FIXED_MIB + cache + slots * slot_mib;
         // 给 JVM 和系统留至少 1 GiB，并保留当前可用量的至少四分之一。
@@ -178,7 +178,7 @@ mod tests {
             (12, 800, 0, 1),
         ] {
             let mut plan = base;
-            plan.tune_first_regions(320, regions, free);
+            plan.tune_region_budget(320, regions, free);
             assert_eq!(plan.memory_mib, Some(expected));
             assert_eq!(plan.workers(320), slots);
             assert_eq!(plan.cache_bytes >> 20, if expected == 0 { 0 } else { 110 });
@@ -188,7 +188,7 @@ mod tests {
             memory_mib: Some(4096),
             ..base
         };
-        many_cores.tune_first_regions(384, 100, 65536);
+        many_cores.tune_region_budget(384, 100, 65536);
         assert_eq!(many_cores.memory_mib, Some(AUTO_MAX_MIB));
     }
 
