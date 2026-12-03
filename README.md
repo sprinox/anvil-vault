@@ -51,7 +51,7 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
 
 ![AV 与 PB 保存 263 版后的累计磁盘占用](docs/benchmarks/repository-size-263.png)
 
-![AV 与 PB 的单版仓库增长、世界改动量和累计占用与创建耗时](docs/benchmarks/size-time-263.png)
+![263 个快照的创建耗时对比：蓝色圆点为 AV，橙色空心菱形为 PB。三幅散点图的横轴依次为单版仓库净增占用、世界回放写入量和仓库总占用](docs/benchmarks/size-time-263.png)
 
 ### 随机还原 20 版（独立测试）
 
