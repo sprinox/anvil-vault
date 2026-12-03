@@ -86,3 +86,85 @@ fn scan_kernels() {
         b[pos] ^= 1;
     }
 }
+
+/// 每行一个 MCA 路径。每个文件按槽号等距抽最多 16 个活跃槽，计时前已读入内存。
+#[test]
+#[ignore = "set AV_BENCH_MCA_LIST to a UTF-8 list of region paths"]
+fn zlib_recipes() -> Result<()> {
+    let list = env::var_os("AV_BENCH_MCA_LIST").context("missing AV_BENCH_MCA_LIST")?;
+    let mut samples = Vec::new();
+    let mut empty_files = 0;
+    let mut types = std::collections::BTreeMap::new();
+    for path in fs::read_to_string(list)?.lines() {
+        let file = fs::read(path)?;
+        if file.is_empty() {
+            empty_files += 1;
+            continue;
+        }
+        let region =
+            AnvilInput::new(&file).with_context(|| format!("invalid benchmark MCA: {path}"))?;
+        let slots: Vec<_> = (0..1024).filter_map(|s| region.payload(s)).collect();
+        let count = slots.len().min(16);
+        for i in 0..count {
+            let (kind, payload) = slots[i * slots.len() / count];
+            *types.entry(kind).or_insert(0) += 1;
+            if kind == 2 {
+                samples.push(payload.to_vec());
+            }
+        }
+    }
+    ensure!(!samples.is_empty(), "no zlib samples");
+    for _ in 0..5 {
+        let mut hits = [0usize; 10];
+        let t = Instant::now();
+        for payload in &samples {
+            if let Some((level, raw)) = exact_recipe(black_box(payload)) {
+                hits[level as usize] += 1;
+                black_box(raw);
+            }
+        }
+        println!(
+            "zlib_us={} codecs={types:?} hits={hits:?} empty_files={empty_files}",
+            t.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set AV_BENCH_MCA_LIST to independent MCA files of at most 32 KiB"]
+fn small_region_frames() -> Result<()> {
+    let paths =
+        fs::read_to_string(env::var_os("AV_BENCH_MCA_LIST").context("missing AV_BENCH_MCA_LIST")?)?;
+    let cfg = Options::default();
+    let mut sums = std::collections::BTreeMap::new();
+    for path in paths.lines() {
+        let file = fs::read(path)?;
+        ensure!((8192..=32768).contains(&file.len()));
+        let slots = Region::ranges(&file)
+            .context("invalid layout")?
+            .into_iter()
+            .flatten()
+            .count();
+        let wire = pack(&file, None, cfg.recipe_workers)?;
+        let baseline = zstd::bulk::compress(&wire, cfg.zstd_region_level)?;
+        ensure!(
+            baseline.len() < file.len(),
+            "baseline used literal fallback"
+        );
+        let frame = Frame::region(&file, cfg, None)?;
+        let stats = sums.entry(slots.min(2)).or_insert([0usize; 4]);
+        for (s, v) in stats.iter_mut().zip([
+            1,
+            usize::from(frame.bytes.len() < baseline.len()),
+            baseline.len(),
+            frame.bytes.len(),
+        ]) {
+            *s += v;
+        }
+        assert!(frame.bytes.len() <= baseline.len());
+        assert_eq!(frame.decode(file.len())?, file);
+    }
+    println!("small frames [files, smaller frames, baseline bytes, selected bytes]: {sums:?}");
+    Ok(())
+}

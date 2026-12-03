@@ -11,7 +11,9 @@ pub const MAX_WIRE: usize = 64 << 20;
 pub fn valid(data: &[u8]) -> bool {
     Region::ranges(data).is_some()
 }
-use crate::codec::{deflate, restore_zlib};
+#[cfg(test)]
+use crate::codec::deflate;
+use crate::codec::restore_zlib;
 use flate2::bufread::ZlibDecoder;
 #[cfg(test)]
 use flate2::{Compression, write::ZlibEncoder};
@@ -131,20 +133,7 @@ fn inflate(payload: &[u8]) -> Option<Vec<u8>> {
     (out.len() as u64 <= LIMIT && decoder.total_in() == payload.len() as u64).then_some(out)
 }
 fn exact_recipe(payload: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
-    let raw = inflate(payload)?;
-    let levels: &[u8] = match payload.get(1)? >> 6 {
-        0 => &[1, 0],
-        1 => &[3, 2, 4, 5],
-        2 => &[6],
-        _ => &[9, 7, 8],
-    };
-    for &k in levels {
-        if deflate(&raw, k).ok()?.as_slice() == payload {
-            return Some((k, raw));
-        }
-    }
-    None
+    crate::codec::recipe(payload, 8 << 20)
 }
 
 #[derive(Serialize, Deserialize)]

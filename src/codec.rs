@@ -1,6 +1,6 @@
 //! Independent frames. MCA predictors are admitted only after exact zlib replay.
 use anyhow::{Context, Result, bail, ensure};
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use lzma_rust2::{Lzma2Options, Lzma2Reader, Lzma2Writer};
 use std::io::{Read, Write};
 
@@ -200,24 +200,48 @@ pub(crate) fn restore_zlib(data: &[u8], level: u8) -> Result<Vec<u8>> {
     let _timer = crate::metrics::time(&crate::metrics::RESTORE_ZLIB_US);
     deflate(data, level)
 }
-fn recipe(payload: &[u8], limit: usize) -> Option<(u8, Vec<u8>)> {
+pub(crate) fn recipe(payload: &[u8], limit: usize) -> Option<(u8, Vec<u8>)> {
     let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
-    let mut dec = ZlibDecoder::new(payload);
-    let mut raw = Vec::new();
-    (&mut dec)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() > limit || dec.total_in() != payload.len() as u64 {
-        return None;
-    }
-    // Same zlib FLEVEL buckets as the research prototype. Preserve alternate and stale streams verbatim on mismatch.
-    let levels: &[u8] = match payload.get(1)? >> 6 {
-        0 => &[1, 0],
-        1 => &[3, 2, 4, 5],
-        2 => &[6],
-        _ => &[9, 7, 8],
+    // 本程序的经典 zlib 只会输出这四种头。其他窗口或字典的流将原样保存。
+    let levels: &[u8] = match payload.get(..2)? {
+        [0x78, 0x9c] => &[6],
+        [0x78, 0x01] => &[1, 0],
+        [0x78, 0x5e] => &[3, 2, 4, 5],
+        [0x78, 0xda] => &[9, 7, 8],
+        _ => return None,
     };
+    // 预留输出空间，让常见区块能在一次解压调用中完成。高压缩比数据按需扩容，仍受调用方上限约束。
+    thread_local! { static DECODER: std::cell::RefCell<Decompress> = std::cell::RefCell::new(Decompress::new(true)); }
+    let ceiling = limit.checked_add(1)?;
+    let mut raw = Vec::with_capacity(
+        payload
+            .len()
+            .saturating_mul(4)
+            .clamp(256, 64 << 10)
+            .min(ceiling),
+    );
+    DECODER.with_borrow_mut(|decoder| {
+        decoder.reset(true);
+        loop {
+            let offset = decoder.total_in() as usize;
+            let used = raw.len();
+            let status = decoder
+                .decompress_vec(&payload[offset..], &mut raw, FlushDecompress::None)
+                .ok()?;
+            if raw.len() > limit {
+                return None;
+            }
+            if status == Status::StreamEnd {
+                return (decoder.total_in() as usize == payload.len()).then_some(());
+            }
+            if offset == decoder.total_in() as usize && used == raw.len() {
+                return None;
+            }
+            if raw.len() == raw.capacity() {
+                raw.reserve_exact(raw.len().min(ceiling - raw.len()));
+            }
+        }
+    })?;
     levels
         .iter()
         .find_map(|&l| (deflate(&raw, l).ok()?.as_slice() == payload).then_some(l))
@@ -293,6 +317,18 @@ pub struct Frame {
     pub inner: usize,
     pub bytes: Vec<u8>,
 }
+// 位置表每项占四个字节。出现第二个已分配槽就终止扫描。
+fn tiny_sparse_region(raw: &[u8]) -> bool {
+    (8192..=32 * 1024).contains(&raw.len())
+        && raw[..4096]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|entry| **entry != [0; 4])
+            .nth(1)
+            .is_none()
+}
+
 impl Frame {
     pub fn delta_tag(tag: u8) -> bool {
         matches!(tag, 8 | REGION_DELTA_ZSTD | REGION_DELTA_LZMA)
@@ -312,6 +348,18 @@ impl Frame {
                 CompressionMode::Store => bail!("region filter disabled"),
             };
             if compressed.len() + if base.is_some() { 32 } else { 0 } < raw.len() {
+                // 极稀疏的独立 MCA 有时连布局和配方都比原始流昂贵。只在小文件上快速试压，
+                // 比较真实帧载荷长度，保留更小的一种。父帧选择、后续差分和恢复共用已有格式。
+                if base.is_none() && cfg.mode == CompressionMode::Zstd && tiny_sparse_region(raw) {
+                    let direct = zstd::bulk::compress(raw, 1)?;
+                    if direct.len() < compressed.len() {
+                        return Ok(Self {
+                            tag: 14,
+                            inner: raw.len(),
+                            bytes: direct,
+                        });
+                    }
+                }
                 let mut bytes = base.as_ref().map_or_else(Vec::new, |(key, _)| key.to_vec());
                 bytes.extend(compressed);
                 return Ok(Self {
@@ -488,5 +536,56 @@ impl Frame {
             ensure!(data.len() == size, "object length mismatch");
             Ok(data)
         }
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_independent_region_can_be_a_delta_parent() -> Result<()> {
+        let cfg = Options::default();
+        let parent = vec![0; 12288];
+        let frame = Frame::region(&parent, cfg, None)?;
+        assert_eq!(frame.tag, 14);
+        let parent = frame.decode(parent.len())?;
+        let mut next = parent.clone();
+        next[4096] = 42;
+        let child = Frame::region(&next, cfg, Some(([7; 32], &parent)))?;
+        assert_eq!(child.base()?, Some([7; 32]));
+        assert_eq!(child.apply_delta(&parent, next.len())?, next);
+        next[..8].copy_from_slice(&[0, 0, 2, 1, 0, 0, 3, 1]);
+        assert!(!tiny_sparse_region(&next));
+        Ok(())
+    }
+
+    #[test]
+    fn only_accepts_exact_complete_streams_within_the_limit() -> Result<()> {
+        let mut input = b"same chunk contents".repeat(7000);
+        for level in 0..=9 {
+            let compressed = deflate(&input, level)?;
+            let (k, raw) = recipe(&compressed, input.len()).expect("canonical replay");
+            assert_eq!(deflate(&raw, k)?, compressed);
+            assert_eq!(raw, input);
+            assert!(recipe(&compressed, input.len() - 1).is_none());
+        }
+        input.clear();
+        let compressed = deflate(&input, 6)?;
+        assert_eq!(recipe(&compressed, 0), Some((6, input.clone())));
+        for damaged in [&compressed[..1], &compressed[..compressed.len() - 1]] {
+            assert!(recipe(damaged, 0).is_none());
+        }
+        let mut trailing = compressed.clone();
+        trailing.push(0);
+        assert!(recipe(&trailing, 0).is_none());
+        let mut corrupt = compressed.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(recipe(&corrupt, 0).is_none());
+        let mut smaller_window = compressed.clone();
+        smaller_window[..2].copy_from_slice(&[0x68, 0x81]);
+        assert!(recipe(&smaller_window, 0).is_none());
+        assert_eq!(recipe(&compressed, 0), Some((6, input)));
+        Ok(())
     }
 }
