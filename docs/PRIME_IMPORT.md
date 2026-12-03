@@ -56,7 +56,10 @@ Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入�
 |---|---|
 | `pb_fileset_us` | 主线程读取、合并该版本的 base/delta fileset。 |
 | `pb_input_us` | 主线程准备源 reader（含 pack 绑定查询）、读取、解压及校验新的 PB blob。包含 chunk 缓存命中时的拷贝；不含 Vault 编码或工作线程重读 loose 父区域。 |
-| `region_wait_us` | 主线程按序等待 MCA 任务完成的墙钟。与工作线程的 `exact_recipe_us`、`outer_encode_us`、`parent_decode_us` 等重叠，不是额外 CPU 时间。 |
+| `region_wait_us` | 主线程等待 MCA 编码结果的累计墙钟，包含满窗和快照末尾排空。工作线程同时运行。 |
+| `region_full_wait_us` / `region_head_blocked_us` | 前者只计满窗时等待编码结果的时间，后者只计其中已有后序结果、仍需等待的区间。 |
+| `region_lookaheads` | 队首仍在编码时，协调线程利用后续已完成的小帧让出一个编码名额的次数。 |
+| `score_repeat_skips` | 中段与先前非 XOR 候选完全相同，省去的 Zstd 评分次数。 |
 | `pack_write_us` | 主线程向 Vault 分卷写记录头与帧内容的两次写操作。不含打开文件、SQLite 索引和提交时的同步。 |
 | `commit_us` | 该次导入从写快照元数据、持久化仓外断点到分卷同步和发布目录镜像完成的墙钟；不包括导入结束后的全库 `verify`。旧版直接导入未计这一项，旧报告中的零不代表提交免费。 |
 
@@ -66,7 +69,7 @@ Windows **测试包**使用 `tools/prime_import_test_build.py` 作为打包入�
 
 单独使用 `--mca-cache-mib 1024` 可按需保留最多 1 GiB 最近编码的完整 MCA 原文。省略两项参数时，完整 MCA 原文缓存为零，并发上限采用可用核数。散装 blob 和 pack 都可命中。空间不足时淘汰最早保留的区域，超过缓存预算的文件沿原路径处理。每次复用仍核对整条 Vault 差分链的帧密封值。续跑从空缓存开始。
 
-测试报告的 `run.memory_mib` 与 `run.mca_cache_mib` 记录设置。逐版 `encoding_profile.available_cores` 是进程可用核数，`block_workers`、`region_workers` 是调度上限，`region_batch_peak` 是最大整区域编码批次，`recipe_lanes_peak` 是单个区域使用的最大 zlib 参数计算并发数。`parent_ram_hits` 是从内存取得父区域的次数，`mca_cache_peak_bytes` 是截至该版的原文缓存峰值，`pack_file_opens` 是新打开 pack 的次数。实际 CPU 利用率可从 `*.memory.jsonl` 查看。
+测试报告的 `run.memory_mib` 与 `run.mca_cache_mib` 记录设置。逐版 `encoding_profile.available_cores` 是进程可用核数，`block_workers`、`region_workers` 是调度上限，`region_batch_peak` 是单次观察到的最多待提交区域数，含正在编码和已完成的区域。多线程时最多额外保留两个各不超过 2 MiB 的已完成帧，按原顺序写分卷。`region_workers` 仍限制同时编码的区域数，`recipe_lanes_peak` 是单个区域使用的最大 zlib 参数计算并发数。`parent_ram_hits` 是从内存取得父区域的次数，`mca_cache_peak_bytes` 是截至该版的原文缓存峰值，`pack_file_opens` 是新打开 pack 的次数。实际 CPU 利用率可从 `*.memory.jsonl` 查看。
 
 区域编码与解码会按当前文件和并行任务申请、释放临时内存。线性区域布局直接读取原始字节中的间隙，只在需要修改残留数据时复制模板。进程工作集还包含同时运行的解码器、编码器和 SQLite，可能随文件大小上下波动。
 

@@ -258,11 +258,15 @@ impl RegionJob {
     }
 }
 
-// 每个线程一次只接一份输入。结果可以先算完，但只有协调线程能按提交顺序写 SQLite。
-struct Encoder {
-    jobs: std::sync::mpsc::Sender<(RegionJob, usize)>,
-    frames: std::sync::mpsc::Receiver<Result<Frame>>,
+// 每个编码器同时只接收一个区域。
+type Encoder = std::sync::mpsc::Sender<(RegionJob, usize)>;
+// 工作线程交还结果后即可复用，SQLite 和分卷始终由协调线程按 running 顺序写入。
+enum RegionState {
+    Encoding(Encoder),
+    Ready(Frame),
 }
+const EXTRA_FRAMES: usize = 2;
+const SMALL_FRAME_BYTES: usize = 2 << 20;
 
 pub(crate) struct RegionQueue<'s, 'env> {
     scope: &'s std::thread::Scope<'s, 'env>,
@@ -275,7 +279,9 @@ pub(crate) struct RegionQueue<'s, 'env> {
     observed_regions: usize,
     observed_bytes: usize,
     staged: Option<RegionJob>,
-    running: std::collections::VecDeque<(Key, usize, Encoder)>,
+    running: std::collections::VecDeque<(Key, usize, RegionState)>,
+    completions: std::sync::mpsc::Receiver<(Key, Result<Frame>)>,
+    sender: std::sync::mpsc::Sender<(Key, Result<Frame>)>,
     idle: Vec<Encoder>,
     // 已到原批次落盘边界、尚未写完的前缀。普通文件写入前必须排空这部分，
     // 否则相同 DATA 键可能被另一种编码抢先写入，改变压缩率或分卷顺序。
@@ -289,7 +295,10 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         parents: Option<&'s store::RegionParents>,
         source: Option<&'s dyn store::ParentSource>,
     ) -> Self {
+        let (sender, completions) = std::sync::mpsc::channel();
         Self {
+            sender,
+            completions,
             scope,
             cfg,
             parents,
@@ -307,6 +316,20 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
 
     pub(crate) fn len(&self) -> usize {
         self.running.len() + usize::from(self.staged.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_bounded(&self) {
+        let slots = self.cfg.region_workers;
+        let active = self
+            .running
+            .iter()
+            .filter(|(_, _, state)| matches!(state, RegionState::Encoding(_)))
+            .count();
+        assert!(active + self.idle.len() <= slots);
+        // make_room 后必须能以原有线程数接收下一份输入。
+        assert!(active < slots);
+        assert!(self.len() < slots || self.can_look_ahead());
     }
 
     fn block_options(&self) -> Options {
@@ -378,7 +401,7 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
 
     fn encoder(&self) -> Result<Encoder> {
         let (jobs, recv) = std::sync::mpsc::channel::<(RegionJob, usize)>();
-        let (send, frames) = std::sync::mpsc::channel();
+        let send = self.sender.clone();
         let (parents, source, cfg) = (self.parents, self.source, self.cfg);
         std::thread::Builder::new().spawn_scoped(self.scope, move || {
             for (job, lanes) in recv {
@@ -386,17 +409,18 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
                     recipe_workers: lanes,
                     ..cfg
                 };
+                let key = job.key;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     job.encode(cfg, parents, source)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("region encoder panicked")));
                 let failed = result.is_err();
-                if send.send(result).is_err() || failed {
+                if send.send((key, result)).is_err() || failed {
                     break;
                 }
             }
         })?;
-        Ok(Encoder { jobs, frames })
+        Ok(jobs)
     }
 
     fn start(&mut self, job: RegionJob, lanes: usize) -> Result<()> {
@@ -406,32 +430,86 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         };
         let (key, n) = (job.key, job.raw.len());
         worker
-            .jobs
             .send((job, lanes))
             .map_err(|_| anyhow::anyhow!("region encoder stopped"))?;
-        self.running.push_back((key, n, worker));
+        self.running
+            .push_back((key, n, RegionState::Encoding(worker)));
         Ok(())
+    }
+
+    fn receive(&mut self, full: bool) -> Result<()> {
+        let timed = full && crate::metrics::enabled();
+        let behind = timed
+            && self
+                .running
+                .iter()
+                .skip(1)
+                .any(|(_, _, s)| matches!(s, RegionState::Ready(_)));
+        let wait = crate::metrics::time(&crate::metrics::REGION_WAIT_US);
+        let full_wait = timed.then(|| crate::metrics::time(&crate::metrics::REGION_FULL_WAIT_US));
+        let head_wait =
+            behind.then(|| crate::metrics::time(&crate::metrics::REGION_HEAD_BLOCKED_US));
+        let (key, result) = self.completions.recv().context("region encoder stopped")?;
+        drop((wait, full_wait, head_wait));
+        let (_, _, state) = self
+            .running
+            .iter_mut()
+            .find(|(k, ..)| *k == key)
+            .context("unexpected region completion")?;
+        let RegionState::Encoding(worker) = std::mem::replace(state, RegionState::Ready(result?))
+        else {
+            anyhow::bail!("duplicate region completion")
+        };
+        self.idle.push(worker);
+        Ok(())
+    }
+
+    fn write_ready_front(&mut self, db: &Connection) -> Result<bool> {
+        if !matches!(self.running.front(), Some((_, _, RegionState::Ready(_)))) {
+            return Ok(false);
+        }
+        let Some((key, n, RegionState::Ready(frame))) = self.running.pop_front() else {
+            unreachable!()
+        };
+        store::insert(db, key, DATA, n, frame)?;
+        self.due = self.due.saturating_sub(1);
+        Ok(true)
     }
 
     fn write_front(&mut self, db: &Connection) -> Result<()> {
-        let (key, n, worker) = self.running.pop_front().context("missing pending region")?;
-        let wait = crate::metrics::time(&crate::metrics::REGION_WAIT_US);
-        let frame = worker.frames.recv().context("region encoder stopped")??;
-        drop(wait);
-        store::insert(db, key, DATA, n, frame)?;
-        self.idle.push(worker);
-        self.due = self.due.saturating_sub(1);
+        while !self.write_ready_front(db)? {
+            ensure!(!self.running.is_empty(), "missing pending region");
+            self.receive(false)?;
+        }
         Ok(())
     }
 
-    // 已完成但未消费的帧也占用窗口。只等最早的一帧，不等其余任务一起结束。
+    fn can_look_ahead(&self) -> bool {
+        let slots = self.cfg.region_workers;
+        let extra = self.running.len() - slots;
+        slots > 1 && extra < EXTRA_FRAMES && self.running.iter().filter(|(_, _, state)| {
+            matches!(state, RegionState::Ready(frame) if frame.bytes.capacity() <= SMALL_FRAME_BYTES)
+        }).nth(extra).is_some()
+    }
+
     pub(crate) fn make_room(&mut self, db: &Connection) -> Result<()> {
-        if self.len() >= self.cfg.region_workers
+        let slots = self.cfg.region_workers;
+        if self.len() >= slots
             && let Some(job) = self.staged.take()
         {
             self.start(job, 1)?;
-            debug_assert!(self.due > 0);
-            self.write_front(db)?;
+            while self.running.len() >= slots {
+                if self.write_ready_front(db)? {
+                    continue;
+                }
+                // 仅用已经完成的小帧换取预读名额。额外保留至多两帧、4 MiB 容量，
+                // 下一项使用已归还的线程，单槽配置仍逐帧落盘。
+                if self.can_look_ahead() {
+                    crate::metrics::add(&crate::metrics::REGION_LOOKAHEADS, 1);
+                    break;
+                }
+                self.receive(true)?;
+            }
         }
         Ok(())
     }
@@ -462,6 +540,58 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn lookahead_only_borrows_small_completed_frames() -> Result<()> {
+    // 手动交回后序任务，固定乱序完成的顺序，避免通过 sleep 猜测线程调度。
+    std::thread::scope(|scope| -> Result<()> {
+        let cfg = Options {
+            region_workers: 2,
+            ..Options::default()
+        };
+        let mut q = RegionQueue::new(scope, cfg, None, None);
+        let (worker, _rx) = std::sync::mpsc::channel();
+        q.running
+            .push_back(([0; 32], 1, RegionState::Encoding(worker.clone())));
+        for (index, capacity) in [SMALL_FRAME_BYTES + 1, SMALL_FRAME_BYTES, 1, 1]
+            .into_iter()
+            .enumerate()
+        {
+            let key = [index as u8 + 1; 32];
+            q.running
+                .push_back((key, 1, RegionState::Encoding(worker.clone())));
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.push(0);
+            q.sender
+                .send((
+                    key,
+                    Ok(Frame {
+                        tag: 13,
+                        inner: 1,
+                        bytes,
+                    }),
+                ))
+                .unwrap();
+            q.receive(true)?;
+            if index == 0 {
+                assert!(!q.can_look_ahead());
+                q.running.pop_back();
+            } else {
+                assert_eq!(q.can_look_ahead(), index <= EXTRA_FRAMES);
+            }
+        }
+        // 队尾已有结果时，队首的错误仍须中止本次发布。
+        let db = Connection::open_in_memory()?;
+        q.sender
+            .send(([0; 32], Err(anyhow::anyhow!("test encoder failure"))))
+            .unwrap();
+        assert_eq!(
+            q.write_front(&db).unwrap_err().to_string(),
+            "test encoder failure"
+        );
+        Ok(())
+    })
 }
 
 fn whole_regions_enabled(cfg: Options) -> bool {

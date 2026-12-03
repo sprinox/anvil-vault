@@ -408,10 +408,13 @@ fn rolling_region_window_matches_batch_encoding_with_interleaved_blocks() -> Res
                 }
                 if rolling {
                     q.make_room(&tx)?;
+                    q.assert_bounded();
                 } else if q.len() == window {
                     q.flush(&tx)?;
                 }
-                assert!(q.len() < if grow { 6 } else { window });
+                if !rolling {
+                    assert!(q.len() < window);
+                }
             }
             q.flush(&tx)
         })?;

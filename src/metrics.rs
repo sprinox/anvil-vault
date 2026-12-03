@@ -24,6 +24,10 @@ counters!(
     PB_FILESET_US,
     PB_INPUT_US,
     REGION_WAIT_US,
+    REGION_FULL_WAIT_US,
+    REGION_HEAD_BLOCKED_US,
+    REGION_LOOKAHEADS,
+    SCORE_REPEAT_SKIPS,
     PACK_WRITE_US,
     SOURCE_RECHECK_US,
     LIVE_CAPTURE_US,
@@ -68,13 +72,17 @@ impl Drop for Timer {
 }
 
 // Counters are sampled between snapshots, after all encoder workers have joined.
-pub type ImportCounters = [(&'static str, u64); 12];
+pub type ImportCounters = [(&'static str, u64); 16];
 pub fn import_counters() -> Option<ImportCounters> {
     enabled().then(|| {
         [
             ("pb_fileset_us", &PB_FILESET_US),
             ("pb_input_us", &PB_INPUT_US),
             ("region_wait_us", &REGION_WAIT_US),
+            ("region_full_wait_us", &REGION_FULL_WAIT_US),
+            ("region_head_blocked_us", &REGION_HEAD_BLOCKED_US),
+            ("region_lookaheads", &REGION_LOOKAHEADS),
+            ("score_repeat_skips", &SCORE_REPEAT_SKIPS),
             ("pack_write_us", &PACK_WRITE_US),
             ("commit_us", &COMMIT_US),
             ("parent_read_us", &PARENT_READ_US),

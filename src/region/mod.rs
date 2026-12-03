@@ -173,6 +173,49 @@ fn score(data: &[u8]) -> Result<usize> {
     let _t = crate::metrics::time(&crate::metrics::SCORE_US);
     Ok(zstd::bulk::compress(data, 1)?.len())
 }
+// 非 XOR 得分只取决于 raw 的中段。相同边界再次出现时，严格小于的判优规则
+// 保证前一次候选已经胜出或被更好的候选淘汰。XOR 仍须按各自的基准计算。
+fn select_patch(
+    raw: &[u8],
+    neighbor: &[u8],
+    temporal: Option<&[u8]>,
+    mut score: impl FnMut(&[u8]) -> Result<usize>,
+) -> Result<(Predictor, Patch)> {
+    let mut size = score(raw)?;
+    let mut pred = Predictor::Empty;
+    let mut best = Patch::from_bounds(&[], raw, 0, 0, false);
+    let mut previous_bounds = (0, 0);
+    for (which, base) in [
+        (Predictor::Neighbor, Some(neighbor)),
+        (Predictor::Temporal, temporal),
+    ] {
+        let Some(base) = base.filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        let prefix = byte_scan::prefix(base, raw);
+        let suffix = byte_scan::suffix(&base[prefix..], &raw[prefix..]);
+        if (prefix, suffix) != (0, 0) && (prefix, suffix) != previous_bounds {
+            let middle = &raw[prefix..raw.len() - suffix];
+            let s = score(middle)?;
+            if s < size {
+                best = Patch::from_bounds(base, raw, prefix, suffix, false);
+                size = s;
+                pred = which;
+            }
+        } else {
+            crate::metrics::add(&crate::metrics::SCORE_REPEAT_SKIPS, 1);
+        }
+        previous_bounds = (prefix, suffix);
+        let patch = Patch::from_bounds(base, raw, prefix, suffix, true);
+        let s = score(&patch.middle)?;
+        if s < size {
+            best = patch;
+            size = s;
+            pred = which;
+        }
+    }
+    Ok((pred, best))
+}
 struct AnvilInput<'a> {
     data: &'a [u8],
     region: Region,
@@ -295,28 +338,7 @@ fn encode_records(
                 emit(Record::Times(k, edits))?;
                 continue;
             }
-            let mut best = Patch::from_bounds(&[], &raw, 0, 0, false);
-            let mut size = score(&best.middle)?;
-            let mut pred = Predictor::Empty;
-            for (which, base) in [
-                (Predictor::Neighbor, Some(neighbor.as_slice())),
-                (Predictor::Temporal, temporal.as_deref()),
-            ] {
-                if let Some(b) = base.filter(|b| !b.is_empty()) {
-                    // 两种候选仅中段编码不同，公共边界只找一次，且不能重叠。
-                    let prefix = byte_scan::prefix(b, &raw);
-                    let suffix = byte_scan::suffix(&b[prefix..], &raw[prefix..]);
-                    for xor in [false, true] {
-                        let p = Patch::from_bounds(b, &raw, prefix, suffix, xor);
-                        let s = score(&p.middle)?;
-                        if s < size {
-                            best = p;
-                            size = s;
-                            pred = which;
-                        }
-                    }
-                }
-            }
+            let (pred, best) = select_patch(&raw, &neighbor, temporal.as_deref(), score)?;
             let record = Record::Recipe(k, pred, best);
 
             let record = if let Some(base) = temporal.as_deref()
@@ -406,6 +428,53 @@ fn restore_slots(
         data[r].copy_from_slice(&payload);
     }
     Ok(data)
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_scores_preserve_predictor_and_patch() -> Result<()> {
+    // 旧判优顺序作为对照，比较磁盘编码而不只是能否解码。包含等分、相同边界和不同 XOR 基准。
+    for (raw, neighbor, temporal, skips) in [
+        (&b"abcd"[..], &b"WXYZ"[..], &b"1234"[..], 2),
+        (b"abcd", b"aXXd", b"aYYd", 1),
+        (b"abcd", b"abc!", b"!bcd", 0),
+        (b"abcd", b"abc!", b"YX", 1),
+        (b"abcd", b"abcd", b"abcde", 1),
+        (b"", b"x", b"xx", 2),
+    ] {
+        // 三种评分覆盖等分保留首次、偏好短中段和偏好特定 XOR 字节。
+        for rate in [
+            |_: &[u8]| 1usize,
+            |v: &[u8]| v.len(),
+            |v: &[u8]| v.iter().map(|&x| usize::from(x)).sum(),
+        ] {
+            let mut expected = (Predictor::Empty, Patch::from_bounds(&[], raw, 0, 0, false));
+            let mut size = rate(raw);
+            for (which, base) in [
+                (Predictor::Neighbor, neighbor),
+                (Predictor::Temporal, temporal),
+            ] {
+                let pre = byte_scan::prefix(base, raw);
+                let suf = byte_scan::suffix(&base[pre..], &raw[pre..]);
+                for xor in [false, true] {
+                    let p = Patch::from_bounds(base, raw, pre, suf, xor);
+                    let n = rate(&p.middle);
+                    if n < size {
+                        expected = (which, p);
+                        size = n;
+                    }
+                }
+            }
+            let mut calls = 0;
+            let actual = select_patch(raw, neighbor, Some(temporal), |bytes| {
+                calls += 1;
+                Ok(rate(bytes))
+            })?;
+            assert_eq!(calls, 5 - skips);
+            assert_eq!(bincode::serialize(&actual)?, bincode::serialize(&expected)?);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
