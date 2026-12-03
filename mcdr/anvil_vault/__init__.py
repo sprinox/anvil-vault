@@ -1,7 +1,7 @@
 """MCDR 插件入口。命令树负责权限，事件线程只负责唤醒等待者。"""
 import re
 
-from mcdreforged.api.all import GreedyText, Integer, Literal, RAction, RText, Text
+from mcdreforged.api.all import GreedyText, Integer, Literal, RAction, RColor, RText, RTextList, Text
 
 from .peer import TransportError, positive
 from .runtime import DEFAULTS, Runtime
@@ -33,25 +33,40 @@ def commands(rt):
         return positive(ctx['id'].removeprefix('#'))
 
     def show(src, ctx):
-        rt.launch(src, '快照详情', lambda: src.reply(rt.peer.snapshot(sid(ctx)).component(
+        rt.launch(src, '快照详情', lambda: src.reply(rt.peer.snapshot(sid(ctx), sizes=True).component(
             prefix, interactive=src.is_player, can_manage=src.has_permission(2))), read=True)
 
     def back(src, ctx):
         rt.launch(src, '回滚', lambda: rt.world(src, target=sid(ctx) if 'id' in ctx else 0))
 
+    def page_link(src, label, page, show_all):
+        cmd = f'{prefix} list {page}' + (' --all' if show_all else '')
+        if src.is_player:
+            return RText(label, RColor.aqua).h(f'点击填入 {cmd}，按回车发送').c(RAction.suggest_command, cmd)
+        return f'{label} {cmd}'
+
     def listing(show_all):
         def run(src, ctx):
             def work():
                 page = ctx.get('page', 1)
-                items, total = rt.peer.page(page, show_all)
+                items, total = rt.peer.page(page, show_all, sizes=True)
                 pages = (total + 9) // 10
-                src.reply(f'共 {total} 份备份' + (f'，第 {page}/{pages} 页' if pages else ''))
+                src.reply(RTextList(RText('备份列表', RColor.gold), f'  共 {total} 份备份',
+                                    '（含回滚保护）' if show_all else '（隐藏回滚保护）'))
+                if not total:
+                    if not show_all:
+                        src.reply(page_link(src, '[查看全部]', 1, True))
+                    return
+                if page > pages:
+                    src.reply(RTextList(f'第 {page} 页超出范围（1–{pages}）  ', page_link(src, '[末页]', pages, show_all)))
+                    return
                 for item in items:
-                    src.reply(item.component(prefix, interactive=src.is_player, can_manage=src.has_permission(2)))
-                if page < pages:
-                    cmd = f'{prefix} list {page + 1}' + (' --all' if show_all else '')
-                    src.reply(RText('下一页  ' + cmd).c(RAction.suggest_command, cmd)
-                              .h('点击填入下一页命令，按回车发送'))
+                    src.reply(item.component(prefix, interactive=src.is_player, can_manage=src.has_permission(2), compact=True))
+                nav = RTextList(page_link(src, '← 上一页', page - 1, show_all) if page > 1 else RText('←', RColor.dark_gray),
+                                f'  {page}/{pages}  ',
+                                page_link(src, '下一页 →', page + 1, show_all) if page < pages else RText('→', RColor.dark_gray))
+                nav.append('  ', page_link(src, '[隐藏保护]' if show_all else '[含保护]', 1, not show_all))
+                src.reply(nav)
             rt.launch(src, '备份列表', work, read=True)
         return run
 

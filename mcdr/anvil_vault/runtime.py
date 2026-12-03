@@ -9,7 +9,7 @@ from pathlib import Path
 
 from mcdreforged.api.all import RAction, RColor, RText, RTextList
 
-from .peer import Peer, TransportError, positive
+from .peer import Peer, TransportError, byte_size, note_text, positive, short_note
 
 
 DEFAULTS = {
@@ -297,13 +297,18 @@ class Runtime:
                     raise
                 self.closed.wait(1)
 
-    def result(self, rec, phase, guard):
+    def result(self, rec, phase, guard, on_wait=None):
         self.journal.save(rec, 'submit')
         admin = phase is None
         prefix = 'admin-' if admin else ''
         args = [] if admin else [phase]
         state, value = self.call(rec, guard, prefix + 'submit', *args, *rec['op'].split())
+        started = time.monotonic()
+        next_notice = started + 30
         while state in ('queued', 'running', 'waiting'):
+            if on_wait and time.monotonic() >= next_notice:
+                on_wait(state, value, time.monotonic() - started)
+                next_notice = time.monotonic() + 30
             state, value = self.call(rec, guard, prefix + 'wait', '1000')
         guard()
         if state != 'done':
@@ -339,6 +344,7 @@ class Runtime:
                 raise RuntimeError('当前无在线服务器，且未观测到可用于该操作的正常停服事件')
             if pid is not None and not self.server.is_server_startup():
                 raise RuntimeError('请等待游戏启动完成')
+        started = time.monotonic()
         rec = self.record(op, pid is not None)
         self.journal.save(rec, 'prepare')
         if target is None and pid is not None:
@@ -357,9 +363,12 @@ class Runtime:
         expected_pid = None if target is not None else pid
         def guard():
             self.assert_game(generation, expected_pid)
+        submitted = time.monotonic()
         value = self.result(rec, 'saved' if target is None else 'stopped', guard)
+        done = time.monotonic()
         if target is None:
-            summary = '备份完成 #' + str(positive(value))
+            sid = positive(value)
+            summary = f'备份完成 #{sid}'
         else:
             match = re.fullmatch(r'target=([0-9]+) protection=([0-9]+)', value)
             if not match or positive(match[1]) != target or positive(match[2]) <= target:
@@ -381,6 +390,28 @@ class Runtime:
             with self.cv:
                 self.saved_activity = activity
                 self.interval_start = time.monotonic()
+            elapsed = time.monotonic() - started
+            kind = '自动' if automatic else '手动'
+            prefix = self.cfg['prefix']
+            title = RText(summary, RColor.green).h('点击填入详情命令').c(RAction.suggest_command, f'{prefix} show {sid}')
+            timing = f'总耗时 {elapsed:.2f}s'
+            if pid is not None:
+                timing += f'，保存准备 {submitted - started:.2f}s'
+            timing += f'，提交至完成 {done - submitted:.2f}s'
+            note_display = note_text(note)
+            summary = RTextList(title, f'  {kind} · ', RText(short_note(note_display)).h(note_display),
+                                '  |  ', RText(timing, RColor.aqua))
+            try:
+                report = self.peer.backup_report(rec['id'], sid)
+                if report is not None:
+                    files, logical, growth = report
+                    summary.append(f'  |  {files:,} 个文件，共 {byte_size(logical)}，',
+                                   RText(f'分卷新增 {byte_size(growth)}', RColor.green))
+                else:
+                    summary.append('  |  本次体积统计不可用')
+            except (TransportError, ValueError, KeyError) as exc:
+                self.server.logger.warning(f"{rec['id']} 备份统计查询失败：{exc}")
+                summary.append('  |  本次体积统计不可用')
         # 回滚会断开所有玩家。此时新 JVM 可能仍在启动，回执只写 MCDR 控制台。
         notify = self.server.broadcast if target is None else self.server.logger.info
         return notify, self.with_warning(rec, summary)
@@ -393,23 +424,52 @@ class Runtime:
             warning = f'未能查询维护告警：{exc}'
         if warning:
             self.server.logger.warning(f"{rec['id']}: {warning}")
-            return f'{summary}；备份服务提示：{warning}'
+            if isinstance(summary, RTextList):
+                summary.append(RText(f'；备份服务提示：{warning}', RColor.yellow))
+            else:
+                summary += f'；备份服务提示：{warning}'
         return summary
 
     def maintenance(self, source, target=None):
         self.preflight()
-        op = 'verify'
+        op = 'verify-detail'
         if target is not None:
             self.confirm(source, '删除', self.peer.snapshot(target))
             self.preflight()
             op = f'delete {target}'
         rec = self.record(op, self.server.is_server_running())
-        result = self.result(rec, None, self.check_open)
-        if (target is None and not re.fullmatch(r'snapshots=[0-9]+ objects=[0-9]+', result)
-                or target is not None and result != '1'):
-            raise ValueError('维护操作回执无效：' + result)
+        if target is None:
+            source.reply('开始校验仓库，将检查 SQLite 完整性和外键、对象解码和内容校验值、快照与引用计数。')
+        started = time.monotonic()
+        def notify_wait(state, value, elapsed):
+            stages = {'sqlite': '检查 SQLite 完整性和外键', 'plan': '准备对象读取顺序',
+                      'snapshots': '核对快照根目录和元数据', 'refs': '核对对象引用计数'}
+            phase = '等待后端开始校验'
+            if state == 'running':
+                phase = stages.get(value, '正在核对仓库')
+                counts = re.fullmatch(r'objects=([0-9]+)/([0-9]+)', value)
+                if counts:
+                    phase = f'对象校验已完成 {int(counts[1]):,} / {int(counts[2]):,}'
+            source.reply(f'{phase}，提交后已过 {elapsed:.0f}s')
+        try:
+            result = self.result(rec, None, self.check_open, notify_wait if target is None else None)
+        except RuntimeError as exc:
+            if target is None:
+                raise RuntimeError(f'仓库校验未通过或未完成（{time.monotonic() - started:.2f}s），{exc}') from exc
+            raise
+        if target is None:
+            match = re.fullmatch(r'snapshots=([0-9]+) objects=([0-9]+) packs=([0-9]+) pack_bytes=([0-9]+)', result)
+            if not match:
+                raise ValueError('仓库校验回执无效：' + result)
+            snapshots, objects, packs, stored = map(int, match.groups())
+            summary = (f'仓库校验通过，耗时 {time.monotonic() - started:.2f}s\n'
+                       f'已核对 {snapshots:,} 份快照、{objects:,} 个对象。仓库有 {packs:,} 个分卷，已提交 {byte_size(stored)}。')
+        else:
+            if result != '1':
+                raise ValueError('删除回执无效：' + result)
+            summary = f'{op} 完成 {result}'
         self.journal.clear()
-        return source.reply, self.with_warning(rec, f'{op} 完成 {result}')
+        return source.reply, self.with_warning(rec, summary)
 
     def schedule(self):
         seconds = self.cfg['interval_minutes'] * 60

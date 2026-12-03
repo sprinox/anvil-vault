@@ -30,7 +30,7 @@ anvil-vault rebuild-index [REPO]
 anvil-vault repair-mirror [REPO]
 anvil-vault start|serve [REPO] WORLD [--no-rollback | --allow-rollback] (rollback enabled by default)
 anvil-vault ctl [REPO] submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | stop | ensure-running INSTANCE | resolve-rollback ID
-anvil-vault ctl [REPO] world-info [INSTANCE rollback] | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-page INSTANCE PAGE normal|all | world-snapshot INSTANCE ID | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID";
+anvil-vault ctl [REPO] world-info [INSTANCE rollback] | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-page INSTANCE PAGE normal|all [sizes] | world-snapshot INSTANCE ID [sizes] | world-backup-report INSTANCE REQUEST | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID";
 
 /// 只看选项之前的位置参数，不探测目录，也不把 --note 等选项的值误认成仓库。
 fn split_repo<'a>(cmd: &str, args: &'a [OsString]) -> Result<(&'a Path, &'a [OsString])> {

@@ -732,7 +732,7 @@ fn native_time_pages_share_latest_order_and_hide_protection() -> Result<()> {
     crate::volume::commit(tx)?;
     maintenance::delete(&mut db, 5, 5)?;
     let mut page = |n, all| -> Result<(i64, Vec<i64>)> {
-        let text = maintenance::timeline(&mut db, n, all)?;
+        let text = maintenance::timeline(&mut db, n, all, false)?;
         let mut it = text.lines();
         let total = it.next().unwrap().parse()?;
         let ids = it
@@ -748,5 +748,36 @@ fn native_time_pages_share_latest_order_and_hide_protection() -> Result<()> {
     assert_eq!(page(3, false)?, (13, vec![]));
     assert_eq!(page(1, true)?.1[0], 15);
     assert!(page(i64::MAX, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn timeline_counts_logical_files_and_repeated_blocks_per_path() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let world = tmp.path().join("world");
+    fs::create_dir_all(world.join("empty-dir"))?;
+    fs::create_dir_all(world.join("sub"))?;
+    let data = vec![42; codec::BLOCK * 2 + 11];
+    fs::write(world.join("big"), &data)?;
+    fs::write(world.join("sub/copy"), &data)?;
+    fs::write(world.join("empty"), [])?;
+    store::init(&repo)?;
+    let mut db = store::open(&repo)?;
+    for _ in 0..2 {
+        backup::run(&mut db, &repo, &world, Options::default())?;
+    }
+    let list = maintenance::timeline(&mut db, 1, true, true)?;
+    let mut rows = list.lines();
+    assert_eq!(rows.next(), Some("2"));
+    for id in [2, 1] {
+        let info = store::snapshot_info(&db, id)?;
+        let basic = info.record();
+        assert_eq!(basic.split('\t').count(), 4);
+        let full = format!("{basic}\t3\t{}", data.len() * 2);
+        assert_eq!(maintenance::snapshot_details(&db, info)?, full);
+        assert_eq!(rows.next(), Some(full.as_str()));
+    }
+    assert_eq!(rows.next(), None);
     Ok(())
 }

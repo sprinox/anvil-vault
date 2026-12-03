@@ -79,8 +79,8 @@ fn operation(args: &[&str]) -> Result<String> {
     let s = match args {
         [
             op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"
-            | "backup-live-strict" | "verify" | "scrub" | "compact" | "repair-mirror"
-            | "rebuild-index" | "space" | "watch" | "stop"),
+            | "backup-live-strict" | "verify" | "verify-detail" | "scrub" | "compact"
+            | "repair-mirror" | "rebuild-index" | "space" | "watch" | "stop"),
         ] => op.to_string(),
         [
             op @ ("backup" | "backup-strict" | "backup-full" | "backup-full-strict" | "backup-live"

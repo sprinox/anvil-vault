@@ -249,6 +249,12 @@ impl Service {
             if op.contains("full") {
                 self.tracker.reset();
             }
+            let pack_bytes = |db: &Connection| {
+                db.query_one("SELECT coalesce(sum(bytes),0) FROM packs", [], |r| {
+                    r.get::<_, u64>(0)
+                })
+            };
+            let before_bytes = pack_bytes(&db).ok();
             let start = crate::metrics::online_sample();
             let result = backup::tracked(
                 &mut db,
@@ -273,6 +279,26 @@ impl Service {
                     "online_stats request={id} capture_us={capture} region_wait_us={wait} recipe_us={recipe} outer_us={outer} score_us={score} commit_us={commit} lookaheads={lookahead}"
                 );
             }
+            // 展示数据只绑定这次请求。统计失败或发布中断时，世界回执仍走原来的确认流程。
+            if let Ok(sid) = &result
+                && let Some(before) = before_bytes
+                && let Some(growth) = pack_bytes(&db)
+                    .ok()
+                    .and_then(|after| after.checked_sub(before))
+            {
+                let (files, bytes) = self.last_io.totals();
+                let report = format!("{id} {sid} {files} {bytes} {growth}");
+                if let Err(e) = q.execute(
+                    "INSERT OR REPLACE INTO settings VALUES('last_backup_report',?)",
+                    [report],
+                ) {
+                    repo_log::record(
+                        &self.repo,
+                        "WARN",
+                        format_args!("request={id} backup report: {e}"),
+                    );
+                }
+            }
             if result.is_err() {
                 self.parents = store::RegionParents::for_service();
                 self.tracker.reset();
@@ -282,6 +308,7 @@ impl Service {
         if matches!(
             op,
             "verify"
+                | "verify-detail"
                 | "scrub"
                 | "restore"
                 | "restore-durable"
@@ -302,6 +329,28 @@ impl Service {
                 Ok(lines.join("\n"))
             }
             ["scrub"] => crate::volume::scrub(&db),
+            ["verify-detail"] => {
+                // 复用任务等待回执传递阶段，终态由 worker 统一覆盖。展示失败不影响校验。
+                let progress = |message: &str| {
+                    let _ = q.execute(
+                        "UPDATE jobs SET result=? WHERE req=? AND state='running'",
+                        [message, id],
+                    );
+                };
+                let (s, o) = maintenance::verify_reporting(
+                    &mut db,
+                    crate::resources::WorkerBudget::new(None, None)?,
+                    Some(&progress),
+                )?;
+                let (packs, bytes): (u64, u64) = db.query_one(
+                    "SELECT count(*),coalesce(sum(bytes),0) FROM packs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok(format!(
+                    "snapshots={s} objects={o} packs={packs} pack_bytes={bytes}"
+                ))
+            }
             ["verify"] => {
                 let (s, o) = maintenance::verify(&mut db)?;
                 Ok(format!("snapshots={s} objects={o}"))

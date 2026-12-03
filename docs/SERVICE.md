@@ -106,17 +106,21 @@ if (!audit.state().equals("done")) throw new java.io.IOException(audit.result())
 ```text
 world-submit INSTANCE JOB saved BACKUP_MODE [automatic|manual NOTE_HEX] [--after JOB_ID]
 world-list INSTANCE CURSOR LIMIT
-world-page INSTANCE PAGE normal|all
-world-snapshot INSTANCE SNAPSHOT_ID
+world-page INSTANCE PAGE normal|all [sizes]
+world-snapshot INSTANCE SNAPSHOT_ID [sizes]
+world-backup-report INSTANCE JOB
 world-admin-submit INSTANCE JOB OP [ARG ...] [--after JOB_ID]
 world-admin-wait INSTANCE JOB MS
 admin INSTANCE health | jobs | cancel JOB | resolve-rollback JOB
 ```
 
 - `NOTE_HEX` 为原始 UTF-8 的十六进制，空备注可写 `-`。省略类型和备注即 `manual` 和空串。带元数据的世界回执在操作字段中回显 `模式 类型 小写十六进制备注`，默认手动空备注仍仅回显模式。原 ID 重发必须匹配规范化后的类型、备注和依赖。
-- `world-page INSTANCE PAGE normal|all`：从第 1 页起，每页 10 条，按 `(created DESC, id DESC)` 排列。`normal` 隐藏回滚保护备份；`all` 包含它。回执 ID 是页码，操作为 `page`、状态为 `done`；解转义后首行是过滤后的总数，余下各行与 `world-snapshot` 的四列格式一致。越过末页只返回总数。单次请求内总数与记录一致，跨页调用不冻结历史。MCDR 默认回滚与列表共用第一条普通记录，仍按配置限制导入备份的回滚。`world-list` 的原有 ID 游标遍历语义不变。
+- `world-page INSTANCE PAGE normal|all`：从第 1 页起，每页 10 条，按 `(created DESC, id DESC)` 排列。`normal` 隐藏回滚保护备份；`all` 包含它。回执 ID 是页码，操作为 `page`、状态为 `done`；解转义后首行是过滤后的总数，余下各行与相同选项的 `world-snapshot` 格式一致。越过末页只返回总数。单次请求内总数与记录一致，跨页调用不冻结历史。MCDR 默认回滚与列表共用第一条普通记录，仍按配置限制导入备份的回滚。`world-list` 的原有 ID 游标遍历语义不变。
 - 后台维护操作 `scrub` / Java `scrubPublishedPacks(job)` 只巡检已发布物理帧，返回 `packs=N physical_frames=M`；与 `verify` 独立。
 - `world-list` 从游标 `0` 开始，取 `id > CURSOR` 的 1 到 256 条。AVP2 回执的 ID 是请求游标，操作为 `list`，成功状态为 `done`。解开 AVP2 转义后，结果首行为下页游标，`-` 表示末页。随后每行四列，用 TAB 分隔 `id / created / kind / note_hex`，备注为空时保留末尾空列。空页只有 `-`。`world-snapshot` 使用同样的四列单行记录，回执 ID 是快照号，操作为 `snapshot`。不存在的 ID、非法参数和仓库忙均以非零退出码返回。
+- `world-page` 与 `world-snapshot` 可追加 `sizes`，在原四列后追加文件数、逻辑字节数（十进制，以 TAB 分隔）。按快照清单里的路径计数，跨页共享或去重的文件块照实际还原长度累加。省略该参数时只读取原四列。
+- `world-backup-report INSTANCE JOB` 的 AVP2 操作为 `backup-report`，状态为 `info`。成功匹配任务时结果为 `SNAPSHOT_ID FILE_COUNT LOGICAL_BYTES PACK_GROWTH_BYTES`（空格分隔）。服务仅保留最近一次可用统计，请核对任务号和快照号。统计未生成或已被替换时结果为 `-`。保存开关和释放请求应按原有 `world-wait` 完成回执处理。
+- 维护操作 `verify-detail` 执行整库 `verify`。`running` 期间的结果可为空、`sqlite`、`plan`、`objects=已完成数/总数`、`snapshots` 或 `refs`，分别用于刚开始、SQLite 检查、准备读取顺序、对象校验、快照根和元数据、引用计数。对象阶段的计数在遍历期间约每五秒更新。`done` 返回 `snapshots=N objects=M packs=P pack_bytes=B`，其中 `B` 是全部已提交分卷字节数。原 `verify` 回执仍为 `snapshots=N objects=M`。
 - `world-admin-submit` 和 `world-admin-wait` 返回 AVP2 六列，操作字段为规范化维护命令（如 `delete 17`）。`done` 表示维护成功，失败原因在结果字段。管理回执仅用于该维护任务。`admin INSTANCE ...` 先核对实例，再返回原有 AV1 控制响应。
 - 离线 CLI 也支持 `backup REPO SOURCE --type manual --note "升级前"` 和 `snapshot-info REPO ID`。原有 `list REPO` 和队列 `list` 继续返回两列编号和时间。
 

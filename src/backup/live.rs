@@ -21,6 +21,8 @@ const POLICY: &str = "live-independent-files.txt";
 
 #[derive(Default)]
 pub(crate) struct LiveIo {
+    files: Cell<u64>,
+    logical_bytes: Cell<u64>,
     capture: Cell<u64>,
     compare: Cell<u64>,
     final_read: Cell<u64>,
@@ -28,6 +30,15 @@ pub(crate) struct LiveIo {
     spool_write: Cell<u64>,
     retries: Cell<u64>,
     discarded: Cell<u64>,
+}
+impl LiveIo {
+    fn included(&self, size: u64) {
+        self.files.set(self.files.get() + 1);
+        self.logical_bytes.set(self.logical_bytes.get() + size);
+    }
+    pub(crate) fn totals(&self) -> (u64, u64) {
+        (self.files.get(), self.logical_bytes.get())
+    }
 }
 impl std::fmt::Display for LiveIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -305,6 +316,7 @@ impl Reader<'_> {
                 && let Some(key) = t.hit(rel, proof, size, region)
             {
                 ensure!(store::exists(self.db, &key)?, "tracked object missing");
+                self.io.included(size);
                 return Ok((
                     key,
                     Witness {
@@ -346,6 +358,7 @@ impl Reader<'_> {
             if let Some(t) = tracker.as_deref_mut() {
                 t.remember(rel.into(), proof, key, region);
             }
+            self.io.included(size);
             return Ok((
                 key,
                 Witness {

@@ -146,26 +146,54 @@ pub fn control(
         ["world-admin-wait", inst, id, ms] => {
             report_job(out, q, inst, id, ms.parse()?, false, changes)
         }
+        ["world-backup-report", inst, id] => {
+            instance(q, inst)?;
+            queue::valid_id(id)?;
+            let report: Option<String> = q.query_row("SELECT v FROM settings WHERE k='last_backup_report' AND EXISTS(SELECT 1 FROM jobs WHERE req=? AND state='done')", [id], |r|r.get(0)).optional()?;
+            let value = report
+                .as_deref()
+                .and_then(|s| s.split_once(' '))
+                .filter(|(req, _)| *req == *id)
+                .map_or("-", |(_, s)| s);
+            emit(out, inst, id, "backup-report", "info", value)
+        }
         ["world-warning", inst, id] => {
             instance(q, inst)?;
             queue::valid_id(id)?;
             let warning: String = q.query_row("SELECT CASE WHEN state='done' THEN coalesce(warning,'') ELSE '' END FROM jobs LEFT JOIN job_warnings USING(req) WHERE req=?", [id], |r| r.get(0))?;
             emit(out, inst, id, "warning", "info", &warning)
         }
-        ["world-snapshot", inst, id] => {
+        ["world-snapshot", inst, id] | ["world-snapshot", inst, id, "sizes"] => {
             instance(q, inst)?;
             let id_num = queue::number(id)?;
             let _lock = store::job_lock(repo, false)?;
             let db = store::open(repo)?;
             let info = store::snapshot_info(&db, id_num)?;
-            emit(out, inst, id, "snapshot", "done", &info.record())?;
+            let row = if args.len() == 4 {
+                maintenance::snapshot_details(&db, info)?
+            } else {
+                info.record()
+            };
+            emit(out, inst, id, "snapshot", "done", &row)?;
             Ok(())
         }
-        ["world-page", inst, page, filter @ ("all" | "normal")] => {
+        ["world-page", inst, page, filter @ ("all" | "normal")]
+        | [
+            "world-page",
+            inst,
+            page,
+            filter @ ("all" | "normal"),
+            "sizes",
+        ] => {
             instance(q, inst)?;
             let n = queue::number(page)?;
             let _lock = store::job_lock(repo, false)?;
-            let result = maintenance::timeline(&mut store::open(repo)?, n, *filter == "all")?;
+            let result = maintenance::timeline(
+                &mut store::open(repo)?,
+                n,
+                *filter == "all",
+                args.len() == 5,
+            )?;
             emit(out, inst, page, "page", "done", &result)
         }
         ["world-list", inst, cursor, limit] => {

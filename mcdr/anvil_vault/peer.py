@@ -3,7 +3,7 @@ import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from mcdreforged.api.all import RAction, RColor, RText, RTextList
 
@@ -18,18 +18,48 @@ def positive(text):
     return int(text)
 
 
+KIND_LABELS = {'automatic': '自动', 'manual': '手动', 'imported': '导入', 'rollback-protection': '回滚保护'}
+
+
+def byte_size(n):
+    if n < 1024:
+        return f'{n} B'
+    value = n
+    for unit in ('KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
+        value /= 1024
+        if value < 1024:
+            return f'{value:.2f} {unit}'
+
+
+def note_text(note):
+    # 备注来自游戏或导入库。将换行、颜色符和控制字符以可见文字显示。
+    return ''.join(c if c.isprintable() and c != '§' else
+                   (r'\u00a7' if c == '§' else ascii(c)[1:-1]) for c in note) or '无备注'
+
+
+def short_note(note, width=48):
+    return note if len(note) <= width else note[:width - 1] + '…'
+
+
 class Snapshot(NamedTuple):
     id: int
     created: int
     kind: str
     note: str
+    files: Optional[int] = None
+    logical_bytes: Optional[int] = None
 
     @classmethod
-    def parse(cls, row):
-        sid, created, kind, note = row.split('\t')
+    def parse(cls, row, sizes=False):
+        columns = row.split('\t')
+        if len(columns) != (6 if sizes else 4):
+            raise ValueError('无效的快照记录')
+        sid, created, kind, note = columns[:4]
+        if sizes and not all(re.fullmatch('[0-9]+', n) for n in columns[4:]):
+            raise ValueError('无效的快照大小统计')
         if kind not in ('automatic', 'manual', 'imported', 'rollback-protection'):
             raise ValueError('未知的快照类型')
-        return cls(positive(sid), int(created), kind, bytes.fromhex(note).decode())
+        return cls(positive(sid), int(created), kind, bytes.fromhex(note).decode(), *map(int, columns[4:]))
 
     def timestamp(self):
         try:
@@ -37,7 +67,7 @@ class Snapshot(NamedTuple):
         except (ValueError, OverflowError, OSError):
             return str(self.created)
 
-    def component(self, prefix, *, interactive=False, can_manage=False):
+    def component(self, prefix, *, interactive=False, can_manage=False, compact=False):
         """创建安全的聊天组件；所有点击只填入命令，不会直接执行写操作。"""
         colors = {
             'automatic': RColor.dark_aqua,
@@ -56,11 +86,20 @@ class Snapshot(NamedTuple):
             delete = RText(' [x]', RColor.red).h('点击填入删除命令；按回车后仍需确认')
             delete.c(RAction.suggest_command, f'{prefix} delete {self.id}')
             parts.extend((restore, delete))
-        parts.extend((
-            RText('  ' + self.timestamp(), RColor.aqua),
-            RText('  ' + self.kind, colors[self.kind]),
-            RText('  ' + repr(self.note), RColor.white),
-        ))
+        if self.logical_bytes is not None:
+            size = byte_size(self.logical_bytes)
+            text = RText('  ' + size, RColor.green)
+            if interactive:
+                text.h(f'{self.files:,} 个文件，共 {self.logical_bytes:,} 字节（还原后的大小）')
+            parts.append(text)
+            if not compact:
+                parts.append(f' / {self.files:,} 个文件')
+        note = note_text(self.note)
+        label = RText(short_note(note) if compact else note, RColor.white if self.note else RColor.gray)
+        if compact and interactive:
+            label.h(note)
+        parts.extend((RText('  ' + self.timestamp(), RColor.aqua),
+                      RText('  ' + KIND_LABELS[self.kind], colors[self.kind]), '  ', label))
         return RTextList(*parts)
 
 
@@ -107,9 +146,21 @@ class Peer:
             raise ValueError('维护告警回执无效')
         return value
 
-    def snapshot(self, sid):
-        state, row = self.message(str(sid), 'snapshot', 'world-snapshot', self.instance, str(sid))
-        item = Snapshot.parse(row)
+    def backup_report(self, request, sid):
+        state, value = self.message(request, 'backup-report', 'world-backup-report', self.instance, request)
+        if state != 'info':
+            raise ValueError('备份统计回执无效')
+        if value == '-':
+            return None
+        fields = value.split(' ')
+        if len(fields) != 4 or fields[0] != str(sid) or not all(re.fullmatch('[0-9]+', n) for n in fields):
+            raise ValueError('备份统计与快照不匹配')
+        return tuple(map(int, fields[1:]))
+
+    def snapshot(self, sid, *, sizes=False):
+        state, row = self.message(str(sid), 'snapshot', 'world-snapshot', self.instance, str(sid),
+                                  *(['sizes'] if sizes else []))
+        item = Snapshot.parse(row, sizes=sizes)
         if state != 'done' or item.id != sid:
             raise ValueError('快照详情与目标不一致')
         return item
@@ -139,16 +190,16 @@ class Peer:
             raise ValueError('没有可回滚的普通备份')
         return items[0]
 
-    def page(self, page, show_all):
+    def page(self, page, show_all, *, sizes=False):
         if page < 1:
             raise ValueError('页码必须为正整数')
         state, data = self.message(str(page), 'page', 'world-page', self.instance, str(page),
-                                   'all' if show_all else 'normal')
+                                   'all' if show_all else 'normal', *(['sizes'] if sizes else []))
         header, *rows = data.split('\n')
         if state != 'done' or not re.fullmatch(r'0|[1-9][0-9]*', header):
             raise ValueError('快照分页回执无效')
         total = int(header)
-        items = [Snapshot.parse(row) for row in rows]
+        items = [Snapshot.parse(row, sizes=sizes) for row in rows]
         if (len(items) != max(0, min(10, total - (page - 1) * 10)) or
                 any((a.created, a.id) <= (b.created, b.id) for a, b in zip(items, items[1:])) or
                 not show_all and any(i.kind == 'rollback-protection' for i in items)):

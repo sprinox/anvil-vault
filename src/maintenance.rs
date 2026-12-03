@@ -46,8 +46,112 @@ pub fn page(
     }
     Ok(false)
 }
+// 一页内共享清单的统计结果。DATA 只查帧原长，不需要解压 MCA 或遍历差分链。
+#[derive(Clone, Copy)]
+struct SizeEntry {
+    kind: u8,
+    files: u64,
+    bytes: u64,
+}
+type SizeCache = std::collections::HashMap<Key, SizeEntry>;
+
+fn size_entry(db: &Connection, key: Key, cache: &mut SizeCache) -> Result<SizeEntry> {
+    // 显式栈避免深目录占满调用栈。尚未完成的页重复出现表示清单有环。
+    enum Visit {
+        Read(Key),
+        Sum(Key, u8, Vec<Key>),
+    }
+    let mut stack = vec![Visit::Read(key)];
+    let mut visiting = std::collections::HashSet::new();
+    let mut frame =
+        db.prepare_cached("SELECT kind,size FROM objects JOIN frames USING(id) WHERE key=?")?;
+    while let Some(task) = stack.pop() {
+        match task {
+            Visit::Read(key) => {
+                if cache.contains_key(&key) {
+                    continue;
+                }
+                let (kind, bytes): (u8, u64) =
+                    frame.query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                if kind == DATA {
+                    cache.insert(
+                        key,
+                        SizeEntry {
+                            kind,
+                            files: 1,
+                            bytes,
+                        },
+                    );
+                    continue;
+                }
+                ensure!(visiting.insert(key), "cyclic snapshot manifest");
+                let (_, raw) = store::load(db, &key)?;
+                let mut children = Vec::new();
+                tree::children(&raw, kind, |_, child| {
+                    children.push(child);
+                    Ok(())
+                })?;
+                // 先处理子节点，再按每个逻辑条目（含重复 key）累加。
+                let sum = stack.len();
+                stack.extend(
+                    children
+                        .iter()
+                        .filter(|k| !cache.contains_key(*k))
+                        .copied()
+                        .map(Visit::Read),
+                );
+                stack.insert(sum, Visit::Sum(key, kind, children));
+            }
+            Visit::Sum(key, kind, children) => {
+                let directory = matches!(kind, DIR | DIR_INDEX);
+                let mut entry = SizeEntry {
+                    kind,
+                    files: u64::from(!directory),
+                    bytes: 0,
+                };
+                for child in children {
+                    let sub = cache.get(&child).context("missing child size")?;
+                    ensure!(tree::legal_edge(kind, sub.kind), "invalid summary edge");
+                    entry.bytes = entry
+                        .bytes
+                        .checked_add(sub.bytes)
+                        .context("snapshot size overflow")?;
+                    if directory {
+                        entry.files = entry
+                            .files
+                            .checked_add(sub.files)
+                            .context("file count overflow")?;
+                    }
+                }
+                visiting.remove(&key);
+                cache.insert(key, entry);
+            }
+        }
+    }
+    Ok(cache[&key])
+}
+fn snapshot_row(
+    db: &Connection,
+    info: store::SnapshotInfo,
+    sizes: bool,
+    cache: &mut SizeCache,
+) -> Result<String> {
+    let mut row = info.record();
+    if sizes {
+        let entry = size_entry(db, info.root, cache)?;
+        ensure!(
+            matches!(entry.kind, DIR | DIR_INDEX),
+            "invalid snapshot root"
+        );
+        row.push_str(&format!("\t{}\t{}", entry.files, entry.bytes));
+    }
+    Ok(row)
+}
+pub fn snapshot_details(db: &Connection, info: store::SnapshotInfo) -> Result<String> {
+    snapshot_row(db, info, true, &mut SizeCache::default())
+}
 /// 一次只返回十条。总数与结果来自同一个读事务；保留 ID 游标接口供流式遍历。
-pub fn timeline(db: &mut Connection, page: i64, all: bool) -> Result<String> {
+pub fn timeline(db: &mut Connection, page: i64, all: bool, sizes: bool) -> Result<String> {
     let offset = page
         .checked_sub(1)
         .filter(|n| *n >= 0)
@@ -65,12 +169,18 @@ pub fn timeline(db: &mut Connection, page: i64, all: bool) -> Result<String> {
         |r| r.get(0),
     )?;
     let mut result = total.to_string();
+    let mut cache = SizeCache::default();
     if offset < total {
         let mut st = tx.prepare(&format!("SELECT id,created,root,seal,kind,note,metadata_seal FROM snapshots{filter} ORDER BY created DESC,id DESC LIMIT 10 OFFSET ?"))?;
         let mut rows = st.query([offset])?;
         while let Some(r) = rows.next()? {
             result.push('\n');
-            result.push_str(&store::checked_snapshot(r)?.record());
+            result.push_str(&snapshot_row(
+                &tx,
+                store::checked_snapshot(r)?,
+                sizes,
+                &mut cache,
+            )?);
         }
     }
     tx.commit()?;
@@ -134,8 +244,16 @@ pub fn verify_with_resources(
     db: &mut Connection,
     resources: crate::resources::WorkerBudget,
 ) -> Result<(u64, u64)> {
+    verify_reporting(db, resources, None)
+}
+
+pub fn verify_reporting(
+    db: &mut Connection,
+    resources: crate::resources::WorkerBudget,
+    report: Option<&dyn Fn(&str)>,
+) -> Result<(u64, u64)> {
     let tx = db.transaction()?;
-    let result = audit_inner(&tx, Some(resources))?;
+    let result = audit_inner(&tx, Some(resources), report)?;
     tx.commit()?;
     Ok(result)
 }
@@ -384,25 +502,36 @@ fn verify_lanes(
 }
 
 pub(crate) fn audit_references(tx: &Connection) -> Result<(u64, u64)> {
-    audit_inner(tx, None)
+    audit_inner(tx, None, None)
 }
 fn audit_inner(
     tx: &Connection,
     resources: Option<crate::resources::WorkerBudget>,
+    report: Option<&dyn Fn(&str)>,
 ) -> Result<(u64, u64)> {
     let payloads = resources.is_some();
     let cache_bytes = resources.map_or(0, |r| r.verify_cache());
     let progress = payloads && std::env::var_os("ANVIL_VERIFY_PROGRESS").is_some();
     if payloads {
+        if let Some(send) = report {
+            send("sqlite");
+        }
         if progress {
             eprintln!("Verify: SQLite integrity and foreign keys");
         }
         let integrity: String = tx.query_one("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(integrity == "ok", "SQLite integrity: {integrity}");
-        ensure!(
-            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
-            "broken foreign key"
-        );
+        // foreign_key_check 返回子表、rowid（无 rowid 的表为空）、父表和约束编号。
+        let mut foreign_keys = tx.prepare("PRAGMA foreign_key_check")?;
+        if let Some(row) = foreign_keys.query([])?.next()? {
+            let child: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            anyhow::bail!("broken foreign key: table={child} rowid={rowid:?} parent={parent}");
+        }
+    }
+    if let Some(send) = report {
+        send("plan");
     }
     tx.execute_batch("CREATE TEMP TABLE tally(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, height INTEGER);INSERT INTO tally(id,n) SELECT id,0 FROM objects;")?;
     if payloads {
@@ -413,11 +542,14 @@ fn audit_inner(
     } else {
         Vec::new()
     };
-    let total: u64 = if progress {
+    let total: u64 = if progress || report.is_some() {
         tx.query_one("SELECT count(*) FROM objects", [], |r| r.get(0))?
     } else {
         0
     };
+    if let Some(send) = report {
+        send(&format!("objects=0/{total}"));
+    }
     let mut tick = std::time::Instant::now();
     if progress {
         eprintln!(
@@ -446,11 +578,15 @@ fn audit_inner(
             let key: Key = r.get(1)?;
             let declared: u8 = r.get(2)?;
             objects += 1;
-            if progress && tick.elapsed().as_secs() >= 5 {
-                eprintln!(
-                    "Verify: {} of {total} objects checked",
-                    objects - 1 - queued as u64
-                );
+            if (progress || report.is_some()) && tick.elapsed().as_secs() >= 5 {
+                // 仍在并行批次里排队的对象不能算作已通过。
+                let checked = objects - 1 - queued as u64;
+                if progress {
+                    eprintln!("Verify: {checked} of {total} objects checked");
+                }
+                if let Some(send) = report {
+                    send(&format!("objects={checked}/{total}"));
+                }
                 tick = std::time::Instant::now();
             }
             if declared == DATA && !lanes.is_empty() {
@@ -508,6 +644,9 @@ fn audit_inner(
         }
         flush_verify(tx, &mut lanes)?;
     }
+    if let Some(send) = report {
+        send("snapshots");
+    }
     snapshots(tx, 1, i64::MAX, |snapshot, _, root| {
         ensure!(tx.prepare_cached("UPDATE tally SET n=n+1 WHERE id=(SELECT id FROM objects WHERE key=? AND kind IN (?,?))")?.execute(params![root,DIR,DIR_INDEX])?==1,"invalid snapshot root");
         if payloads {
@@ -521,11 +660,25 @@ fn audit_inner(
         versions += 1;
         Ok(())
     })?;
-    ensure!(
-        !tx.prepare("SELECT 1 FROM objects JOIN tally USING(id) WHERE refs<>n OR n=0 LIMIT 1")?
-            .exists([])?,
-        "reference count mismatch"
-    );
+    if let Some(send) = report {
+        send("refs");
+    }
+    if let Some((id, stored, counted)) = tx
+        .query_row(
+            "SELECT id,refs,n FROM objects JOIN tally USING(id) WHERE refs<>n OR n=0 LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        anyhow::bail!("reference count mismatch: object {id}, stored={stored}, counted={counted}");
+    }
     tx.execute_batch("DROP TABLE tally")?;
     if payloads {
         tx.execute_batch("DROP TABLE verify_family")?;

@@ -43,6 +43,16 @@ class ComponentTests(unittest.TestCase):
         self.assertNotIn('clickEvent', json.dumps(console.to_json_object()))
         self.assertIn('\\n', console.to_plain_text())
 
+    def test_backup_report_is_bound_to_request_and_snapshot(self):
+        peer = Peer(dict(DEFAULTS, instance='a' * 32))
+        peer.message = Mock(return_value=('info', '8 2 4096 0'))
+        self.assertEqual(peer.backup_report('fresh', 8), (2, 4096, 0))
+        peer.message.assert_called_once_with('fresh', 'backup-report', 'world-backup-report', peer.instance, 'fresh')
+        with self.assertRaises(ValueError):
+            peer.backup_report('fresh', 7)
+        peer.message.return_value = ('info', '-')
+        self.assertIsNone(peer.backup_report('old', 7))
+
     def test_reader_sees_details_but_no_management_actions(self):
         row = Snapshot(8, 100, 'rollback-protection', '')
         component = row.component('!!vault', interactive=True, can_manage=False)
@@ -65,6 +75,7 @@ class LifecycleTests(unittest.TestCase):
         self.rt.peer = Mock(instance=self.cfg['instance'], repo='/repo')
         self.rt.peer.active.return_value = '-'
         self.rt.peer.warning.return_value = ''
+        self.rt.peer.backup_report.return_value = (4, 4096, 256)
         self.rt.peer.snapshot.return_value = Snapshot(1, 100, 'manual', '')
         self.rt.confirm = Mock()
         self.game.execute.side_effect = self.ack
@@ -120,7 +131,8 @@ class LifecycleTests(unittest.TestCase):
             rt.info(SimpleNamespace(is_from_server=True, is_user=False, content=text))
         self.game.execute.side_effect = ack
         _, text = rt.world(self.src)
-        self.assertIn('#7', text)
+        self.assertIn('#7', text.to_plain_text())
+        self.assertIn('4 个文件，共 4.00 KiB，分卷新增 256 B', text.to_plain_text())
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
                          ['save-off', 'save-all flush', 'save-on'])
         self.assertFalse(rt.journal.path.exists())
@@ -174,11 +186,22 @@ class LifecycleTests(unittest.TestCase):
         self.src.reply.assert_called_once()
         self.assertEqual(json.loads(fresh.journal.path.read_text())['phase'], 'prepare')
 
+    def test_missing_size_report_after_release_does_not_hold_world(self):
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        def unavailable(request, sid):
+            self.assertFalse(self.rt.journal.path.exists())
+            self.game.execute.assert_called_with('save-on')
+            raise TransportError('offline')
+        self.rt.peer.backup_report.side_effect = unavailable
+        _, message = self.rt.world(self.src)
+        self.assertIn('备份完成 #7', message.to_plain_text())
+        self.assertIn('统计不可用', message.to_plain_text())
+
     def test_mirror_warning_cannot_block_or_repeat_save_on(self):
         self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
         self.rt.peer.warning.return_value = 'metadata mirror needs repair'
         _, message = self.rt.world(self.src)
-        self.assertIn('mirror needs repair', message)
+        self.assertIn('mirror needs repair', message.to_plain_text())
         self.assertFalse(self.rt.journal.path.exists())
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
                          ['save-off', 'save-all flush', 'save-on'])
@@ -277,6 +300,17 @@ class LifecycleTests(unittest.TestCase):
         self.rt.world(self.src)
         self.game.execute.assert_not_called()
         self.game.start.assert_not_called()
+
+    def test_validate_reports_progress_and_preserves_the_backend_failure(self):
+        self.rt.peer.message.side_effect = [('running', 'objects=120/300'), ('failed', 'object 124: checksum mismatch')]
+        clock = iter(range(0, 600, 35))
+        with patch('anvil_vault.runtime.time.monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(RuntimeError, 'object 124: checksum mismatch'):
+                self.rt.maintenance(self.src)
+        replies = ' '.join(str(call.args[0]) for call in self.src.reply.call_args_list)
+        self.assertIn('对象校验已完成 120 / 300', replies)
+        self.assertNotIn('仓库校验通过', replies)
+        self.assertFalse(self.rt.journal.path.exists())
 
     def test_foreign_confirm_rejected(self):
         self.rt.prompt = {'state': 'open', 'owner': self.src}
