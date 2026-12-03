@@ -81,6 +81,8 @@ fn optional_repo_resolves_from_cwd_without_initializing_or_crossing_repos() -> R
     let done = run(&["ctl", "--repo", "jobs", "wait", "finish", "5000"], true)?;
     assert!(done.contains("\tdone\t"));
     assert!(info?.starts_with("AVP2\t"));
+    let log = fs::read_to_string(cwd.join("jobs/service.log"))?;
+    assert!(log.contains("op=serve ready") && log.contains("request=finish op=stop started"));
     run(&["delete", "--repo", "jobs", "1"], false)?;
     run(&["delete-range", "1", "1"], true)?;
     assert!(run(&["list"], true)?.is_empty());
@@ -92,6 +94,9 @@ fn conflicting_cli_exits_before_reading_source_and_os_releases_lock() -> Result<
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("vault");
     ensure!(cli(&["init"], &repo, &[])?.status.success());
+    let log = repo.join("service.log");
+    let initial = fs::read_to_string(&log)?;
+    assert!(initial.contains("op=init done"));
     let reader = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -109,6 +114,16 @@ fn conflicting_cli_exits_before_reading_source_and_os_releases_lock() -> Result<
     let retry = cli(&["backup"], &repo, &[&missing, Path::new("--strict")])?;
     assert!(retry.status.success());
     assert_eq!(retry.stdout.trim_ascii(), b"1");
+    let appended = fs::read_to_string(log)?;
+    let entries = appended
+        .strip_prefix(&initial)
+        .expect("init log was overwritten");
+    assert!(
+        entries
+            .lines()
+            .any(|l| l.contains("op=backup failed") && l.contains("repository busy"))
+    );
+    assert!(entries.contains("op=backup snapshot=1") && entries.contains("op=backup done"));
     Ok(())
 }
 #[test]
@@ -239,6 +254,7 @@ fn retired_service_state_is_not_read_or_taken_over() -> Result<()> {
     ] {
         let repo = tmp.path().join(format!("with-{marker}"));
         assert!(cli(&["init"], &repo, &[])?.status.success());
+        let log = fs::read(repo.join("service.log"))?;
         fs::write(repo.join(marker), bytes)?;
         for (cmd, arg) in [
             ("ctl", Path::new("health")),
@@ -249,7 +265,8 @@ fn retired_service_state_is_not_read_or_taken_over() -> Result<()> {
             assert!(!out.status.success());
             assert!(String::from_utf8_lossy(&out.stderr).contains(marker));
             assert_eq!(fs::read(repo.join(marker))?, bytes);
-            for name in ["vault.lock", "service-v2.db", "service.log", "service.lock"] {
+            assert_eq!(fs::read(repo.join("service.log"))?, log);
+            for name in ["vault.lock", "service-v2.db", "service.lock"] {
                 assert!(!repo.join(name).try_exists()?, "{cmd} created {name}");
             }
         }

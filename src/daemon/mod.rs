@@ -1,7 +1,7 @@
 mod ipc;
 mod peer;
 mod queue;
-use crate::{backup, codec::Options, maintenance, restore, store, tracking::Tracker};
+use crate::{backup, codec::Options, maintenance, repo_log, restore, store, tracking::Tracker};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -80,12 +80,12 @@ fn finish_mutation<T: ToString>(
     }
 }
 
-fn warn(q: &Connection, id: &str, warning: &str) -> Result<()> {
+fn warn(repo: &Path, q: &Connection, id: &str, warning: &str) -> Result<()> {
     q.execute(
         "INSERT INTO job_warnings VALUES(?,?) ON CONFLICT(req) DO UPDATE SET warning=job_warnings.warning || char(10) || excluded.warning",
         [id, warning],
     )?;
-    eprintln!("request {id}: {warning}");
+    repo_log::record(repo, "WARN", format_args!("request={id} {warning}"));
     Ok(())
 }
 fn reconcile(q: &Connection, repo: &Path, instance: &str) -> Result<()> {
@@ -110,12 +110,14 @@ fn reconcile(q: &Connection, repo: &Path, instance: &str) -> Result<()> {
             let tx = q.unchecked_transaction()?;
             if let Some(err) = mirror {
                 warn(
+                    repo,
                     &tx,
                     &id,
                     &format!("published; metadata mirror needs repair: {err:#}"),
                 )?;
             } else if state != "running" || op.starts_with("delete") {
                 warn(
+                    repo,
                     &tx,
                     &id,
                     "published receipt recovered; inspect prior maintenance failure; use compact for pending reclamation",
@@ -233,7 +235,7 @@ impl Service {
                     request: Some(&request),
                     live_world: true,
                     // 在仓库发布前落入服务队列，崩溃后按原请求恢复成功回执时也能查询告警。
-                    on_source_warning: Some(&|message| warn(q, id, message)),
+                    on_source_warning: Some(&|message| warn(&self.repo, q, id, message)),
                 },
                 metadata,
             );
@@ -346,6 +348,11 @@ impl Service {
                 let receipt = format!("target={target} protection={protection}");
                 // Visible even if the process dies between renames. Running is not a restart grant.
                 queue::finish(q, id, "running", &receipt)?;
+                repo_log::record(
+                    &self.repo,
+                    "INFO",
+                    format_args!("request={id} op=rollback {receipt}"),
+                );
                 #[cfg(test)]
                 tests::checkpoint("after-protection");
                 let stage = self.output("stage", id);
@@ -443,10 +450,7 @@ fn detach_caller_pipes() -> Result<()> {
     Ok(())
 }
 fn start(repo: &Path, args: &[OsString]) -> Result<String> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(repo.join("service.log"))?;
+    let log = repo_log::open(repo).context("open service.log for daemon diagnostics")?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("serve")
         .arg(repo)
@@ -472,7 +476,7 @@ fn start(repo: &Path, args: &[OsString]) -> Result<String> {
         let exit = child.wait()?;
         bail!(
             "server startup failed ({exit}); see {}",
-            repo.join("service.log").display()
+            repo.join(repo_log::FILE).display()
         );
     }
     Ok(ready)
@@ -631,10 +635,15 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         print!("{}", start(&repo, args)?);
         return Ok(());
     }
+    repo_log::operation(&repo, "serve", || serve(&repo, &text))
+}
+
+fn serve(repo: &Path, text: &[&str]) -> Result<()> {
+    let repo = repo.to_path_buf();
     let _owner = singleton(&repo)?;
-    let resume = matches!(text.as_slice(), [_, "--resume"]);
+    let resume = matches!(text, [_, "--resume"]);
     let mut q = queue::open(&repo, !resume)?;
-    let (world, allow_rollback) = match text.as_slice() {
+    let (world, allow_rollback) = match text {
         [inst, "--resume"] => {
             peer::instance(&q, inst)?;
             // 旧服务只记录了世界路径。无法还原其启动开关时，从只备份模式启动。
@@ -692,11 +701,21 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         "INSERT OR REPLACE INTO settings VALUES('allow_rollback',?)",
         [if allow_rollback { "1" } else { "0" }],
     )?;
+    repo_log::record(&s.repo, "INFO", format_args!("op=serve ready"));
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {
         s.tracker.poll();
         if let Some((id, op)) = queue::claim(&mut q)? {
+            let started = std::time::Instant::now();
+            let verb = op.split(' ').next().unwrap_or(&op);
+            if verb != "watch" {
+                repo_log::record(
+                    &s.repo,
+                    "INFO",
+                    format_args!("request={id} op={verb} started"),
+                );
+            }
             let mut warning = None;
             match s.run(&q, &id, &op, &mut warning) {
                 Ok(result) => {
@@ -704,17 +723,39 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                     tests::checkpoint("before-job-result");
                     let tx = q.transaction()?;
                     if let Some(warning) = warning {
-                        warn(&tx, &id, &warning)?;
+                        warn(&s.repo, &tx, &id, &warning)?;
                     }
                     queue::finish(&tx, &id, "done", &result)?;
                     if op.starts_with("rollback ") {
                         peer::clear(&tx, &id)?;
                     }
                     tx.commit()?;
+                    if verb != "watch" {
+                        let summary = if verb.starts_with("backup") {
+                            format!(" snapshot={result}")
+                        } else if verb == "rollback" {
+                            format!(" {result}")
+                        } else {
+                            String::new()
+                        };
+                        repo_log::record(
+                            &s.repo,
+                            "INFO",
+                            format_args!(
+                                "request={id} op={verb} done elapsed_ms={}{summary}",
+                                started.elapsed().as_millis()
+                            ),
+                        );
+                    }
                 }
                 Err(e) => {
                     if peer::fence(&q)?.is_some() {
                         queue::finish(&q, &id, "uncertain", &format!("{e:#}"))?;
+                        repo_log::record(
+                            &s.repo,
+                            "ERROR",
+                            format_args!("request={id} op={verb} uncertain {e:#}"),
+                        );
                         return Err(e.context("rollback fenced; no reload permission issued"));
                     }
                     let state = if e.is::<Unconfirmed>()
@@ -725,6 +766,14 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                         "failed"
                     };
                     queue::finish(&q, &id, state, &format!("{e:#}"))?;
+                    repo_log::record(
+                        &s.repo,
+                        "ERROR",
+                        format_args!(
+                            "request={id} op={verb} {state} elapsed_ms={} {e:#}",
+                            started.elapsed().as_millis()
+                        ),
+                    );
                 }
             }
             if op == "stop" {

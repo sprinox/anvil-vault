@@ -182,7 +182,7 @@ fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<
         "INSERT INTO jobs(req,op,state) VALUES('job','backup','running')",
         [],
     )?;
-    warn(&q, "job", "captured stats")?;
+    warn(tmp.path(), &q, "job", "captured stats")?;
     drop(q);
     let mut q = queue::open(tmp.path(), false)?;
     let get = |q: &mut Connection| -> Result<String> {
@@ -198,9 +198,14 @@ fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<
     };
     assert!(get(&mut q)?.ends_with("\tinfo\t\n"));
     let tx = q.transaction()?;
-    warn(&tx, "job", "mirror needs repair")?;
+    warn(tmp.path(), &tx, "job", "mirror needs repair")?;
     queue::finish(&tx, "job", "done", "7")?;
     tx.commit()?;
+    let log = std::fs::read_to_string(tmp.path().join(repo_log::FILE))?;
+    assert!(
+        log.contains("request=job captured stats")
+            && log.contains("request=job mirror needs repair")
+    );
     assert!(get(&mut q)?.ends_with("\tcaptured stats%0Amirror needs repair\n"));
     Ok(())
 }

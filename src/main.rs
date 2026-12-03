@@ -5,6 +5,7 @@ mod maintenance;
 mod metrics;
 mod prime_import;
 mod region;
+mod repo_log;
 mod resources;
 mod restore;
 mod store;
@@ -132,9 +133,16 @@ fn main() -> Result<()> {
         return result;
     }
     if cmd == "init" && args.is_empty() {
-        return store::init(repo);
+        store::init(repo)?;
+        repo_log::record(repo, "INFO", format_args!("op=init done"));
+        return Ok(());
     }
     store::check_index_header(repo)?;
+    store::require_layout(repo)?;
+    repo_log::operation(repo, cmd, || run_command(cmd, repo, args))
+}
+
+fn run_command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
     let started = std::time::Instant::now();
     let _lock = {
         let _t = metrics::time(&metrics::LOCK_US);
@@ -243,6 +251,7 @@ fn main() -> Result<()> {
                 backup::Tracking::default(),
                 store::SnapshotMetadata::new(kind, note)?,
             )?;
+            repo_log::record(repo, "INFO", format_args!("op=backup snapshot={id}"));
             println!("{id}");
             if cfg.strict {
                 eprintln!("verified reachable content and committed snapshot {id}");

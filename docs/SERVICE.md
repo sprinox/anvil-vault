@@ -15,6 +15,15 @@ anvil-vault ctl REPO health
 
 `start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve [REPO] WORLD`。`REPO` 省略时取当前工作目录下的 `anvil-vault-repo`。**回滚默认启用**；只做备份的部署请显式加 `--no-rollback`（旧脚本如果依靠省略开关来禁用，现在必须修改）。`--allow-rollback` 仍可显式传入，二者不能同时使用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 和 `ctl` 通过本地 Unix Domain Socket `REPO/service.sock` 向常驻 Rust 服务发送命令。Java 示例使用 JDK 17 的 `SocketChannel`，启动和离线恢复使用本地 CLI。`service-v2.db` 持久保存任务、依赖和释放状态。
 
+命令行和常驻服务都把运行日志追加到仓库根目录的 `service.log`，重启后接着写。按 `request=` 可以串起一次服务任务的开始、告警和结果。完成记录带耗时，失败记录带原因，回滚会记下目标快照和保护备份编号。正常的状态轮询会略过。日志目前不自动轮转。
+
+在 PowerShell 中可以实时查看末尾的记录。
+
+```powershell
+Get-Content .\anvil-vault-repo\service.log -Encoding UTF8 -Tail 30 -Wait
+```
+
+
 ### 套接字协议
 
 使用文件系统路径的 `AF_UNIX/SOCK_STREAM`。一个连接发送一个请求，读取一个响应后关闭。两种帧均由 4 字节大端无符号长度和等长正文组成。请求正文是按顺序排列的 UTF-8 参数，参数间用一个零字节分隔，末尾没有额外分隔符。请求 1 至 65536 字节，最多 32 项。例如 `world-info` 的请求头为 `00 00 00 0A`，后接这十个 ASCII 字节。响应长度包含一个状态字节，最大 4 MiB。`00` 后接下文定义的 UTF-8 AVP2 或 AV1 文本，`01` 后接 UTF-8 错误说明。读取时须按长度读满，提前 EOF 表示响应不完整。
