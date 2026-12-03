@@ -175,10 +175,30 @@ fn lzma2(input: &[u8], preset: u32, dict_limit: u32) -> Result<Vec<u8>> {
     Ok(writer.finish()?)
 }
 
-fn zlib(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(level.into()));
-    enc.write_all(bytes)?;
-    Ok(enc.finish()?)
+pub(crate) fn deflate(data: &[u8], level: u8) -> Result<Vec<u8>> {
+    // 每个线程保留最近使用等级的 zlib 工作区。reset 结束当前流，清空字典并返回本区块的输出。
+    type Encoder = ZlibEncoder<Vec<u8>>;
+    thread_local! { static ENCODER: std::cell::RefCell<Option<(u8, Encoder)>> = const { std::cell::RefCell::new(None) }; }
+    ENCODER.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|(previous, _)| *previous != level) {
+            *slot = Some((
+                level,
+                Encoder::new(Vec::new(), Compression::new(level.into())),
+            ));
+        }
+        let (_, encoder) = slot.as_mut().unwrap();
+        let result = encoder
+            .write_all(data)
+            .and_then(|()| encoder.reset(Vec::new()));
+        if result.is_err() {
+            *slot = None;
+        }
+        Ok(result?)
+    })
+}
+pub(crate) fn restore_zlib(data: &[u8], level: u8) -> Result<Vec<u8>> {
+    let _timer = crate::metrics::time(&crate::metrics::RESTORE_ZLIB_US);
+    deflate(data, level)
 }
 fn recipe(payload: &[u8], limit: usize) -> Option<(u8, Vec<u8>)> {
     let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
@@ -200,7 +220,7 @@ fn recipe(payload: &[u8], limit: usize) -> Option<(u8, Vec<u8>)> {
     };
     levels
         .iter()
-        .find_map(|&l| (zlib(&raw, l).ok()?.as_slice() == payload).then_some(l))
+        .find_map(|&l| (deflate(&raw, l).ok()?.as_slice() == payload).then_some(l))
         .map(|l| (l, raw))
 }
 fn transform(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -259,7 +279,7 @@ fn undo(mut src: &[u8], size: usize) -> Result<Vec<u8>> {
         let level = take(&mut src, 1)?[0];
         ensure!(level <= 9, "bad zlib level");
         out.extend_from_slice(take(&mut src, literals)?);
-        let bytes = zlib(take(&mut src, raw)?, level)?;
+        let bytes = restore_zlib(take(&mut src, raw)?, level)?;
         ensure!(bytes.len() == packed, "zlib recipe mismatch");
         out.extend(bytes);
     }

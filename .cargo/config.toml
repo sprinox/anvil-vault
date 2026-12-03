@@ -1,2 +1,6 @@
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Stock zlib 的 x86-64 匹配循环可用非对齐 16 位读取。只在实测过的 MSVC 目标开启。
+CFLAGS_x86_64_pc_windows_msvc = { value = "/DUNALIGNED_OK", force = false }

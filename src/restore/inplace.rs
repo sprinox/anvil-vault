@@ -102,7 +102,7 @@ fn put_file(db: &Connection, dir: &Dir, name: &OsStr, key: Key, workers: usize) 
         }
     };
     let result = (|| -> Result<()> {
-        write_file(db, &mut file, kind, &raw, 0, &mut 0, workers)?;
+        write_file(db, &mut file, kind, &raw, 0, workers)?;
         file.sync_all()?;
         drop(file);
         dir.rename(&temp, dir, name)?;

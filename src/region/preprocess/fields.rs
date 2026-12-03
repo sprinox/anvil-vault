@@ -20,12 +20,25 @@ pub(super) struct Field {
 pub(crate) struct Plan {
     // A piece follows `gap` bytes of untouched NBT from shell.
     pieces: Vec<(u32, u8, u32)>,
-    #[serde(serialize_with = "crate::region::write_bytes")]
+    #[serde(
+        serialize_with = "crate::region::write_bytes",
+        deserialize_with = "crate::region::read_bytes"
+    )]
     shell: Vec<u8>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct FieldBytes(
+    #[serde(
+        serialize_with = "crate::region::write_bytes",
+        deserialize_with = "crate::region::read_bytes"
+    )]
+    Vec<u8>,
+);
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Pool {
-    lanes: [Vec<Vec<u8>>; PACKED + 1],
+    lanes: [Vec<FieldBytes>; PACKED + 1],
     // 当前帧在五个保留通道上各写一个零长度。按长度直接拒绝，绝不解码旧载荷。
     #[serde(deserialize_with = "empty_lanes")]
     reserved: [u64; 5],
@@ -65,11 +78,11 @@ impl Builder {
             let items = &mut self.pool.lanes[lane];
             let key = (lane as u8, blake3::hash(value));
             let id = match self.index.get(&key) {
-                Some(&id) if items[id as usize] == value => id,
+                Some(&id) if items[id as usize].0 == value => id,
                 _ => {
                     let id = items.len() as u32;
                     self.bytes += value.len();
-                    items.push(value.to_vec());
+                    items.push(FieldBytes(value.to_vec()));
                     self.index.insert(key, id);
                     id
                 }
@@ -98,6 +111,7 @@ impl Pool {
                 .lanes
                 .get(lane)
                 .and_then(|v| v.get(id as usize))
+                .map(|field| &field.0)
                 .context("invalid field reference")?;
             size = size
                 .checked_add(value.len())
@@ -125,7 +139,7 @@ mod tests {
             assert!(pool.join(plan).is_err());
         }
         let mut pool = pool;
-        pool.lanes[LIGHT].push(vec![7; 8]);
+        pool.lanes[LIGHT].push(FieldBytes(vec![7; 8]));
         let plan = Plan {
             pieces: vec![(2, LIGHT as u8, 0)],
             shell: vec![0],

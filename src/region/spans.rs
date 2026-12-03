@@ -7,7 +7,10 @@ use std::collections::HashMap;
 pub struct Spans {
     // For each copy: first consume `gap` literals, then copy `len` bytes at `old`.
     pub(crate) copies: Vec<(u32, u32, u32)>,
-    #[serde(serialize_with = "crate::region::write_bytes")]
+    #[serde(
+        serialize_with = "crate::region::write_bytes",
+        deserialize_with = "crate::region::read_bytes"
+    )]
     pub(crate) literals: Vec<u8>,
 }
 

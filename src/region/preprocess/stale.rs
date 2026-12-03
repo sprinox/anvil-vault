@@ -7,7 +7,10 @@ pub(super) struct Stale {
     slot: u16,
     level: u8,
     raw_size: u32,
-    #[serde(serialize_with = "crate::region::write_bytes")]
+    #[serde(
+        serialize_with = "crate::region::write_bytes",
+        deserialize_with = "crate::region::read_bytes"
+    )]
     delta: Vec<u8>,
 }
 
@@ -107,7 +110,7 @@ pub(super) fn restore(data: &mut [u8], records: Vec<Stale>) -> Result<()> {
                 && nbt::coordinates(&raw) == Some(pos),
             "invalid stale prediction"
         );
-        let compressed = deflate(&raw, r.level)?;
+        let compressed = crate::region::restore_zlib(&raw, r.level)?;
         ensure!(compressed.len() == range.len(), "stale length mismatch");
         previous_end = range.end;
         data[range].copy_from_slice(&compressed);

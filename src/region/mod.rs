@@ -11,16 +11,24 @@ pub const MAX_WIRE: usize = 64 << 20;
 pub fn valid(data: &[u8]) -> bool {
     Region::ranges(data).is_some()
 }
-use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
+use crate::codec::{deflate, restore_zlib};
+use flate2::bufread::ZlibDecoder;
+#[cfg(test)]
+use flate2::{Compression, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Read, Write},
-    ops::Range,
-};
+use std::{io::Read, ops::Range};
+
+#[cfg(test)]
+use std::io::Write;
 
 // bincode 对字节串和 u8 序列使用相同的长度前缀。整段交给 writer，可以一次复制。
 fn write_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(bytes)
+}
+
+// MCA 帧始终从有界切片解析。先取得合法长度的子切片，再一次复制到结果缓冲区。
+fn read_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    <&[u8]>::deserialize(d).map(<[u8]>::to_vec)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,7 +36,7 @@ struct Patch {
     prefix: usize,
     suffix: usize,
     xor: bool,
-    #[serde(serialize_with = "write_bytes")]
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
     middle: Vec<u8>,
 }
 
@@ -60,6 +68,9 @@ impl Patch {
             {
                 *x ^= y;
             }
+        }
+        if self.prefix == 0 && self.suffix == 0 {
+            return Ok(self.middle);
         }
         let mut result = Vec::with_capacity(self.prefix + self.middle.len() + self.suffix);
         result.extend_from_slice(&base[..self.prefix]);
@@ -118,27 +129,6 @@ fn inflate(payload: &[u8]) -> Option<Vec<u8>> {
     let mut decoder = ZlibDecoder::new(payload);
     (&mut decoder).take(LIMIT + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= LIMIT && decoder.total_in() == payload.len() as u64).then_some(out)
-}
-fn deflate(data: &[u8], level: u8) -> Result<Vec<u8>> {
-    // 每个线程保留最近使用等级的 zlib 工作区。reset 结束当前流，清空字典并返回本区块的输出。
-    type Encoder = ZlibEncoder<Vec<u8>>;
-    thread_local! { static ENCODER: std::cell::RefCell<Option<(u8, Encoder)>> = const { std::cell::RefCell::new(None) }; }
-    ENCODER.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|(previous, _)| *previous != level) {
-            *slot = Some((
-                level,
-                Encoder::new(Vec::new(), Compression::new(level.into())),
-            ));
-        }
-        let (_, encoder) = slot.as_mut().unwrap();
-        let result = encoder
-            .write_all(data)
-            .and_then(|()| encoder.reset(Vec::new()));
-        if result.is_err() {
-            *slot = None;
-        }
-        Ok(result?)
-    })
 }
 fn exact_recipe(payload: &[u8]) -> Option<(u8, Vec<u8>)> {
     let _t = crate::metrics::time(&crate::metrics::EXACT_RECIPE_US);
@@ -403,7 +393,7 @@ fn restore_slots(
                 ensure!(k <= 9, "invalid time compression level");
                 neighbor = inflate(bytes).context("invalid time stream")?;
                 preprocess::times::apply(&mut neighbor, &edits)?;
-                deflate(&neighbor, k)?
+                restore_zlib(&neighbor, k)?
             }
 
             Record::TemporalSpans(k, spans) => {
@@ -411,7 +401,7 @@ fn restore_slots(
                     anyhow::bail!("span base is not zlib")
                 };
                 neighbor = spans.apply(&inflate(old).context("invalid span base")?)?;
-                deflate(&neighbor, k)?
+                restore_zlib(&neighbor, k)?
             }
             Record::Recipe(k, pred, p) => {
                 let temporal;
@@ -425,7 +415,7 @@ fn restore_slots(
                     }
                 };
                 neighbor = p.apply(previous)?;
-                deflate(&neighbor, k)?
+                restore_zlib(&neighbor, k)?
             }
         };
         ensure!(
@@ -551,13 +541,56 @@ fn bulk_byte_lanes_match_sequence_encoding() -> Result<()> {
     use bincode::Options;
     #[derive(Serialize)]
     struct Lane<'a>(#[serde(serialize_with = "write_bytes")] &'a [u8]);
+    #[derive(Deserialize)]
+    struct OwnedLane(#[serde(deserialize_with = "read_bytes")] Vec<u8>);
     for len in [0, 1, 250, 251, 65535, 65536] {
         let v: Vec<u8> = (0..len).map(|i| i as u8).collect();
         let var = bincode::DefaultOptions::new().with_varint_encoding();
         let bytes = var.serialize(&Lane(&v))?;
         assert_eq!(bytes, var.serialize(&v)?);
         assert_eq!(var.deserialize::<Vec<u8>>(&bytes)?, v);
-        assert_eq!(bincode::serialize(&Lane(&v))?, bincode::serialize(&v)?);
+        assert_eq!(var.deserialize::<OwnedLane>(&bytes)?.0, v);
+        assert!(
+            var.deserialize::<OwnedLane>(&bytes[..bytes.len() - 1])
+                .is_err()
+        );
+        let fixed = bincode::serialize(&v)?;
+        assert_eq!(bincode::serialize(&Lane(&v))?, fixed);
+        assert_eq!(bincode::deserialize::<OwnedLane>(&fixed)?.0, v);
+    }
+    assert!(bincode::deserialize::<OwnedLane>(&u64::MAX.to_le_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn restored_zlib_matches_reference_streams() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    // 旧构建的原版 zlib 1.4 用 compress2 一次压缩所得 SHA-256，覆盖短匹配、长匹配和窗口滑动。
+    let mut pattern: Vec<_> = (0..=255u8).cycle().take(256 * 7).collect();
+    pattern.extend(b"ABCD".repeat(2048));
+    let raw = pattern.repeat(5);
+    for (level, expected) in [
+        (
+            1,
+            "07c170180bd5e54349a2205b586116240b866f656d7f5efe02bd188d29e82442",
+        ),
+        (
+            3,
+            "8e278008978b59515c23b77610ece2d267edd9af8ffdd339abaf0c8f4de4789d",
+        ),
+        (
+            6,
+            "dd25ac95f062a4bf98e38072b6bee0f8de4ee74e7928d08352ad7dce744ad3ef",
+        ),
+        (
+            9,
+            "7e03cbbba5196a332678ec96dbc2f0f15ab017a78599acd25d45f297660c6a89",
+        ),
+    ] {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(restore_zlib(&raw, level)?)),
+            expected
+        );
     }
     Ok(())
 }

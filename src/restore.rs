@@ -18,18 +18,16 @@ fn write_file(
     kind: u8,
     page: &[u8],
     depth: u16,
-    written: &mut u64,
     max_workers: usize,
 ) -> Result<()> {
     ensure!(depth < 20, "file manifest too deep");
     if kind == DATA {
         file.write_all(page)?;
-        *written += page.len() as u64;
         return Ok(());
     }
     ensure!(matches!(kind, FILE | FILE_INDEX), "expected file manifest");
-    // Bytes already restored are a lower bound on save size, even without trusting a size hint.
-    let workers = (((*written / (16 << 20)) + 1).min(4) as usize).min(max_workers);
+    // 一页的块键数已知。较长的文件从第一页即可并行，小页留在当前线程。
+    let workers = (page.len() / size_of::<Key>()).div_ceil(4).min(max_workers);
     if kind == FILE && workers > 1 {
         let mut keys = Vec::new();
         tree::children(page, FILE, |_, key| {
@@ -49,7 +47,6 @@ fn write_file(
                         .map_err(|_| anyhow::anyhow!("decoder thread stopped"))??;
                     ensure!(child == DATA, "invalid file block");
                     file.write_all(&bytes)?;
-                    *written += bytes.len() as u64;
                 }
                 Ok(())
             })?;
@@ -59,7 +56,7 @@ fn write_file(
     tree::children(page, kind, |_, key| {
         let (child, bytes) = store::load(db, &key)?;
         ensure!(tree::legal_edge(kind, child), "invalid file edge");
-        write_file(db, file, child, &bytes, depth + 1, written, max_workers)
+        write_file(db, file, child, &bytes, depth + 1, max_workers)
     })
 }
 struct DirectoryPage {
@@ -97,7 +94,6 @@ fn directory(
     // 每层只保留一个有界清单页。不要在系统栈上嵌套数据库解码、文件 I/O 和目录回调。
     let mut stack = vec![DirectoryPage::new(kind, page, 0, 0)?];
     let mut path = root.to_owned();
-    let mut ordinary_written = 0;
     let mut pending_regions = 0;
     store::region_queue::run(
         workers,
@@ -155,16 +151,8 @@ fn directory(
                                 .with_context(|| dest.display().to_string())?;
                             // 避免普通块和区域队列同时各开满一组工作线程。
                             let spare = workers.saturating_sub(pending_regions).max(1);
-                            write_file(
-                                db,
-                                &mut file,
-                                child,
-                                &bytes,
-                                0,
-                                &mut ordinary_written,
-                                spare,
-                            )
-                            .with_context(|| dest.display().to_string())?;
+                            write_file(db, &mut file, child, &bytes, 0, spare)
+                                .with_context(|| dest.display().to_string())?;
                             file.flush()?;
                         }
                         _ => bail!("unexpected child type"),
@@ -180,6 +168,7 @@ fn directory(
     )
 }
 fn write_region(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let _timer = crate::metrics::time(&crate::metrics::RESTORE_REGION_WRITE_US);
     let mut file = File::create_new(dest).with_context(|| dest.display().to_string())?;
     file.write_all(bytes)?;
     file.flush()?;

@@ -25,7 +25,7 @@ struct Frame {
 
 #[derive(Serialize, Deserialize)]
 enum Body {
-    Literal(#[serde(serialize_with = "write_bytes")] Vec<u8>),
+    Literal(#[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")] Vec<u8>),
     Reserved, // 保留磁盘枚举编号 1，不解释其载荷。
     Linear(Box<linear::LinearLayout>, Box<Lanes>),
     Fields(Box<linear::LinearLayout>, Box<Lanes>, Box<fields::Pool>),
@@ -40,22 +40,22 @@ enum Body {
 #[derive(Default, Serialize, Deserialize)]
 struct Lanes {
     records: Vec<Control>,
-    #[serde(serialize_with = "write_bytes")]
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
     text: Vec<u8>,
-    #[serde(serialize_with = "write_bytes")]
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
     xor: Vec<u8>,
-    #[serde(serialize_with = "write_bytes")]
+    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
     opaque: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Layout {
-    Dense(#[serde(serialize_with = "write_bytes")] Vec<u8>),
+    Dense(#[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")] Vec<u8>),
     Sparse {
         size: usize,
-        #[serde(serialize_with = "write_bytes")]
+        #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
         mask: Vec<u8>,
-        #[serde(serialize_with = "write_bytes")]
+        #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
         values: Vec<u8>,
     },
 }
@@ -295,11 +295,13 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
     } else {
         anyhow::bail!("unsupported MCA frame format")
     };
+    let wire_timer = crate::metrics::time(&crate::metrics::RESTORE_REGION_WIRE_US);
     let f: Frame = bincode::DefaultOptions::new()
         .with_varint_encoding()
         .with_limit(MAX_WIRE as u64)
         .reject_trailing_bytes()
         .deserialize(bytes)?;
+    drop(wire_timer);
     ensure!(f.size <= MAX_MCA, "MCA exceeds filter limit");
     ensure!(
         f.base == base.map(|b| *blake3::hash(b).as_bytes()),
