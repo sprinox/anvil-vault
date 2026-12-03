@@ -3,7 +3,6 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::io::Write;
 use std::{
     path::Path,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -229,7 +228,12 @@ pub fn enqueue(
     tx.commit()?;
     Ok((op, s, r))
 }
-pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Result<()> {
+pub fn control(
+    out: &mut dyn Write,
+    db: &mut Connection,
+    args: &[&str],
+    changes: &super::Changes,
+) -> Result<()> {
     match args {
         ["stop"] => {
             let id: String =
@@ -237,7 +241,10 @@ pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Resul
                     r.get(0)
                 })?;
             match enqueue(db, &id, &["stop"], None) {
-                Ok((_, state, result)) => emit(out, &id, &state, &result),
+                Ok((_, state, result)) => {
+                    changes.notify();
+                    emit(out, &id, &state, &result)
+                }
                 Err(err) => {
                     // 重复 stop 时返回正在排空队列的同一请求号。
                     let active: Option<String> = db.query_row("SELECT req FROM jobs WHERE op='stop' AND (SELECT v FROM settings WHERE k='accepting')='0' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).optional()?;
@@ -249,6 +256,7 @@ pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Resul
         }
         ["submit", id, rest @ ..] => {
             let (_, state, result) = enqueue(db, id, rest, None)?;
+            changes.notify();
             emit(out, id, &state, &result)
         }
         ["status", id] => {
@@ -265,16 +273,18 @@ pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Resul
             ensure!(ms <= 30000, "maximum wait is 30000 ms");
             let start = Instant::now();
             loop {
+                let seen = changes.generation();
                 let (s, r) = line(db, id)?;
-                if !matches!(s.as_str(), "queued" | "waiting" | "running") {
+                if !matches!(s.as_str(), "queued" | "waiting" | "running")
+                    || start.elapsed() >= Duration::from_millis(ms)
+                {
                     emit(out, id, &s, &r)?;
                     return Ok(());
                 }
-                if start.elapsed() >= Duration::from_millis(ms) {
-                    emit(out, id, &s, &r)?;
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(50));
+                changes.wait(
+                    seen,
+                    Duration::from_millis(ms).saturating_sub(start.elapsed()),
+                );
             }
         }
         ["cancel", id] => {
@@ -286,6 +296,7 @@ pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Resul
                 changed == 1,
                 "only queued or waiting non-stop jobs can be cancelled"
             );
+            changes.notify();
             emit(out, id, "cancelled", "")?;
             Ok(())
         }
@@ -307,7 +318,7 @@ pub fn control(out: &mut dyn Write, db: &mut Connection, args: &[&str]) -> Resul
         ),
     }
 }
-pub fn claim(db: &mut Connection) -> Result<Option<(String, String)>> {
+pub fn claim(db: &mut Connection, changes: &super::Changes) -> Result<Option<(String, String)>> {
     let first = "SELECT req FROM jobs WHERE state='queued' ORDER BY seq LIMIT 1";
     if !db.prepare_cached(first)?.exists([])? {
         return Ok(None);
@@ -320,6 +331,7 @@ pub fn claim(db: &mut Connection) -> Result<Option<(String, String)>> {
     if dep.is_some_and(|state| state != "done") {
         finish(&tx, &id, "skipped", "prerequisite did not succeed")?;
         tx.commit()?;
+        changes.notify();
         return Ok(None);
     }
     if op.starts_with("backup") || op.starts_with("rollback ") {

@@ -11,18 +11,24 @@ pub const MAX_WIRE: usize = 64 << 20;
 pub fn valid(data: &[u8]) -> bool {
     Region::ranges(data).is_some()
 }
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     ops::Range,
 };
 
+// bincode 对字节串和 u8 序列使用相同的长度前缀。整段交给 writer，可以一次复制。
+fn write_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Patch {
     prefix: usize,
     suffix: usize,
     xor: bool,
+    #[serde(serialize_with = "write_bytes")]
     middle: Vec<u8>,
 }
 
@@ -108,6 +114,7 @@ impl Region {
 fn inflate(payload: &[u8]) -> Option<Vec<u8>> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     let mut out = Vec::new();
+    // 输入切片本身就是 BufRead，直接交给 zlib，省去每个区块的中转缓冲。
     let mut decoder = ZlibDecoder::new(payload);
     (&mut decoder).take(LIMIT + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= LIMIT && decoder.total_in() == payload.len() as u64).then_some(out)
@@ -536,5 +543,60 @@ fn reused_zlib_streams_match_independent_encoders() -> Result<()> {
             assert_eq!(deflate(data, level)?, reference.finish()?);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bulk_byte_lanes_match_sequence_encoding() -> Result<()> {
+    use bincode::Options;
+    #[derive(Serialize)]
+    struct Lane<'a>(#[serde(serialize_with = "write_bytes")] &'a [u8]);
+    for len in [0, 1, 250, 251, 65535, 65536] {
+        let v: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let var = bincode::DefaultOptions::new().with_varint_encoding();
+        let bytes = var.serialize(&Lane(&v))?;
+        assert_eq!(bytes, var.serialize(&v)?);
+        assert_eq!(var.deserialize::<Vec<u8>>(&bytes)?, v);
+        assert_eq!(bincode::serialize(&Lane(&v))?, bincode::serialize(&v)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn slice_inflater_agrees_with_buffered_reader() -> Result<()> {
+    // 历史 MCA 可能带有拖尾、短流或坏校验值。保持已有配方的判定边界。
+    fn buffered(payload: &[u8]) -> Option<Vec<u8>> {
+        let mut decoder = flate2::read::ZlibDecoder::new(payload);
+        let mut out = Vec::new();
+        (&mut decoder)
+            .take((8 << 20) + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        (out.len() <= 8 << 20 && decoder.total_in() == payload.len() as u64).then_some(out)
+    }
+    let mut seed = 1u32;
+    let raw: Vec<_> = (0..65536)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut payload = deflate(&raw, 6)?;
+    for end in [
+        0,
+        1,
+        2,
+        32767,
+        32768,
+        32769,
+        payload.len() - 1,
+        payload.len(),
+    ] {
+        assert_eq!(inflate(&payload[..end]), buffered(&payload[..end]));
+    }
+    payload.push(1);
+    assert_eq!(inflate(&payload), buffered(&payload));
+    payload[2] ^= 255;
+    assert_eq!(inflate(&payload), buffered(&payload));
     Ok(())
 }

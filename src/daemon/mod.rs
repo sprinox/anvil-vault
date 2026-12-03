@@ -10,9 +10,35 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
+
+// 每个服务实例只唤醒自己的线程。先取代数再查数据库，覆盖查询和休眠之间的提交。
+#[derive(Default)]
+struct Changes {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+impl Changes {
+    fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap()
+    }
+    fn notify(&self) {
+        let mut value = self.generation.lock().unwrap();
+        *value = value.wrapping_add(1);
+        self.changed.notify_all();
+    }
+    fn wait(&self, seen: u64, timeout: Duration) {
+        let guard = self.generation.lock().unwrap();
+        drop(
+            self.changed
+                .wait_timeout_while(guard, timeout, |value| *value == seen)
+                .unwrap(),
+        );
+    }
+}
 
 const ROLLBACK_DISABLED: &str = "rollback disabled (--no-rollback)";
 
@@ -223,6 +249,7 @@ impl Service {
             if op.contains("full") {
                 self.tracker.reset();
             }
+            let start = crate::metrics::online_sample();
             let result = backup::tracked(
                 &mut db,
                 &self.repo,
@@ -239,6 +266,13 @@ impl Service {
                 },
                 metadata,
             );
+            if let (Some(before), Some(after)) = (start, crate::metrics::online_sample()) {
+                let [capture, wait, recipe, outer, score, commit, lookahead] =
+                    std::array::from_fn(|i| after[i] - before[i]);
+                eprintln!(
+                    "online_stats request={id} capture_us={capture} region_wait_us={wait} recipe_us={recipe} outer_us={outer} score_us={score} commit_us={commit} lookaheads={lookahead}"
+                );
+            }
             if result.is_err() {
                 self.parents = store::RegionParents::for_service();
                 self.tracker.reset();
@@ -496,6 +530,7 @@ fn dispatch(
     args: &[&str],
     out: &mut dyn Write,
     rollback_policy: Option<bool>,
+    changes: &Changes,
 ) -> Result<()> {
     let online = rollback_policy.is_some();
     if !online && args == ["stop"] {
@@ -535,6 +570,7 @@ fn dispatch(
                     repo,
                     &["world-info"],
                     rollback_policy.unwrap(),
+                    changes,
                 )
             }
         }
@@ -553,9 +589,10 @@ fn dispatch(
             repo,
             args,
             rollback_policy.context("world command requires a live daemon")?,
+            changes,
         ),
-        ["wait", id, ..] if !online => queue::control(out, &mut db, &["status", id]),
-        _ => queue::control(out, &mut db, args),
+        ["wait", id, ..] if !online => queue::control(out, &mut db, &["status", id], changes),
+        _ => queue::control(out, &mut db, args, changes),
     }
 }
 pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
@@ -605,7 +642,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         if offline_command(&text)
             && let Ok(_lock) = singleton(&repo)
         {
-            return dispatch(&repo, &text, &mut out, None);
+            return dispatch(&repo, &text, &mut out, None, &Changes::default());
         }
         return match ipc::call(&repo, &text) {
             Ok(reply) => Ok(out.write_all(&reply)?),
@@ -615,7 +652,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                 // stop 已持久提交时监听器可能刚关闭，等服务释放锁再读终态。
                 for _ in 0..25 {
                     if let Ok(_lock) = singleton(&repo) {
-                        return dispatch(&repo, &text, &mut out, None);
+                        return dispatch(&repo, &text, &mut out, None, &Changes::default());
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -696,7 +733,8 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
         instance,
         allow_rollback,
     };
-    let _ipc = ipc::Server::start(&s.repo, allow_rollback)?;
+    let changes = Arc::new(Changes::default());
+    let _ipc = ipc::Server::start(&s.repo, allow_rollback, changes.clone())?;
     q.execute(
         "INSERT OR REPLACE INTO settings VALUES('allow_rollback',?)",
         [if allow_rollback { "1" } else { "0" }],
@@ -705,8 +743,9 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
     println!("AV1\t-\tready\t{}", std::process::id());
     std::io::stdout().flush()?;
     loop {
+        let seen = changes.generation();
         s.tracker.poll();
-        if let Some((id, op)) = queue::claim(&mut q)? {
+        if let Some((id, op)) = queue::claim(&mut q, &changes)? {
             let started = std::time::Instant::now();
             let verb = op.split(' ').next().unwrap_or(&op);
             if verb != "watch" {
@@ -730,6 +769,7 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
                         peer::clear(&tx, &id)?;
                     }
                     tx.commit()?;
+                    changes.notify();
                     if verb != "watch" {
                         let summary = if verb.starts_with("backup") {
                             format!(" snapshot={result}")
@@ -751,6 +791,7 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
                 Err(e) => {
                     if peer::fence(&q)?.is_some() {
                         queue::finish(&q, &id, "uncertain", &format!("{e:#}"))?;
+                        changes.notify();
                         repo_log::record(
                             &s.repo,
                             "ERROR",
@@ -766,6 +807,7 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
                         "failed"
                     };
                     queue::finish(&q, &id, state, &format!("{e:#}"))?;
+                    changes.notify();
                     repo_log::record(
                         &s.repo,
                         "ERROR",
@@ -780,7 +822,8 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
                 break;
             }
         } else {
-            thread::sleep(Duration::from_millis(75));
+            // 保留空闲时的目录监听轮询周期。
+            changes.wait(seen, Duration::from_millis(75));
         }
     }
     Ok(())

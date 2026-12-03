@@ -7,6 +7,7 @@ pub(super) struct Stale {
     slot: u16,
     level: u8,
     raw_size: u32,
+    #[serde(serialize_with = "crate::region::write_bytes")]
     delta: Vec<u8>,
 }
 

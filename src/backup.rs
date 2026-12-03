@@ -277,6 +277,7 @@ pub(crate) struct RegionQueue<'s, 'env> {
     batch_size: usize,
     burst_budget: Option<crate::resources::WorkerBudget>,
     observed_regions: usize,
+    tried_pair: bool,
     observed_bytes: usize,
     staged: Option<RegionJob>,
     running: std::collections::VecDeque<(Key, usize, RegionState)>,
@@ -306,6 +307,7 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             batch_size: cfg.region_workers,
             burst_budget: None,
             observed_regions: 0,
+            tried_pair: false,
             observed_bytes: 0,
             staged: None,
             running: Default::default(),
@@ -332,15 +334,30 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         assert!(self.len() < slots || self.can_look_ahead());
     }
 
+    // Encoding 的输入和工作区按整槽计费，已完成帧、尚未交付的输入按缓冲容量计费。
+    // 只认协调线程收过的完成消息，尚在通道里的结果仍占整槽。
+    fn occupied_slots(&self, slot_mib: usize) -> usize {
+        let (_, region_mib) = self.cfg.encoder_slots_mib();
+        let mut retained = self.staged.as_ref().map_or(0, |job| {
+            job.raw.capacity() + job.base.as_ref().map_or(0, |(_, base)| base.buffer_bytes())
+        });
+        for (_, _, state) in &self.running {
+            retained += match state {
+                RegionState::Encoding(_) => region_mib << 20,
+                RegionState::Ready(frame) => frame.bytes.capacity(),
+            };
+        }
+        retained.div_ceil(slot_mib << 20)
+    }
+
     fn block_options(&self) -> Options {
-        let (block, region) = self.cfg.encoder_slots_mib();
-        let workers = self
-            .cfg
-            .workers
-            .saturating_sub(self.running.len() * region.div_ceil(block))
-            .max(1);
+        let (block, _) = self.cfg.encoder_slots_mib();
         Options {
-            workers,
+            workers: self
+                .cfg
+                .workers
+                .saturating_sub(self.occupied_slots(block))
+                .max(1),
             ..self.cfg
         }
     }
@@ -357,23 +374,33 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
     }
 
     fn observe_region(&mut self, bytes: usize) {
-        // 到这里已经排除了未改文件、重复键和布局损坏的 MCA。每次快照最多采样一次内存。
+        // 到这里已经排除了未改文件、重复键和布局损坏的 MCA。
         let Some(mut budget) = self.burst_budget else {
             return;
         };
         self.observed_regions += 1;
         self.observed_bytes = self.observed_bytes.saturating_add(bytes);
-        if self.observed_regions < crate::resources::AUTO_REGION_SLOTS
-            || self.observed_bytes < 16 << 20
+        // 两个大区域已值得交叠编码。多区域阶段再按当时的可用内存申请其余名额。
+        let slots = if self.observed_regions >= crate::resources::AUTO_REGION_SLOTS
+            && self.observed_bytes >= 16 << 20
         {
+            self.burst_budget = None;
+            crate::resources::AUTO_REGION_SLOTS
+        } else if !self.tried_pair
+            && self.cfg.region_workers == 1
+            && self.observed_regions >= 2
+            && self.observed_bytes >= 8 << 20
+        {
+            self.tried_pair = true;
+            2
+        } else {
             return;
-        }
-        self.burst_budget = None;
+        };
         let Some(free) = crate::resources::available_mib() else {
             return;
         };
         let cache = budget.cache_bytes;
-        budget.tune_region_budget(self.cfg.encoder_slots_mib().1, self.observed_regions, free);
+        budget.tune_region_budget(self.cfg.encoder_slots_mib().1, slots, free);
         let slots = budget.encoding_options(self.cfg).region_workers;
         // 已分配的父缓存继续计入预算。
         if budget.cache_bytes == cache && slots > self.cfg.region_workers {
@@ -531,7 +558,7 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
             let lanes = self
                 .cfg
                 .recipe_workers
-                .saturating_sub(self.running.len())
+                .saturating_sub(self.occupied_slots(self.cfg.encoder_slots_mib().1))
                 .max(1);
             self.start(job, lanes)?;
         }
@@ -540,6 +567,47 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn ready_frames_share_memory_budget_without_reserving_encoder_threads() {
+    std::thread::scope(|scope| {
+        let cfg = Options {
+            workers: 12,
+            region_workers: 3,
+            ..Options::default()
+        };
+        let mut q = RegionQueue::new(scope, cfg, None, None);
+        let (worker, _rx) = std::sync::mpsc::channel();
+        q.running
+            .push_back(([0; 32], 1, RegionState::Encoding(worker)));
+        for n in 1..=2 {
+            q.running.push_back((
+                [n; 32],
+                1,
+                RegionState::Ready(Frame {
+                    bytes: vec![0; 32],
+                    tag: 13,
+                    inner: 32,
+                }),
+            ));
+        }
+        let (block, region) = cfg.encoder_slots_mib();
+        assert_eq!(
+            q.block_options().workers,
+            cfg.workers - (region + 1).div_ceil(block)
+        );
+        assert_eq!(q.occupied_slots(region), 2);
+        q.staged = Some(RegionJob {
+            key: [3; 32],
+            raw: Vec::with_capacity(block << 20),
+            base: None,
+        });
+        assert_eq!(
+            q.block_options().workers,
+            cfg.workers - (region + block + 1).div_ceil(block)
+        );
+    });
 }
 
 #[test]

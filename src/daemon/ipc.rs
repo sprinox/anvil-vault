@@ -92,7 +92,12 @@ pub(super) fn call(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
         _ => bail!("invalid IPC status"),
     }
 }
-fn handle(mut s: Socket, repo: &Path, allow_rollback: bool) -> Result<()> {
+fn handle(
+    mut s: Socket,
+    repo: &Path,
+    allow_rollback: bool,
+    changes: &super::Changes,
+) -> Result<()> {
     s.set_nonblocking(false)?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let result = (|| -> Result<Vec<u8>> {
@@ -100,7 +105,7 @@ fn handle(mut s: Socket, repo: &Path, allow_rollback: bool) -> Result<()> {
         let args: Vec<_> = std::str::from_utf8(&data)?.split('\0').collect();
         ensure!(args.len() <= 32, "too many request arguments");
         let mut out = vec![0];
-        super::dispatch(repo, &args, &mut out, Some(allow_rollback))?;
+        super::dispatch(repo, &args, &mut out, Some(allow_rollback), changes)?;
         ensure!(out.len() <= RESPONSE, "response too large");
         Ok(out)
     })();
@@ -143,7 +148,7 @@ pub(super) struct Server {
     path: PathBuf,
 }
 impl Server {
-    pub fn start(repo: &Path, allow_rollback: bool) -> Result<Self> {
+    pub fn start(repo: &Path, allow_rollback: bool, changes: Arc<super::Changes>) -> Result<Self> {
         let path = endpoint(repo);
         let addr = SockAddr::unix(&path)
             .context("socket path too long or invalid; use a shorter local repository path")?;
@@ -179,8 +184,9 @@ impl Server {
                     match listener.accept() {
                         Ok((s, _)) if clients.len() < 32 => {
                             let repo = repo.clone();
+                            let changes = changes.clone();
                             if let Ok(t) = thread::Builder::new().spawn(move || {
-                                let _ = handle(s, &repo, allow_rollback);
+                                let _ = handle(s, &repo, allow_rollback, &changes);
                             }) {
                                 clients.push(t);
                             }
@@ -254,10 +260,10 @@ mod tests {
         let repo = tempfile::tempdir()?;
         let path = endpoint(repo.path());
         fs::write(&path, b"keep")?;
-        assert!(Server::start(repo.path(), true).is_err());
+        assert!(Server::start(repo.path(), true, Arc::default()).is_err());
         assert_eq!(fs::read(&path)?, b"keep");
         fs::remove_file(&path)?;
-        let server = Server::start(repo.path(), true)?;
+        let server = Server::start(repo.path(), true, Arc::default())?;
         for header in [0u32, REQUEST as u32 + 1] {
             let mut client = socket()?;
             client

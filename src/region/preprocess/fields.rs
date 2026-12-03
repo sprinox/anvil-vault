@@ -20,6 +20,7 @@ pub(super) struct Field {
 pub(crate) struct Plan {
     // A piece follows `gap` bytes of untouched NBT from shell.
     pieces: Vec<(u32, u8, u32)>,
+    #[serde(serialize_with = "crate::region::write_bytes")]
     shell: Vec<u8>,
 }
 #[derive(Default, Serialize, Deserialize)]

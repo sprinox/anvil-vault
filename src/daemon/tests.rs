@@ -193,6 +193,7 @@ fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<
             tmp.path(),
             &["world-warning", &inst, "job"],
             true,
+            &Changes::default(),
         )?;
         Ok(String::from_utf8(out)?)
     };
@@ -208,4 +209,15 @@ fn recorded_source_warning_survives_reopen_and_is_visible_with_done() -> Result<
     );
     assert!(get(&mut q)?.ends_with("\tcaptured stats%0Amirror needs repair\n"));
     Ok(())
+}
+
+#[test]
+fn notification_between_query_and_sleep_is_remembered() {
+    let changes = Changes::default();
+    let observed = changes.generation();
+    // 通知先于真正等待到达时仍必须立刻重新读持久回执。
+    changes.notify();
+    let start = std::time::Instant::now();
+    changes.wait(observed, Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

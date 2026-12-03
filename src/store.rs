@@ -289,6 +289,13 @@ fn replay_deltas(layers: impl Iterator<Item = Layer>, mut raw: Vec<u8>) -> Resul
 }
 
 impl DecodeJob {
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| layer.frame.bytes.capacity())
+            .sum()
+    }
+
     /// Prefixes are hints only. Never use this walk in place of authenticating a base.
     pub fn read_for_extension(db: &Connection, key: Key) -> Result<Option<Self>> {
         let _t = crate::metrics::time(&crate::metrics::PARENT_READ_US);

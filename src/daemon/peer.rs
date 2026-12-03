@@ -4,10 +4,7 @@ use crate::{maintenance, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::io::Write;
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 pub(super) fn instance(q: &Connection, expected: &str) -> Result<()> {
     ensure!(
@@ -50,9 +47,6 @@ fn emit(
     )?;
     Ok(())
 }
-pub fn report(out: &mut dyn Write, q: &Connection, inst: &str, id: &str, ms: u64) -> Result<()> {
-    report_job(out, q, inst, id, ms, true)
-}
 fn report_job(
     out: &mut dyn Write,
     q: &Connection,
@@ -60,6 +54,7 @@ fn report_job(
     id: &str,
     ms: u64,
     world: bool,
+    changes: &super::Changes,
 ) -> Result<()> {
     instance(q, inst)?;
     queue::valid_id(id)?;
@@ -71,6 +66,7 @@ fn report_job(
         "SELECT op,state,result FROM jobs WHERE req=? AND NOT EXISTS(SELECT 1 FROM world_jobs WHERE req=jobs.req)"
     })?;
     loop {
+        let seen = changes.generation();
         let (op, state, result) = query
             .query_row([id], |r| {
                 Ok((
@@ -87,7 +83,10 @@ fn report_job(
             emit(out, inst, id, &op, &state, &result)?;
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        changes.wait(
+            seen,
+            Duration::from_millis(ms).saturating_sub(since.elapsed()),
+        );
     }
 }
 pub fn control(
@@ -96,6 +95,7 @@ pub fn control(
     repo: &std::path::Path,
     args: &[&str],
     allow_rollback: bool,
+    changes: &super::Changes,
 ) -> Result<()> {
     match args {
         ["world-info"] | ["world-info", _, "rollback"] => {
@@ -132,16 +132,20 @@ pub fn control(
                 allow_rollback,
             };
             queue::enqueue(q, id, op, Some(ready))?;
-            report(out, q, inst, id, 0)
+            changes.notify();
+            report_job(out, q, inst, id, 0, true, changes)
         }
-        ["world-wait", inst, id, ms] => report(out, q, inst, id, ms.parse()?),
+        ["world-wait", inst, id, ms] => report_job(out, q, inst, id, ms.parse()?, true, changes),
         ["world-admin-submit", inst, id, op @ ..] => {
             instance(q, inst)?;
             let (op, state, result) = queue::enqueue(q, id, op, None)?;
+            changes.notify();
             emit(out, inst, id, &op, &state, &result)?;
             Ok(())
         }
-        ["world-admin-wait", inst, id, ms] => report_job(out, q, inst, id, ms.parse()?, false),
+        ["world-admin-wait", inst, id, ms] => {
+            report_job(out, q, inst, id, ms.parse()?, false, changes)
+        }
         ["world-warning", inst, id] => {
             instance(q, inst)?;
             queue::valid_id(id)?;
@@ -200,7 +204,8 @@ pub fn control(
             ensure!(fence(&tx)?.is_none(), "unresolved rollback");
             ensure!(tx.execute("UPDATE world_jobs SET released=1 WHERE req=? AND EXISTS(SELECT 1 FROM jobs WHERE req=world_jobs.req AND state IN ('done','failed','cancelled','skipped','uncertain'))", [id])? == 1, "unknown or unfinished world request");
             tx.commit()?;
-            report(out, q, inst, id, 0)
+            changes.notify();
+            report_job(out, q, inst, id, 0, true, changes)
         }
         _ => bail!("invalid world command; see docs/SERVICE.md"),
     }

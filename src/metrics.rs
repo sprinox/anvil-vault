@@ -96,3 +96,19 @@ pub fn import_counters() -> Option<ImportCounters> {
         .map(|(name, counter)| (name, counter.load(Ordering::Relaxed)))
     })
 }
+
+// 在单个后台任务前后采样，避免把预热或上一版的工作线程耗时计入本次。
+pub fn online_sample() -> Option<[u64; 7]> {
+    enabled().then(|| {
+        [
+            &LIVE_CAPTURE_US,
+            &REGION_WAIT_US,
+            &EXACT_RECIPE_US,
+            &OUTER_ENCODE_US,
+            &SCORE_US,
+            &COMMIT_US,
+            &REGION_LOOKAHEADS,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    })
+}

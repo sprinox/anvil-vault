@@ -25,7 +25,7 @@ struct Frame {
 
 #[derive(Serialize, Deserialize)]
 enum Body {
-    Literal(Vec<u8>),
+    Literal(#[serde(serialize_with = "write_bytes")] Vec<u8>),
     Reserved, // 保留磁盘枚举编号 1，不解释其载荷。
     Linear(Box<linear::LinearLayout>, Box<Lanes>),
     Fields(Box<linear::LinearLayout>, Box<Lanes>, Box<fields::Pool>),
@@ -40,17 +40,22 @@ enum Body {
 #[derive(Default, Serialize, Deserialize)]
 struct Lanes {
     records: Vec<Control>,
+    #[serde(serialize_with = "write_bytes")]
     text: Vec<u8>,
+    #[serde(serialize_with = "write_bytes")]
     xor: Vec<u8>,
+    #[serde(serialize_with = "write_bytes")]
     opaque: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Layout {
-    Dense(Vec<u8>),
+    Dense(#[serde(serialize_with = "write_bytes")] Vec<u8>),
     Sparse {
         size: usize,
+        #[serde(serialize_with = "write_bytes")]
         mask: Vec<u8>,
+        #[serde(serialize_with = "write_bytes")]
         values: Vec<u8>,
     },
 }
