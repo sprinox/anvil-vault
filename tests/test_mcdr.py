@@ -85,7 +85,7 @@ class LifecycleTests(unittest.TestCase):
         self.src.is_player = True
 
     def test_custom_relative_paths_pending_and_bound_repository(self):
-        folder = Path(self.tmp.name)
+        folder = Path(self.tmp.name).resolve()
         world = folder / 'server' / 'survival'
         world.mkdir(parents=True)
         (world.parent / 'server.properties').write_text('level-name=survival\n', encoding='utf8')
