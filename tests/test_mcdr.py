@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcdr'))
 import anvil_vault
 from anvil_vault.peer import Peer, Snapshot, TransportError
 from anvil_vault.runtime import DEFAULTS, Runtime
+from anvil_vault.setup import connect
 
 
 class ComponentTests(unittest.TestCase):
@@ -82,6 +83,36 @@ class LifecycleTests(unittest.TestCase):
         self.game.execute.side_effect = self.ack
         self.src = Mock()
         self.src.is_player = True
+
+    def test_custom_relative_paths_pending_and_bound_repository(self):
+        folder = Path(self.tmp.name)
+        world = folder / 'server' / 'survival'
+        world.mkdir(parents=True)
+        (world.parent / 'server.properties').write_text('level-name=survival\n', encoding='utf8')
+        self.game.get_mcdr_config.return_value = {'working_directory': str(world.parent)}
+        (folder / 'bin').mkdir()
+        exe = folder / 'bin' / 'av'
+        exe.touch()
+        repo = folder / 'history' / 'repo'
+        cfg = dict(DEFAULTS, executable='bin/av', repository='history/repo')
+        rt = Runtime(self.game, cfg)
+        self.assertEqual(Path(rt.peer.exe), exe)
+        self.assertEqual(Path(rt.peer.repo), repo)
+        rt.peer.run = Mock(side_effect=['', 'ready', 'AVP2\t' + 'a' * 32 + '\t-\tinfo\tinfo\t-'])
+        rt.journal.save({'id': 'old'}, 'prepare')
+        with self.assertRaisesRegex(ValueError, 'pending.json'):
+            connect(rt)
+        rt.peer.run.assert_not_called()
+        rt.journal.clear()
+        connect(rt)
+        self.assertEqual([c.args for c in rt.peer.run.call_args_list],
+                         [('init', repo), ('start', repo, world), ('ctl', repo, 'world-info')])
+        self.assertEqual(self.game.save_config_simple.call_args.args[0]['repository'], 'history/repo')
+        rt.peer.run.reset_mock(side_effect=True)
+        rt.peer.run.side_effect = TransportError('offline')
+        with self.assertRaises(TransportError):
+            connect(rt)
+        rt.peer.run.assert_called_once_with('ctl', str(repo), 'ensure-running', 'a' * 32)
 
     def ack(self, cmd):
         text = {'save-off': 'Automatic saving is now disabled', 'save-all flush': 'Saved the game',

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from ruamel.yaml import YAML
@@ -48,7 +49,6 @@ def run(root, exe, package, *, allow_rollback):
     data = world / 'example.dat'
     data.write_bytes(b'original')
     (game / 'game.py').write_text(GAME, encoding='utf8')
-    cli('init', repo)
     subprocess.run([sys.executable, '-m', 'mcdreforged', 'init'], cwd=root, check=True, stdout=subprocess.DEVNULL)
     yaml = YAML()
     config_path = root / 'config.yml'
@@ -60,21 +60,28 @@ def run(root, exe, package, *, allow_rollback):
     shutil.copy(package, root / 'plugins')
     plugin = root / 'config' / 'anvil_vault'
     plugin.mkdir(parents=True)
-    flags = [] if allow_rollback else ['--no-rollback']
-    with subprocess.Popen([exe, 'serve', repo, world, *flags], stdout=subprocess.PIPE) as daemon:
+    if allow_rollback:
+        # 从空目录出发，让打包后的插件创建仓库、绑定实例并完成后续回滚。
+        repo = plugin / 'anvil-vault-repo'
+        shutil.copy2(exe, plugin / ('anvil-vault.exe' if os.name == 'nt' else 'anvil-vault'))
+        service = nullcontext(None)
+    else:
+        cli('init', repo)
+        service = subprocess.Popen([exe, 'serve', repo, world, '--no-rollback'], stdout=subprocess.PIPE)
+    with service as daemon:
         try:
-            assert b'ready' in daemon.stdout.readline()
-            inst = ctl('world-info').split('\t')[1]
-            # 禁用回滚分支由插件从离线状态启动；另一分支连接正在运行的进程。
-            if not allow_rollback:
+            settings = {'countdown_seconds': 1, 'save_timeout_seconds': 10}
+            if daemon is not None:
+                assert b'ready' in daemon.stdout.readline()
+                inst = ctl('world-info').split('\t')[1]
                 request = ctl('stop').split('\t')[1]
                 assert daemon.wait(timeout=10) == 0
                 assert ctl('status', request).endswith('\tdone\tdrained')
                 assert '\toffline' in ctl('stop')
                 mismatch = subprocess.run([exe, 'ctl', repo, 'ensure-running', '0' * 32], capture_output=True)
                 assert mismatch.returncode and '\toffline\t' in ctl('health')
-            (plugin / 'config.json').write_text(json.dumps({'executable': str(exe), 'repository': str(repo),
-                'instance': inst, 'countdown_seconds': 1, 'save_timeout_seconds': 10}), encoding='utf8')
+                settings.update(executable=str(exe), repository='../../r', instance=inst)
+            (plugin / 'config.json').write_text(json.dumps(settings), encoding='utf8')
             proc = subprocess.Popen([sys.executable, '-u', '-m', 'mcdreforged', 'start'], cwd=root,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, encoding='utf8', errors='replace', bufsize=1,
@@ -106,7 +113,8 @@ def run(root, exe, package, *, allow_rollback):
                 ctl('submit', 'verify-before-exit', 'verify')
                 send('stop')
                 assert proc.wait(timeout=20) == 0
-                assert daemon.wait(timeout=10) == 0
+                if daemon is not None:
+                    assert daemon.wait(timeout=10) == 0
                 until = time.monotonic() + 10
                 while '\toffline\t' not in ctl('health'):
                     assert time.monotonic() < until, 'daemon did not exit'
@@ -115,6 +123,8 @@ def run(root, exe, package, *, allow_rollback):
 
             try:
                 expect('Done (0.200s)')
+                inst = json.loads((plugin / 'config.json').read_text(encoding='utf8'))['instance']
+                assert len(inst) == 32 and inst == ctl('world-info').split('\t')[1]
                 if not allow_rollback:
                     send('!!vault back')  # Even with no snapshots this must reject the policy first.
                     expect('--no-rollback')
@@ -188,11 +198,12 @@ def run(root, exe, package, *, allow_rollback):
             try:
                 ctl('stop')
             finally:
-                try:
-                    daemon.wait(timeout=5)
-                except (OSError, subprocess.SubprocessError):
-                    daemon.kill()
-                    daemon.wait()
+                if daemon is not None:
+                    try:
+                        daemon.wait(timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        daemon.kill()
+                        daemon.wait()
 
 
 if __name__ == '__main__':

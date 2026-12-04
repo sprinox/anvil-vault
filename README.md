@@ -4,31 +4,9 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
 
 ## MCDR 接入：简明教程
 
-1. 准备 MCDReforged 2.12.2 或更新版本（Python 3.9+），再从[最新发布](https://github.com/sprinox/anvil-vault/releases)下载与你的系统对应的 `anvil-vault` 程序，以及同一发布里的 `AnvilVault-*.mcdr` 插件包。把程序放到固定位置；Windows 下面的命令以 `anvil-vault-windows-x64.exe` 为例。
-2. 选择一个**不在世界目录内**的仓库目录。首次使用时初始化一次，然后用 `start` 启动后台服务；就绪后即可关闭终端。把 `D:/minecraft/server/world` 换成实际世界目录，已有仓库不需要重复 `init`。
-
-   ```powershell
-   .\anvil-vault-windows-x64.exe init D:/mc-backups
-   .\anvil-vault-windows-x64.exe start D:/mc-backups D:/minecraft/server/world
-   ```
-
-   Linux/macOS 先给下载的程序加执行权限（`chmod +x 文件名`），再替换示例中的程序名和路径。需要禁用回滚时，启动服务加 `--no-rollback`；默认允许回滚。
-3. 把 `.mcdr` 放进 MCDR 的 `plugins/` 目录并重载插件（或重启 MCDR）。服务运行时，在另一个终端执行下面命令，记下输出中的世界实例号：
-
-   ```powershell
-   .\anvil-vault-windows-x64.exe ctl D:/mc-backups world-info
-   ```
-
-   首次加载插件会生成 `config/anvil_vault/config.json`。填入后端程序和仓库的绝对路径，以及 `AVP2` 后面的 32 位实例号。保存后执行 `!!MCDR plugin reload anvil_vault`，再用 `!!vault status` 检查连接。此后 MCDR 启动时会自动启动离线的后端，正常退出时也会通知后端排空队列并停止。例如：
-
-   ```json
-   {
-     "executable": "D:/tools/anvil-vault-windows-x64.exe",
-     "repository": "D:/mc-backups",
-     "instance": "替换成 world-info 输出的实例号",
-     "prefix": "!!vault"
-   }
-   ```
+1. 从[发布页](https://github.com/sprinox/anvil-vault/releases)下载同一版本的 `AnvilVault-*.mcdr` 和对应系统的后端程序。把 `.mcdr` 放进 MCDR 的 `plugins/`，把后端程序放进 `config/anvil_vault/`（目录可以自己建）。发布文件可保留原名。Linux/macOS 需要给程序加执行权限。
+2. 启动 MCDR，或执行 `!!MCDR plugin reloadall`。插件会读取游戏的 `level-name`，在 `config/anvil_vault/anvil-vault-repo/` 创建仓库，启动后端并记录实例号。用 `!!vault status` 检查连接。
+3. 仓库要放在另一块盘时，在首次加载前给 `config/anvil_vault/config.json` 写入 `{"repository": "D:/mc-backups"}`。`repository` 和 `executable` 也可以填相对路径，都从这个配置文件所在目录算起。
 4. 游戏内用 `!!vault make 更新模组前` 创建带备注的备份，完成提示会列出耗时、文件数、还原后的大小和本次分卷新增量。用 `!!vault list` 翻页浏览历史，用 `!!vault database validate` 检查整个仓库。点击列表中的编号可填入详情命令，点击 `[>]` 或 `[x]` 可填入回滚或删除命令；按回车后才会发送。只有具备管理权限的玩家才会看到回滚和删除按钮；这两项操作仍需确认。
 
 更完整的安装、权限、保存时序和故障处理见 [MCDR 安装指南](docs/MCDR.md)。迁移 Prime Backup 历史时，Windows 用户从同一发布下载 `anvil-prime-import-windows-x64.zip`，Linux 和 macOS 用户下载 `import_prime_backup.py` 搭配对应平台的主程序。用法见[整库导入指南](docs/PRIME_IMPORT.md)。

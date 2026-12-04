@@ -2,7 +2,6 @@
 import re
 import subprocess
 from datetime import datetime
-from pathlib import Path
 from typing import NamedTuple, Optional
 
 from mcdreforged.api.all import RAction, RColor, RText, RTextList
@@ -110,26 +109,29 @@ class Peer:
         self.exe = cfg['executable']
 
     def message(self, job, op, *args):
-        if not re.fullmatch('[0-9a-f]{32}', self.instance) or not Path(self.repo).is_absolute():
-            raise ValueError('请在 config.json 填写绝对仓库路径和 world-info 返回的实例号，再重载插件')
-        try:
-            result = subprocess.run([self.exe, 'ctl', self.repo, *args], capture_output=True,
-                                    stdin=subprocess.DEVNULL, timeout=15,
-                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise TransportError(str(exc)) from exc
-        if result.returncode:
-            raise TransportError(result.stderr[:1024].decode(errors='replace').strip() or 'ctl 执行失败')
-        # ctl 输出的是 Rust writeln! 的一条记录。禁止混入第二条消息。
-        text = result.stdout.decode().removesuffix('\n').removesuffix('\r')
-        if '\n' in text or '\r' in text:
-            raise ValueError('AVP2 回执有多行')
-        fields = text.split('\t')
+        if not re.fullmatch('[0-9a-f]{32}', self.instance):
+            raise ValueError('插件尚未绑定仓库，请查看 MCDR 加载日志')
+        fields = self.run('ctl', self.repo, *args).split('\t')
         if len(fields) != 6 or fields[:4] != ['AVP2', self.instance, job, op]:
             raise ValueError('AVP2 回执实例、请求号或操作不匹配')
         escapes = {'25': '%', '09': '\t', '0A': '\n', '0D': '\r'}
         value = re.sub(r'%(.{0,2})', lambda m: escapes[m[1]], fields[5])
         return fields[4], value
+
+    def run(self, *args):
+        try:
+            result = subprocess.run([self.exe, *args], capture_output=True,
+                                    stdin=subprocess.DEVNULL, timeout=15,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TransportError(str(exc)) from exc
+        if result.returncode:
+            raise TransportError(result.stderr[:1024].decode(errors='replace').strip() or f'{args[0]} 执行失败')
+        # ctl 输出的是 Rust writeln! 的一条记录。禁止混入第二条消息。
+        text = result.stdout.decode().removesuffix('\n').removesuffix('\r')
+        if '\n' in text or '\r' in text:
+            raise ValueError('AVP2 回执有多行')
+        return text
 
     def active(self, *, rollback=False):
         if rollback:

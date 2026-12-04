@@ -10,10 +10,12 @@ from pathlib import Path
 from mcdreforged.api.all import RAction, RColor, RText, RTextList
 
 from .peer import Peer, TransportError, byte_size, note_text, positive, short_note
+from .setup import backend_path
 
 
 DEFAULTS = {
-    'allow_imported_rollback': False, 'prefix': '!!vault', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
+    'allow_imported_rollback': False, 'prefix': '!!vault', 'repository': 'anvil-vault-repo',
+    'instance': '', 'executable': '', 'world': '',
     'verify_on_backup': False,
     'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled', '(?:System chat: )?Saving is already turned off'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
@@ -58,8 +60,10 @@ class Runtime:
     def __init__(self, server, config):
         self.server = server
         self.cfg = config
-        self.peer = Peer(config)
-        self.journal = Journal(server.get_data_folder())
+        folder = Path(server.get_data_folder()).resolve()
+        self.peer = Peer(dict(config, repository=str((folder / (config['repository'] or 'anvil-vault-repo')).resolve()),
+                              executable=str(backend_path(folder, config['executable'], config['instance']))))
+        self.journal = Journal(folder)
         self.patterns = {}
         for name in ('save_off', 'saved', 'save_on'):
             values = config[name + '_regex']
@@ -103,6 +107,8 @@ class Runtime:
 
     def shutdown(self):
         self.close()
+        if not self.peer.instance:
+            return
         request = 'mcdr-stop-' + uuid.uuid4().hex
         try:
             # 退出回调同步等入队回执，排空队列由后端自行完成。

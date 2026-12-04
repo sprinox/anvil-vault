@@ -5,22 +5,26 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 ## 安装与首次验证
 
 1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、与插件同一版本的 `anvil-vault`。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
-2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。回滚默认启用。只做备份时用 `start REPO WORLD --no-rollback`：`!!vault back` 和 `!!vault back ID` 会在选择快照、请求确认、倒计时或停服之前被拒绝，不生成 `pending.json`。后端离线或不支持预检时也不会停服。原有只靠省略开关来禁用回滚的启动脚本，更新时务必补上 `--no-rollback`。
-3. 把同一发布中的 `AnvilVault-v<版本>.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!vault`，迁移完成后可将 `prefix` 改为 `!!pb`。
-4. 执行 `!!vault status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
+2. 把 `.mcdr` 放入 MCDR 的 `plugins/`，把后端程序放入 `config/anvil_vault/`。支持发布页的原文件名，也支持 `anvil-vault.exe`（Windows）或 `anvil-vault`（Linux/macOS）。Unix 上请给文件加执行权限。
+3. 重载插件或启动 MCDR。首次加载时插件会创建 `config.json`，在同一目录下创建 `anvil-vault-repo/`，启动后端并把实例号写回配置。世界尚未生成时，插件会在游戏启动完成后重试。执行 `!!vault status`，空闲时后端未释放世界请求显示 `-`。
+4. 在世界副本上执行 `!!vault make 演练`，用 `!!vault list`、`!!vault show 1` 核对结果。
 
-MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端接收后停止接收新任务，按队列顺序完成已有任务并退出。只重启游戏或热重载插件时，后端继续运行。完成首次配置后，插件每次加载都会连接已运行的后端，或启动已离线的后端。自动启动使用该实例已绑定的世界目录和上次启动的回滚设置。旧服务未记录此设置时按禁用回滚启动，需要回滚时用新版 `start REPO WORLD` 手动启动一次。
+### 自定义路径和已有仓库
 
-最小配置示意，替换为 `world-info` 给出的实际实例号。
+`repository` 和 `executable` 的相对路径都相对于插件的 `config.json`。两项也接受绝对路径。要指定新仓库，可以在首次加载前创建下面的配置。仓库和世界目录必须分开，请使用尚不存在的仓库目录名，父目录可以存在。
 
 ```json
 {
-  "repository": "D:/vault",
-  "executable": "D:/tools/anvil-vault.exe",
-  "instance": "0123456789abcdef0123456789abcdef",
-  "prefix": "!!vault"
+  "repository": "../backups/survival",
+  "executable": "bin/anvil-vault.exe"
 }
 ```
+
+插件首次绑定时，从 MCDR 的 `working_directory` 查找 `server.properties`，读取 `level-name`，缺省取 `world`。启动脚本另行指定世界、使用多个存档或属性值含 Java 转义时，可在插件配置中用 `world` 指定实际要备份的目录。`world` 相对于游戏工作目录，也可填绝对路径。
+
+自动创建的仓库默认允许回滚。要禁用回滚，可先用 CLI 执行 `init REPO` 和 `start REPO WORLD --no-rollback`。接入已经绑定过服务的仓库，请保留原 `instance`，或核对世界后填入 `ctl REPO world-info` 输出的 32 位实例号。之后插件按原世界和回滚策略启动后端。已绑定的仓库缺失时会报错，请先检查路径及磁盘挂载。
+
+MCDR 正常退出时会通知后端排空队列并退出。仅重启游戏或热重载插件时，后端继续运行。
 
 请让 MCDR 直接管理前台游戏进程。支持列表启动参数的 MCDR 可使用 `start_command: [java, -jar, server.jar, nogui]`。使用包装脚本时，脚本必须等待实际 JVM 并传回它的退出码。禁用外部守护器的自动重启，以及其他插件、RCON 和定时脚本对同一世界的保存、停服、重启操作。MCDR 从非正常退出的包装器无法推断子进程是否仍在写世界。使用正确的 MCDR handler，确认它能区分玩家聊天和真正的服务端日志。
 
