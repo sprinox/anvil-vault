@@ -252,9 +252,9 @@ class LifecycleTests(unittest.TestCase):
         self.rt.peer.warning.return_value = 'metadata mirror needs repair'
         notify, message = self.rt.world(self.src)
         notify(message)
-        self.assertNotIn('mirror needs repair', self.game.broadcast.call_args.args[0].to_plain_text())
-        self.src.reply.assert_called_once()
-        self.assertIn('备份 #7 提示：metadata mirror needs repair', self.src.reply.call_args.args[0].to_plain_text())
+        broadcasts = [c.args[0].to_plain_text() for c in self.game.broadcast.call_args_list]
+        self.assertEqual(sum('备份 #7 提示：metadata mirror needs repair' in text for text in broadcasts), 1)
+        self.src.reply.assert_not_called()
         self.game.logger.warning.assert_called_once()
         self.assertFalse(self.rt.journal.path.exists())
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
@@ -453,11 +453,12 @@ class LifecycleTests(unittest.TestCase):
             self.rt.schedule_tick(60)
             worker.return_value.start.assert_called_once()
 
-    def test_automatic_warning_is_only_logged(self):
+    def test_automatic_warning_is_broadcast_and_logged(self):
         self.rt.peer.warning.return_value = 'path changed'
         self.rt.peer.message.side_effect = [('done', '7'), ('released', '')]
-        _, message = self.rt.world(self.src, automatic=True)
-        self.assertNotIn('path changed', message.to_plain_text())
+        self.rt.world(self.src, automatic=True)
+        self.game.broadcast.assert_called_once()
+        self.assertIn('备份 #7 提示：path changed', self.game.broadcast.call_args.args[0].to_plain_text())
         self.src.reply.assert_not_called()
         self.assertIn('path changed', self.game.logger.warning.call_args.args[0])
 

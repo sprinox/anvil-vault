@@ -105,6 +105,14 @@ class Runtime:
             self.closed.set()
             self.cv.notify_all()
 
+    def warn(self, detail, request=None):
+        self.server.logger.warning(f'{request}: {detail}' if request else detail)
+        if self.server.is_server_running():
+            try:
+                self.server.broadcast(RText(detail, RColor.yellow))
+            except Exception:
+                self.server.logger.exception('无法向游戏广播告警')
+
     def shutdown(self):
         self.close()
         if not self.peer.instance:
@@ -117,7 +125,7 @@ class Runtime:
             if state != 'queued' or result:
                 raise ValueError(f'意外的 stop 回执 {state!r} {result!r}')
         except (TransportError, ValueError, KeyError) as exc:
-            self.server.logger.warning(f'未能确认后端接收 stop（{request}）：{exc}')
+            self.warn(f'未能确认后端接收 stop（{request}）：{exc}')
         else:
             self.server.logger.info(f'后端已接收 stop（{request}），将排空队列后退出')
 
@@ -186,8 +194,7 @@ class Runtime:
                         else:
                             self.prompt = self.writer = None
                 if error:
-                    self.server.logger.warning(error)
-                    source.reply(error)
+                    self.warn(error)
                 elif result:
                     notify, message = result
                     notify(message)
@@ -428,15 +435,11 @@ class Runtime:
                 warnings.append(warning)
             if warnings:
                 detail = f'备份 #{sid} 提示：' + '；'.join(warnings)
-                self.server.logger.warning(f"{rec['id']}: {detail}")
-                if not automatic and source.is_player:
-                    try:
-                        source.reply(RText(detail, RColor.yellow))
-                    except Exception as exc:
-                        self.server.logger.warning(f'无法通知备份 #{sid} 的发起玩家：{exc}')
+                self.warn(detail, rec['id'])
             return self.server.broadcast, summary
         # 回滚会断开所有玩家。此时新 JVM 可能仍在启动，回执只写 MCDR 控制台。
-        return self.server.logger.info, self.with_warning(rec, summary)
+        self.report_warning(rec)
+        return self.server.logger.info, summary
 
     def backend_warning(self, rec):
         # 许可和 release 已处理完。告警查询失败不能扣住 save-on，也不能重放回调。
@@ -445,12 +448,10 @@ class Runtime:
         except (TransportError, ValueError, KeyError) as exc:
             return f'未能查询维护告警：{exc}'
 
-    def with_warning(self, rec, summary):
+    def report_warning(self, rec):
         warning = self.backend_warning(rec)
         if warning:
-            self.server.logger.warning(f"{rec['id']}: {warning}")
-            summary += f'；备份服务提示：{warning}'
-        return summary
+            self.warn(f'备份服务提示：{warning}', rec['id'])
 
     def maintenance(self, source, target=None):
         self.preflight()
@@ -491,7 +492,8 @@ class Runtime:
                 raise ValueError('删除回执无效：' + result)
             summary = f'{op} 完成 {result}'
         self.journal.clear()
-        return source.reply, self.with_warning(rec, summary)
+        self.report_warning(rec)
+        return source.reply, summary
 
     def schedule_tick(self, seconds):
         with self.cv:

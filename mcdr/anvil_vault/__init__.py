@@ -93,7 +93,7 @@ def on_load(server, prev_module):
     server.register_help_message(cfg['prefix'], 'Anvil Vault 世界备份和回滚')
     runtime = rt
     if rt.journal.path.exists():
-        server.logger.warning('发现 pending.json，写操作已暂停，请核对游戏状态和原请求回执')
+        rt.warn('发现 pending.json，写操作已暂停，请核对游戏状态和原请求回执')
     connect_or_log(rt)
     rt.schedule()
 
@@ -103,7 +103,7 @@ def connect_or_log(rt):
         connect(rt)
     except (TransportError, OSError, ValueError, KeyError) as exc:
         rt.peer.instance = ''
-        rt.server.logger.warning(f'后端启动或连接失败：{exc}')
+        rt.warn(f'后端启动或连接失败：{exc}')
 
 
 def on_server_startup(server):
