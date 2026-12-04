@@ -72,6 +72,7 @@ class LifecycleTests(unittest.TestCase):
         self.game.is_server_running.return_value = self.game.is_server_startup.return_value = True
         self.cfg = dict(DEFAULTS, instance='a' * 32, save_timeout_seconds=1, countdown_seconds=0)
         self.rt = Runtime(self.game, self.cfg)
+        self.rt.lifecycle(None)
         self.rt.peer = Mock(instance=self.cfg['instance'], repo='/repo')
         self.rt.peer.active.return_value = '-'
         self.rt.peer.warning.return_value = ''
@@ -80,6 +81,7 @@ class LifecycleTests(unittest.TestCase):
         self.rt.confirm = Mock()
         self.game.execute.side_effect = self.ack
         self.src = Mock()
+        self.src.is_player = True
 
     def ack(self, cmd):
         text = {'save-off': 'Automatic saving is now disabled', 'save-all flush': 'Saved the game',
@@ -200,8 +202,12 @@ class LifecycleTests(unittest.TestCase):
     def test_mirror_warning_cannot_block_or_repeat_save_on(self):
         self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
         self.rt.peer.warning.return_value = 'metadata mirror needs repair'
-        _, message = self.rt.world(self.src)
-        self.assertIn('mirror needs repair', message.to_plain_text())
+        notify, message = self.rt.world(self.src)
+        notify(message)
+        self.assertNotIn('mirror needs repair', self.game.broadcast.call_args.args[0].to_plain_text())
+        self.src.reply.assert_called_once()
+        self.assertIn('备份 #7 提示：metadata mirror needs repair', self.src.reply.call_args.args[0].to_plain_text())
+        self.game.logger.warning.assert_called_once()
         self.assertFalse(self.rt.journal.path.exists())
         self.assertEqual([c.args[0] for c in self.game.execute.call_args_list],
                          ['save-off', 'save-all flush', 'save-on'])
@@ -342,17 +348,70 @@ class LifecycleTests(unittest.TestCase):
         self.game.stop.assert_not_called()
         self.assertFalse(self.rt.journal.path.exists())
 
-    def test_idle_last_player_and_reload(self):
-        self.cfg['require_player_activity'] = True
-        self.assertTrue(self.rt.want_scheduled_backup())  # 热加载时人数未知
-        self.rt.lifecycle(None)
-        self.assertFalse(self.rt.want_scheduled_backup())
-        self.rt.player('alex', True)
-        self.rt.player('alex', False)
+    def test_idle_last_player_and_restart(self):
         self.assertTrue(self.rt.want_scheduled_backup())
-        self.rt.peer.message.side_effect = [('done', '7'), ('released', '7')]
+        self.rt.peer.message.side_effect = [('done', '6'), ('released', ''), ('done', '7'), ('released', '')]
         self.rt.world(self.src, automatic=True)
         self.assertFalse(self.rt.want_scheduled_backup())
+        self.rt.player('alex', True)
+        self.assertTrue(self.rt.want_scheduled_backup())
+        self.rt.player('alex', False)
+        self.assertTrue(self.rt.want_scheduled_backup())
+        self.rt.world(self.src, automatic=True)
+        self.assertFalse(self.rt.want_scheduled_backup())
+        self.rt.lifecycle(0)
+        self.rt.lifecycle(None)
+        self.assertTrue(self.rt.want_scheduled_backup())
+
+    def test_reload_waits_for_trusted_empty_list(self):
+        self.rt.players_known = False
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '')]
+        self.game.execute.side_effect = lambda cmd: None if cmd == 'list' else self.ack(cmd)
+        self.rt.world(self.src, automatic=True)
+        self.assertEqual(self.game.execute.call_args_list[0].args, ('list',))
+        empty = 'There are 0 of a max of 20 players online: '
+        self.rt.info(SimpleNamespace(is_from_server=True, is_user=True, content=empty))
+        self.assertTrue(self.rt.want_scheduled_backup())
+        self.rt.info(SimpleNamespace(is_from_server=True, is_user=False, content=empty))
+        self.assertFalse(self.rt.want_scheduled_backup())
+
+    def test_leave_during_backup_and_preflight_failure_do_not_consume_idle_backup(self):
+        self.rt.player('alex', True)
+        def execute(cmd):
+            if cmd == 'save-on':
+                self.rt.player('alex', False)
+            self.ack(cmd)
+        self.game.execute.side_effect = execute
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '')]
+        self.rt.world(self.src, automatic=True)
+        self.assertTrue(self.rt.want_scheduled_backup())
+        self.rt.peer.active.return_value = 'busy'
+        with self.assertRaises(RuntimeError):
+            self.rt.world(self.src, automatic=True)
+        self.assertTrue(self.rt.want_scheduled_backup())
+
+    def test_busy_tick_is_not_replayed_when_writer_finishes(self):
+        self.rt.interval_start = 0
+        self.rt.writer = '备份'
+        with patch('anvil_vault.runtime.time.monotonic', side_effect=[60, 119, 120, 121, 180]), patch('anvil_vault.runtime.threading.Thread') as worker:
+            self.rt.schedule_tick(60)
+            self.rt.writer = None
+            self.rt.schedule_tick(60)
+            self.rt.journal.save({'id': 'unreleased'}, 'prepare')
+            self.rt.schedule_tick(60)
+            self.rt.journal.clear()
+            self.rt.schedule_tick(60)
+            worker.assert_not_called()
+            self.rt.schedule_tick(60)
+            worker.return_value.start.assert_called_once()
+
+    def test_automatic_warning_is_only_logged(self):
+        self.rt.peer.warning.return_value = 'path changed'
+        self.rt.peer.message.side_effect = [('done', '7'), ('released', '')]
+        _, message = self.rt.world(self.src, automatic=True)
+        self.assertNotIn('path changed', message.to_plain_text())
+        self.src.reply.assert_not_called()
+        self.assertIn('path changed', self.game.logger.warning.call_args.args[0])
 
 
 if __name__ == '__main__':

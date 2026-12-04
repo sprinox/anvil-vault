@@ -19,7 +19,7 @@ DEFAULTS = {
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],
     'save_on_regex': ['(?:System chat: )?Automatic saving is now enabled', '(?:System chat: )?Saving is already turned on'],
     'save_timeout_seconds': 600, 'post_save_delay_ms': 0, 'stop_timeout_seconds': 180,
-    'confirm_seconds': 60, 'countdown_seconds': 10, 'interval_minutes': 0, 'require_player_activity': False,
+    'confirm_seconds': 60, 'countdown_seconds': 10, 'interval_minutes': 0,
 }
 
 
@@ -77,7 +77,7 @@ class Runtime:
         delay = config['post_save_delay_ms']
         if type(delay) is not int or not 0 <= delay <= 2**31 - 1:
             raise ValueError('无效配置 post_save_delay_ms')
-        for name in ('allow_imported_rollback', 'require_player_activity', 'verify_on_backup'):
+        for name in ('allow_imported_rollback', 'verify_on_backup'):
             if type(config[name]) is not bool:
                 raise ValueError('无效的布尔配置：' + name)
         self.cv = threading.Condition()
@@ -90,11 +90,11 @@ class Runtime:
         self.writer = None
         self.read_slot = threading.BoundedSemaphore(4)
         self.interval_start = time.monotonic()
-        # 热加载时已有玩家数未知。宁可多备一次，直到观测到新的游戏进程。
+        # 热加载没有历史加入事件；不能把空集合当成空服。
         self.players_known = not server.is_server_running()
         self.players = set()
         self.activity = 0
-        self.saved_activity = 0
+        self.saved_activity = None
 
     def close(self):
         with self.cv:
@@ -125,6 +125,7 @@ class Runtime:
             self.last_exit = code
             self.players_known = True
             self.players.clear()
+            self.activity += 1  # 新进程即使无人加入，也应保留一版。
             self.cv.notify_all()
 
     def player(self, name, joined):
@@ -137,13 +138,14 @@ class Runtime:
 
     def want_scheduled_backup(self):
         with self.cv:
-            return (not self.cfg['require_player_activity'] or not self.players_known
-                    or bool(self.players) or self.activity != self.saved_activity)
+            return not self.players_known or bool(self.players) or self.activity != self.saved_activity
 
     def info(self, info):
         if not info.is_from_server or info.is_user or not isinstance(info.content, str):
             return
         with self.cv:
+            if not self.players_known and re.fullmatch(r'(?:System chat: )?There are 0 of a max of [0-9]+ players online:\s*', info.content):
+                self.players_known = True
             if self.listening and any(r.fullmatch(info.content) for r in self.patterns[self.listening]):
                 self.matched = True
                 self.cv.notify_all()
@@ -345,6 +347,8 @@ class Runtime:
             if pid is not None and not self.server.is_server_startup():
                 raise RuntimeError('请等待游戏启动完成')
         started = time.monotonic()
+        if automatic and not self.players_known:
+            self.server.execute('list')
         rec = self.record(op, pid is not None)
         self.journal.save(rec, 'prepare')
         if target is None and pid is not None:
@@ -401,6 +405,7 @@ class Runtime:
             note_display = note_text(note)
             summary = RTextList(title, f'  {kind} · ', RText(short_note(note_display)).h(note_display),
                                 '  |  ', RText(timing, RColor.aqua))
+            warnings = []
             try:
                 report = self.peer.backup_report(rec['id'], sid)
                 if report is not None:
@@ -410,24 +415,35 @@ class Runtime:
                 else:
                     summary.append('  |  本次体积统计不可用')
             except (TransportError, ValueError, KeyError) as exc:
-                self.server.logger.warning(f"{rec['id']} 备份统计查询失败：{exc}")
+                warnings.append(f'备份统计查询失败：{exc}')
                 summary.append('  |  本次体积统计不可用')
+            warning = self.backend_warning(rec)
+            if warning:
+                warnings.append(warning)
+            if warnings:
+                detail = f'备份 #{sid} 提示：' + '；'.join(warnings)
+                self.server.logger.warning(f"{rec['id']}: {detail}")
+                if not automatic and source.is_player:
+                    try:
+                        source.reply(RText(detail, RColor.yellow))
+                    except Exception as exc:
+                        self.server.logger.warning(f'无法通知备份 #{sid} 的发起玩家：{exc}')
+            return self.server.broadcast, summary
         # 回滚会断开所有玩家。此时新 JVM 可能仍在启动，回执只写 MCDR 控制台。
-        notify = self.server.broadcast if target is None else self.server.logger.info
-        return notify, self.with_warning(rec, summary)
+        return self.server.logger.info, self.with_warning(rec, summary)
 
-    def with_warning(self, rec, summary):
+    def backend_warning(self, rec):
         # 许可和 release 已处理完。告警查询失败不能扣住 save-on，也不能重放回调。
         try:
-            warning = self.peer.warning(rec['id'])
+            return self.peer.warning(rec['id'])
         except (TransportError, ValueError, KeyError) as exc:
-            warning = f'未能查询维护告警：{exc}'
+            return f'未能查询维护告警：{exc}'
+
+    def with_warning(self, rec, summary):
+        warning = self.backend_warning(rec)
         if warning:
             self.server.logger.warning(f"{rec['id']}: {warning}")
-            if isinstance(summary, RTextList):
-                summary.append(RText(f'；备份服务提示：{warning}', RColor.yellow))
-            else:
-                summary += f'；备份服务提示：{warning}'
+            summary += f'；备份服务提示：{warning}'
         return summary
 
     def maintenance(self, source, target=None):
@@ -471,16 +487,22 @@ class Runtime:
         self.journal.clear()
         return source.reply, self.with_warning(rec, summary)
 
+    def schedule_tick(self, seconds):
+        with self.cv:
+            now = time.monotonic()
+            if now < self.interval_start + seconds:
+                return
+            # 即使 launch 因写任务或 pending.json 拒绝，本轮也已消费，不排队补跑。
+            self.interval_start = now
+            if self.server.is_server_startup() and self.want_scheduled_backup():
+                source = self.server.get_plugin_command_source()
+                self.launch(source, '定时备份', lambda: self.world(source, automatic=True), quiet=True)
+
     def schedule(self):
         seconds = self.cfg['interval_minutes'] * 60
         if not seconds:
             return
         def loop():
             while not self.closed.wait(max(1, self.interval_start + seconds - time.monotonic())):
-                if time.monotonic() < self.interval_start + seconds:
-                    continue
-                self.interval_start = time.monotonic()
-                if self.server.is_server_startup() and self.want_scheduled_backup():
-                    source = self.server.get_plugin_command_source()
-                    self.launch(source, '定时备份', lambda: self.world(source, automatic=True), quiet=True)
+                self.schedule_tick(seconds)
         threading.Thread(target=loop, daemon=True, name='AnvilVault-timer').start()
