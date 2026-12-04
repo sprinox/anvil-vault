@@ -91,7 +91,10 @@ fn scan_kernels() {
 #[test]
 #[ignore = "set AV_BENCH_MCA_LIST to a UTF-8 list of region paths"]
 fn zlib_recipes() -> Result<()> {
-    let list = env::var_os("AV_BENCH_MCA_LIST").context("missing AV_BENCH_MCA_LIST")?;
+    let Some(list) = env::var_os("AV_BENCH_MCA_LIST") else {
+        eprintln!("zlib timing skipped: set AV_BENCH_MCA_LIST");
+        return Ok(());
+    };
     let mut samples = Vec::new();
     let mut empty_files = 0;
     let mut types = std::collections::BTreeMap::new();
@@ -134,8 +137,11 @@ fn zlib_recipes() -> Result<()> {
 #[test]
 #[ignore = "set AV_BENCH_MCA_LIST to independent MCA files of at most 32 KiB"]
 fn small_region_frames() -> Result<()> {
-    let paths =
-        fs::read_to_string(env::var_os("AV_BENCH_MCA_LIST").context("missing AV_BENCH_MCA_LIST")?)?;
+    let Some(list) = env::var_os("AV_BENCH_MCA_LIST") else {
+        eprintln!("small MCA timing skipped: set AV_BENCH_MCA_LIST");
+        return Ok(());
+    };
+    let paths = fs::read_to_string(list)?;
     let cfg = Options::default();
     let mut sums = std::collections::BTreeMap::new();
     for path in paths.lines() {

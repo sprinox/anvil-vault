@@ -1,4 +1,5 @@
-//! 只解析当前字段池和残留扇区处理需要的 NBT 信息，不重排方块调色板。
+//! 有界解析器只提供原始字节的范围，字段池、坐标和调色板预测共用解析规则。
+pub(crate) mod palette;
 use anyhow::{Result, ensure};
 use std::ops::Range;
 
@@ -157,20 +158,55 @@ fn bounded_root(raw: &[u8]) -> Option<Tag> {
     Some(root)
 }
 
-pub(super) fn coordinates(raw: &[u8]) -> Option<(i32, i32)> {
+// 新预测只使用无歧义的字段。同名、错型和不完整的结构均可回退到原始字节。
+fn unique<'a>(tag: &'a Tag, name: &[u8], id: u8) -> Option<&'a Tag> {
+    let mut fields = tag.children.iter().filter(|t| t.name == name);
+    let field = fields.next()?;
+    (field.id == id && fields.next().is_none()).then_some(field)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Coordinates {
+    Terrain(i32, i32),
+    Entity(i32, i32),
+}
+impl Coordinates {
+    pub(super) fn slot(self) -> usize {
+        let (x, z) = match self {
+            Self::Terrain(x, z) | Self::Entity(x, z) => (x, z),
+        };
+        (x.rem_euclid(32) + 32 * z.rem_euclid(32)) as usize
+    }
+}
+
+pub(super) fn coordinates(raw: &[u8], allow_entities: bool) -> Option<Coordinates> {
     let root = bounded_root(raw)?;
     let level = child(&root, b"Level").unwrap_or(&root);
-    let value = |name: &[u8]| {
-        let mut tags = level.children.iter().filter(|t| t.name == name);
-        let tag = tags.next()?;
-        if tag.id != 3 || tags.next().is_some() {
-            return None;
-        }
+    let int = |name: &[u8]| {
         Some(i32::from_be_bytes(
-            raw[tag.payload.clone()].try_into().ok()?,
+            raw[unique(level, name, 3)?.payload.clone()]
+                .try_into()
+                .ok()?,
         ))
     };
-    Some((value(b"xPos")?, value(b"zPos")?))
+    if let (Some(x), Some(z)) = (int(b"xPos"), int(b"zPos")) {
+        return Some(Coordinates::Terrain(x, z));
+    }
+    if !allow_entities {
+        return None;
+    }
+    let entities = unique(&root, b"Entities", 9)?;
+    if entities.list_type != 10 && !(entities.list_type == 0 && entities.items.is_empty()) {
+        return None;
+    }
+    let pos = &raw[unique(&root, b"Position", 11)?.payload.clone()];
+    if pos.len() != 12 || pos[..4] != 2i32.to_be_bytes() {
+        return None;
+    }
+    Some(Coordinates::Entity(
+        i32::from_be_bytes(pos[4..8].try_into().ok()?),
+        i32::from_be_bytes(pos[8..].try_into().ok()?),
+    ))
 }
 
 // Ranges refer to the original NBT wire bytes.

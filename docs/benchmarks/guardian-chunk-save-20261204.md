@@ -2,6 +2,8 @@
 
 用本地世界的 13 版存档测了两个候选。优先级最高的是区块换扇区后留下的旧数据。让编码器先比对父文件同一位置，再处理有变化的旧流，301 个 MCA 增量帧合计省了 **1,664,561 B（3.24%）**。调色板重排的收益集中在旧区块升级时，126 个地形增量帧合计省了 **140,536 B（0.28%）**。两项实验各自与 AV `476d18d` 比较。逐文件结果、输入指纹和用时见[实验数据](guardian-chunk-save-20261204.json)。
 
+两项候选已接入正式编解码器。[联合实测与旧库续写验证](guardian-amcp6-20261204.md)
+
 ## zlib 配方核对
 
 Guardian 26.3（`d5822ca2a1`）的 `ChunkMap.save` 从脏区块生成 `SerializableChunkData`，`RegionFileStorage.write` 将 NBT 写入 `RegionFile` 的输出流。`RegionFileVersion.VERSION_DEFLATE` 用单参数 `DeflaterOutputStream` 包装它，`DedicatedServerProperties` 的 `region-file-compression` 缺省为 `deflate`。样本目标区块对应的 26.1.2（`9f011f2be3`）使用同一调用。1.16.5（`26cca02d93`）写作方法引用 `DeflaterOutputStream::new`。Java 接口选用默认压缩器。经典 zlib 的默认等级等效于 6，具体字节由产生存档的运行时和写入器决定。

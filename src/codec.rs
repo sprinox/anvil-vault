@@ -340,11 +340,18 @@ impl Frame {
     pub fn region(raw: &[u8], cfg: Options, base: Option<([u8; 32], &[u8])>) -> Result<Self> {
         use crate::region;
         // A filter limit is not a backup failure. Keep oversized representations independent.
-        if let Ok(wire) = region::pack(raw, base.map(|(_, b)| b), cfg.recipe_workers) {
+        if let Ok(packed) = region::pack_candidates(raw, base.map(|(_, b)| b), cfg.recipe_workers) {
             let _t = crate::metrics::time(&crate::metrics::OUTER_ENCODE_US);
-            let (tag, compressed) = match cfg.mode {
-                CompressionMode::Zstd => (9, zstd::bulk::compress(&wire, cfg.zstd_region_level)?),
-                CompressionMode::Lzma2 => (10, lzma2(&wire, cfg.lzma2_region_preset, REGION_DICT)?),
+            let (tag, (inner, compressed)) = match cfg.mode {
+                CompressionMode::Zstd => {
+                    // 两个独立帧候选共用压缩上下文，每次仍从空字典开始。
+                    let mut encoder = zstd::bulk::Compressor::new(cfg.zstd_region_level)?;
+                    (9, packed.compress(|wire| Ok(encoder.compress(wire)?))?)
+                }
+                CompressionMode::Lzma2 => (
+                    10,
+                    packed.compress(|wire| lzma2(wire, cfg.lzma2_region_preset, REGION_DICT))?,
+                ),
                 CompressionMode::Store => bail!("region filter disabled"),
             };
             if compressed.len() + if base.is_some() { 32 } else { 0 } < raw.len() {
@@ -364,7 +371,7 @@ impl Frame {
                 bytes.extend(compressed);
                 return Ok(Self {
                     tag: tag + if base.is_some() { 2 } else { 0 },
-                    inner: wire.len(),
+                    inner,
                     bytes,
                 });
             }

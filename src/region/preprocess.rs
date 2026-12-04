@@ -8,9 +8,11 @@ pub(crate) use fields::Plan as FieldPlan;
 mod nbt;
 use super::spans::Spans;
 use bincode::Options;
+pub(crate) use nbt::palette;
 const LINEAR_MAGIC: &[u8; 5] = b"AMCP3";
 const FIELD_MAGIC: &[u8; 5] = b"AMCP4";
 const EXPERIMENT_MAGIC: &[u8; 5] = b"AMCP5";
+const PREDICTIVE_MAGIC: &[u8; 5] = b"AMCP6";
 const MAX_MCA: usize = super::MAX_REGION;
 const MAX_WIRE: usize = super::MAX_WIRE;
 const BLOCK: usize = 64;
@@ -168,6 +170,12 @@ enum Control {
     Reserved, // 保留编号 4；后续控制记录不能重新编号。
     Fields(u8, FieldPlan),
     Times(u8, Vec<times::TimeEdit>),
+    PaletteCopies {
+        k: u8,
+        edits: Vec<palette::Edit>,
+        ops: Vec<(u32, u32, u32)>,
+        len: usize,
+    },
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -181,14 +189,61 @@ enum Format {
     Linear,
     Fields,
     Experimental,
+    Predictive,
 }
 
-// 当前写端按实际使用的控制记录选 AMCP3/4/5。枚举的序号属于历史 wire 格式。
-pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>> {
+// 仅在独立帧实际抽出实体残留时才有第二个候选。外层用实际配置压缩后择小。
+pub struct Packed {
+    primary: Vec<u8>,
+    alternative: Option<Vec<u8>>,
+}
+
+impl Packed {
+    // 只保留较小的最终载荷。相等时选原布局，恢复时可以少处理实体残留。
+    pub fn compress(
+        self,
+        mut compress: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<(usize, Vec<u8>)> {
+        let mut winner = (self.primary.len(), compress(&self.primary)?);
+        drop(self.primary);
+        if let Some(wire) = self.alternative {
+            let bytes = compress(&wire)?;
+            if bytes.len() <= winner.1.len() {
+                winner = (wire.len(), bytes);
+            }
+        }
+        Ok(winner)
+    }
+}
+
+fn layout_body(
+    layout: Box<linear::LinearLayout>,
+    lanes: Box<Lanes>,
+    pool: Option<Box<fields::Pool>>,
+    extended: bool,
+    records: Vec<stale::Stale>,
+) -> Body {
+    if extended || !records.is_empty() {
+        Body::Experimental(layout, lanes, pool, records)
+    } else if let Some(pool) = pool {
+        Body::Fields(layout, lanes, pool)
+    } else {
+        Body::Linear(layout, lanes)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>> {
+    Ok(pack_candidates(input, base, workers)?.primary)
+}
+
+pub fn pack_candidates(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Packed> {
     ensure!(
         input.len() <= MAX_MCA && base.is_none_or(|b| b.len() <= MAX_MCA),
         "MCA exceeds filter limit"
     );
+    let mut independent_alternative = None;
+    let mut predictive = false;
     let body = if let Some(mut region) = AnvilInput::new(input) {
         let prior = base.and_then(AnvilInput::new);
         let mut c = Lanes::default();
@@ -227,6 +282,18 @@ pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>
                             len: p.middle.len(),
                         }
                     }
+                    Record::PaletteSpans(k, edits, s) => {
+                        predictive = true;
+                        total += edits.iter().map(|e| e.wire_budget()).sum::<usize>()
+                            + s.copies.len() * 12;
+                        c.text.extend_from_slice(&s.literals);
+                        Control::PaletteCopies {
+                            k,
+                            edits,
+                            ops: s.copies,
+                            len: s.literals.len(),
+                        }
+                    }
                     Record::TemporalSpans(k, s) => {
                         total += s.copies.len() * 12;
                         c.text.extend_from_slice(&s.literals);
@@ -245,30 +312,69 @@ pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>
                 Ok(())
             },
         )?;
-        let stale = if base.is_none() {
-            stale::collect(&mut region)
-        } else {
-            Vec::new()
-        };
+        let stale::Collected {
+            records,
+            independent_entities,
+        } = stale::collect(&mut region, base);
         let layout = Box::new(linear::LinearLayout::pack(&region, prior.as_ref(), base));
-        let lanes = Box::new(c);
-        if timed || !stale.is_empty() {
-            Body::Experimental(layout, lanes, grouped.then(|| Box::new(fields.pool)), stale)
-        } else if grouped {
-            Body::Fields(layout, lanes, Box::new(fields.pool))
-        } else {
-            Body::Linear(layout, lanes)
+        predictive |= (base.is_some() && !records.is_empty()) || !independent_entities.is_empty();
+        if !independent_entities.is_empty() {
+            for r in &independent_entities {
+                region.gaps.to_mut()[r.clone()].copy_from_slice(&input[r.clone()]);
+            }
+            independent_alternative = Some((
+                Box::new(linear::LinearLayout::pack(&region, None, None)),
+                independent_entities,
+            ));
         }
+        layout_body(
+            layout,
+            Box::new(c),
+            grouped.then(|| Box::new(fields.pool)),
+            timed || predictive,
+            records,
+        )
     } else {
         Body::Literal(input.to_vec())
     };
-    let frame = Frame {
+    let mut frame = Frame {
         size: input.len(),
         digest: *blake3::hash(input).as_bytes(),
         base: base.map(|b| *blake3::hash(b).as_bytes()),
         body,
     };
+    let primary = serialize(&frame, predictive);
+    let alternative = if let Some((layout, entities)) = independent_alternative {
+        let Body::Experimental(_, lanes, pool, mut records) = frame.body else {
+            unreachable!()
+        };
+        records.retain(|r| {
+            entities
+                .binary_search_by_key(&(r.sector as usize), |range| range.start / 4096)
+                .is_err()
+        });
+        // 两种表示共享已编码的槽和字段池，只有间隙及残留表不同。
+        frame.body = layout_body(layout, lanes, pool, false, records);
+        serialize(&frame, false).ok()
+    } else {
+        None
+    };
+    match (primary, alternative) {
+        (Ok(primary), alternative) => Ok(Packed {
+            primary,
+            alternative,
+        }),
+        (Err(_), Some(primary)) => Ok(Packed {
+            primary,
+            alternative: None,
+        }),
+        (Err(e), None) => Err(e),
+    }
+}
+
+fn serialize(frame: &Frame, predictive: bool) -> Result<Vec<u8>> {
     let mut out = match frame.body {
+        Body::Experimental(..) if predictive => PREDICTIVE_MAGIC,
         Body::Experimental(..) => EXPERIMENT_MAGIC,
         Body::Fields(..) => FIELD_MAGIC,
         _ => LINEAR_MAGIC,
@@ -277,7 +383,7 @@ pub fn pack(input: &[u8], base: Option<&[u8]>, workers: usize) -> Result<Vec<u8>
     let options = bincode::DefaultOptions::new()
         .with_varint_encoding()
         .with_limit((MAX_WIRE - LINEAR_MAGIC.len()) as u64);
-    options.serialize_into(&mut out, &frame)?;
+    options.serialize_into(&mut out, frame)?;
     Ok(out)
 }
 
@@ -292,6 +398,8 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
         (Format::Fields, bytes)
     } else if let Some(bytes) = input.strip_prefix(EXPERIMENT_MAGIC) {
         (Format::Experimental, bytes)
+    } else if let Some(bytes) = input.strip_prefix(PREDICTIVE_MAGIC) {
+        (Format::Predictive, bytes)
     } else {
         anyhow::bail!("unsupported MCA frame format")
     };
@@ -314,10 +422,13 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
             let mut stale = Vec::new();
             let (template, c, pool) = match region {
                 Body::Experimental(layout, lanes, pool, records)
-                    if format == Format::Experimental =>
+                    if matches!(format, Format::Experimental | Format::Predictive) =>
                 {
                     ensure!(
-                        records.len() <= f.size / 4096 && (records.is_empty() || base.is_none()),
+                        records.len() <= f.size / 4096
+                            && (format == Format::Predictive
+                                || records.is_empty()
+                                || base.is_none()),
                         "invalid stale record table"
                     );
                     stale = records;
@@ -354,7 +465,10 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                         )
                     }
                     Control::Times(k, edits) => {
-                        ensure!(format == Format::Experimental, "unexpected time control");
+                        ensure!(
+                            matches!(format, Format::Experimental | Format::Predictive),
+                            "unexpected time control"
+                        );
                         Record::Times(k, edits)
                     }
                     Control::Same => Record::Same,
@@ -387,6 +501,20 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                             },
                         )
                     }
+                    Control::PaletteCopies { k, edits, ops, len } => {
+                        ensure!(
+                            format == Format::Predictive && base.is_some() && k <= 9,
+                            "unexpected palette control"
+                        );
+                        Record::PaletteSpans(
+                            k,
+                            edits,
+                            Spans {
+                                copies: ops,
+                                literals: take(&mut text, len)?.to_vec(),
+                            },
+                        )
+                    }
                     Control::Copies { k, ops, len } => {
                         ensure!(k <= 9, "invalid compression level");
                         Record::TemporalSpans(
@@ -407,7 +535,7 @@ pub fn unpack(input: &[u8], base: Option<&[u8]>) -> Result<Vec<u8>> {
                     && opaque.is_empty(),
                 "unused column data"
             );
-            stale::restore(&mut out, stale)?;
+            stale::restore(&mut out, stale, base, format == Format::Predictive)?;
             out
         }
     };
@@ -465,7 +593,7 @@ fn relocated_slot_keeps_original_layout_and_chooses_required_wire_version() -> R
 fn only_current_mca_formats_are_accepted() -> Result<()> {
     let mut wire = pack(b"literal", None, 1)?;
     assert_eq!(unpack(&wire, None)?, b"literal");
-    for magic in [b"AMCP1", b"AMCP2", b"AMCP6"] {
+    for magic in [b"AMCP1", b"AMCP2", b"AMCP7"] {
         wire[..5].copy_from_slice(magic);
         assert_eq!(
             unpack(&wire, None).unwrap_err().to_string(),
@@ -474,3 +602,6 @@ fn only_current_mca_formats_are_accepted() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod predictive_tests;

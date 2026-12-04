@@ -10,6 +10,7 @@ anyhow = "1"
 blake3 = "1"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
+memchr = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 libz-sys = { version = "1", features = ["static"] }
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "encoder", "xz"] }

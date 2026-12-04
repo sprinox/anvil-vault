@@ -1,11 +1,15 @@
 use anyhow::{Context, Result, ensure};
 
 mod byte_scan;
+#[cfg(test)]
+mod guardian_bench;
 mod preprocess;
 #[cfg(test)]
 mod simd_bench;
 mod spans;
-pub use preprocess::{pack, unpack};
+#[cfg(test)]
+use preprocess::pack;
+pub use preprocess::{pack_candidates, unpack};
 pub const MAX_REGION: usize = 16 << 20;
 pub const MAX_WIRE: usize = 64 << 20;
 pub fn valid(data: &[u8]) -> bool {
@@ -147,6 +151,7 @@ enum Record {
     Fields(u8, preprocess::FieldPlan),
 
     Times(u8, Vec<preprocess::times::TimeEdit>),
+    PaletteSpans(u8, Vec<preprocess::palette::Edit>, spans::Spans),
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Predictor {
@@ -325,21 +330,24 @@ fn encode_records(
                 continue;
             }
             let (pred, best) = select_patch(&raw, &neighbor, temporal.as_deref(), score)?;
-            let record = Record::Recipe(k, pred, best);
-
-            let record = if let Some(base) = temporal.as_deref()
-                && let Some(spans) = super::region::spans::candidate(base, &raw)
-            {
-                let candidate = Record::TemporalSpans(k, spans);
-                if score(&bincode::serialize(&candidate)?)? < score(&bincode::serialize(&record)?)?
-                {
-                    candidate
-                } else {
-                    record
+            let mut record = Record::Recipe(k, pred, best);
+            if let Some(base) = temporal.as_deref() {
+                let copies = spans::candidate(base, &raw).map(|p| Record::TemporalSpans(k, p));
+                let palette = preprocess::palette::candidate(base, &raw)
+                    .map(|(edits, p)| Record::PaletteSpans(k, edits, p));
+                let mut candidates = [copies, palette].into_iter().flatten().peekable();
+                if candidates.peek().is_some() {
+                    let mut best_score = score(&bincode::serialize(&record)?)?;
+                    for candidate in candidates {
+                        // 映射表、复制指令、字面量一并计分，平局优先普通记录。
+                        let cost = score(&bincode::serialize(&candidate)?)?;
+                        if cost < best_score {
+                            best_score = cost;
+                            record = candidate;
+                        }
+                    }
                 }
-            } else {
-                record
-            };
+            }
             neighbor = raw;
             record
         } else {
@@ -385,6 +393,15 @@ fn restore_slots(
                 restore_zlib(&neighbor, k)?
             }
 
+            Record::PaletteSpans(k, edits, spans) => {
+                let (2, old) = prior.context("missing palette base")? else {
+                    anyhow::bail!("palette base is not zlib")
+                };
+                let mut predicted = inflate(old).context("invalid palette base")?;
+                preprocess::palette::apply(&mut predicted, &edits)?;
+                neighbor = spans.apply(&predicted)?;
+                restore_zlib(&neighbor, k)?
+            }
             Record::TemporalSpans(k, spans) => {
                 let (2, old) = prior.context("missing span base")? else {
                     anyhow::bail!("span base is not zlib")
