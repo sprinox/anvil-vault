@@ -5,9 +5,9 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 ## 安装与首次验证
 
 1. 准备 MCDReforged ≥ 2.12.2、Python ≥ 3.9、与插件同一版本的 `anvil-vault`。插件只依赖 MCDR。Windows、Linux、macOS 均通过同平台的 `anvil-vault ctl` 访问本地 `service.sock`。Windows 的标准 Python 构建有的未导出 `socket.AF_UNIX`，这条路径也能工作。
-2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。回滚默认启用。只做备份时用 `start REPO WORLD --no-rollback`：`!!av back` 和 `!!av back ID` 会在选择快照、请求确认、倒计时或停服之前被拒绝，不生成 `pending.json`。后端离线或不支持预检时也不会停服。原有只靠省略开关来禁用回滚的启动脚本，更新时务必补上 `--no-rollback`。
-3. 把同一发布中的 `AnvilVault-v<版本>.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!av`，迁移完成后可将 `prefix` 改为 `!!pb`。
-4. 执行 `!!av status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
+2. 选定仓库和实际存档目录。仓库、MCDR 配置、插件都应在世界目录以外。对新库执行 `anvil-vault init REPO`，已有库直接执行 `anvil-vault start REPO WORLD`。运行 `anvil-vault ctl REPO world-info`，记录 AVP2 后的 32 位实例号。回滚默认启用。只做备份时用 `start REPO WORLD --no-rollback`：`!!vault back` 和 `!!vault back ID` 会在选择快照、请求确认、倒计时或停服之前被拒绝，不生成 `pending.json`。后端离线或不支持预检时也不会停服。原有只靠省略开关来禁用回滚的启动脚本，更新时务必补上 `--no-rollback`。
+3. 把同一发布中的 `AnvilVault-v<版本>.mcdr` 放进 MCDR 的 `plugins/`，运行 `!!MCDR plugin reloadall`，或重启 MCDR。首次加载会生成 `config/anvil_vault/config.json`。填入可执行文件、仓库**绝对路径**（CLI 若使用缺省仓库，这里填它的实际绝对路径）和实例号，然后执行 `!!MCDR plugin reload anvil_vault`。专用前缀默认为 `!!vault`，迁移完成后可将 `prefix` 改为 `!!pb`。
+4. 执行 `!!vault status`，空闲服务应显示未释放世界请求 `-`。在**世界副本**先演练 `make 演练`、`show 1`、`back 1`、`confirm`、`list --all`。核对实际文件和保护快照。备份号以 `make` 的回执为准。
 
 MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端接收后停止接收新任务，按队列顺序完成已有任务并退出。只重启游戏或热重载插件时，后端继续运行。完成首次配置后，插件每次加载都会连接已运行的后端，或启动已离线的后端。自动启动使用该实例已绑定的世界目录和上次启动的回滚设置。旧服务未记录此设置时按禁用回滚启动，需要回滚时用新版 `start REPO WORLD` 手动启动一次。
 
@@ -18,7 +18,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
   "repository": "D:/vault",
   "executable": "D:/tools/anvil-vault.exe",
   "instance": "0123456789abcdef0123456789abcdef",
-  "prefix": "!!av"
+  "prefix": "!!vault"
 }
 ```
 
@@ -46,7 +46,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 
 手动和自动备份完成后，插件广播快照编号、类型、备注、耗时、文件数和体积。**逻辑大小**是将这一版完整还原后的文件字节总和。**分卷新增**是本次写入后仓库已提交分卷字节数的净增量，包括清单帧。索引、日志和文件系统分配空间另计。在线备份还区分保存准备（含配置的保存后延迟）与从提交到收到完成回执的时间。插件在恢复自动保存并释放世界请求之后查询本次统计。缺少统计时仍报告备份成功，收录告警随完成消息显示。这些详细回执需要同时更新后端和插件。
 
-日常手动和自动备份默认 `verify_on_backup: false`。后端仍核对源文件并将分卷、目录与成功回执持久化，节省的是发布前逐个解码新快照可达对象的时间。已有分卷的潜在损坏可能到恢复或校验时才发现。要在每次备份中检查这些对象，在插件 `config.json` 中设置 `"verify_on_backup": true` 并重载插件。需要单独检查整库时执行 `!!av database validate`，校验期间游戏可正常自动保存。停服回滚前的保护备份始终严格校验。
+日常手动和自动备份默认 `verify_on_backup: false`。后端仍核对源文件并将分卷、目录与成功回执持久化，节省的是发布前逐个解码新快照可达对象的时间。已有分卷的潜在损坏可能到恢复或校验时才发现。要在每次备份中检查这些对象，在插件 `config.json` 中设置 `"verify_on_backup": true` 并重载插件。需要单独检查整库时执行 `!!vault database validate`，校验期间游戏可正常自动保存。停服回滚前的保护备份始终严格校验。
 
 回滚确认后，原本在线的服务器由 MCDR 软停。插件等待对应的 `on_server_stop`、退出码 0、PID 消失并核对进程代次。Rust 严格全读生成保护快照，再切换到目标。前端只在回执中的目标等于指定 ID 且保护 ID 大于目标时启动游戏。停服期间执行手动备份或回滚，要求本次加载的插件已观察到正常退出，并保持原有停服状态。加载插件前就已停掉的服务器可用离线 CLI 处理。保护快照只由 Rust 创建一次。
 
@@ -65,7 +65,7 @@ MCDR 正常退出时，插件会向配置的仓库实例发送 `stop`。后端�
 
 `config/anvil_vault/pending.json` 在第一次改变游戏状态之前记录原实例、仓库、UUID、操作和阶段。IPC 报错按原 ID 原参数有限重试。超时、错误回执、插件重载或后端重启后遇到不确定状态，前端保留记录并阻止新修改。它不会根据旧的 `done` 自动恢复游戏。重启 MCDR 时须避免其默认自动启动游戏，必要时用 `mcdreforged start --no-server-start`。
 
-1. 暂停定时器和其他写入方，确认旧管理器已退出。保留 `pending.json`，检查 `!!av status`、MCDR 日志与 `anvil-vault ctl REPO world-info`，核对实例、实际 JVM 和世界路径。
+1. 暂停定时器和其他写入方，确认旧管理器已退出。保留 `pending.json`，检查 `!!vault status`、MCDR 日志与 `anvil-vault ctl REPO world-info`，核对实例、实际 JVM 和世界路径。
 2. 记录中的 `prepare` 表示可能已经 `save-off` 或停服但尚未提交。`submit` 表示请求可能被接收，可用 `ctl REPO world-wait INSTANCE UUID 0` 检查。维护操作用 `world-admin-wait`。若不存在该 ID，须同时检查 `world-info` 和后端在线状态，不能只凭一次连接错误判断没有请求。
 3. 对已提交的世界任务，等到终态并核对整条回执和快照。`callback` 表示 `save-on` 或启动可能已经执行。`release` 表示游戏回调已经返回。管理员应根据实际进程和保存状态决定是否需要补做回调。处理完成后，使用**同一个** ID 执行 `ctl REPO world-release INSTANCE UUID`，确认 `released`。维护任务无需 `world-release`。未提交的准备失败须由管理员在检查游戏后决定是否重新开启自动保存。
 4. 确认服务没有遗留世界任务、实际状态安全后，把该次 `pending.json` **移出插件数据目录留档**。遇到 `rollback_fence` 或 `uncertain` 请先按 [AVP2 恢复说明](SERVICE.md) 检查保留目录。仅移动本地记录不会解除 Rust 的回滚保护。

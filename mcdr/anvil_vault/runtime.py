@@ -13,7 +13,7 @@ from .peer import Peer, TransportError, byte_size, note_text, positive, short_no
 
 
 DEFAULTS = {
-    'allow_imported_rollback': False, 'prefix': '!!av', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
+    'allow_imported_rollback': False, 'prefix': '!!vault', 'repository': '', 'instance': '', 'executable': 'anvil-vault',
     'verify_on_backup': False,
     'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled', '(?:System chat: )?Saving is already turned off'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],

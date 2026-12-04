@@ -17,7 +17,7 @@ from anvil_vault.runtime import DEFAULTS, Runtime
 class ComponentTests(unittest.TestCase):
     def test_snapshot_buttons_only_suggest_commands_and_keep_prime_colors(self):
         row = Snapshot(7, 100, 'manual', '备注\n第二行')
-        nodes = row.component('!!av', interactive=True, can_manage=True).to_json_object()
+        nodes = row.component('!!vault', interactive=True, can_manage=True).to_json_object()
         serialized = json.dumps(nodes, ensure_ascii=False)
         self.assertIn('"color": "gold"', serialized)
         self.assertIn('"color": "dark_green"', serialized)
@@ -37,9 +37,9 @@ class ComponentTests(unittest.TestCase):
         visit(nodes)
         self.assertEqual({item['action'] for item in actions}, {'suggest_command'})
         self.assertEqual({item['value'] for item in actions}, {
-            '!!av show 7', '!!av back 7', '!!av delete 7',
+            '!!vault show 7', '!!vault back 7', '!!vault delete 7',
         })
-        console = row.component('!!av')
+        console = row.component('!!vault')
         self.assertNotIn('clickEvent', json.dumps(console.to_json_object()))
         self.assertIn('\\n', console.to_plain_text())
 
@@ -55,8 +55,8 @@ class ComponentTests(unittest.TestCase):
 
     def test_reader_sees_details_but_no_management_actions(self):
         row = Snapshot(8, 100, 'rollback-protection', '')
-        component = row.component('!!vault', interactive=True, can_manage=False)
-        self.assertIn('!!vault show 8', json.dumps(component.to_json_object()))
+        component = row.component('!!customvault', interactive=True, can_manage=False)
+        self.assertIn('!!customvault show 8', json.dumps(component.to_json_object()))
         self.assertNotIn('[>]', component.to_plain_text())
         self.assertNotIn('[x]', component.to_plain_text())
 

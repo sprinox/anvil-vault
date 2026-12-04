@@ -19,17 +19,17 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
    .\anvil-vault-windows-x64.exe ctl D:/mc-backups world-info
    ```
 
-   首次加载插件会生成 `config/anvil_vault/config.json`。填入后端程序和仓库的绝对路径，以及 `AVP2` 后面的 32 位实例号。保存后执行 `!!MCDR plugin reload anvil_vault`，再用 `!!av status` 检查连接。此后 MCDR 启动时会自动启动离线的后端，正常退出时也会通知后端排空队列并停止。例如：
+   首次加载插件会生成 `config/anvil_vault/config.json`。填入后端程序和仓库的绝对路径，以及 `AVP2` 后面的 32 位实例号。保存后执行 `!!MCDR plugin reload anvil_vault`，再用 `!!vault status` 检查连接。此后 MCDR 启动时会自动启动离线的后端，正常退出时也会通知后端排空队列并停止。例如：
 
    ```json
    {
      "executable": "D:/tools/anvil-vault-windows-x64.exe",
      "repository": "D:/mc-backups",
      "instance": "替换成 world-info 输出的实例号",
-     "prefix": "!!av"
+     "prefix": "!!vault"
    }
    ```
-4. 游戏内用 `!!av make 更新模组前` 创建带备注的备份，完成提示会列出耗时、文件数、还原后的大小和本次分卷新增量。用 `!!av list` 翻页浏览历史，用 `!!av database validate` 检查整个仓库。点击列表中的编号可填入详情命令，点击 `[>]` 或 `[x]` 可填入回滚或删除命令；按回车后才会发送。只有具备管理权限的玩家才会看到回滚和删除按钮；这两项操作仍需确认。
+4. 游戏内用 `!!vault make 更新模组前` 创建带备注的备份，完成提示会列出耗时、文件数、还原后的大小和本次分卷新增量。用 `!!vault list` 翻页浏览历史，用 `!!vault database validate` 检查整个仓库。点击列表中的编号可填入详情命令，点击 `[>]` 或 `[x]` 可填入回滚或删除命令；按回车后才会发送。只有具备管理权限的玩家才会看到回滚和删除按钮；这两项操作仍需确认。
 
 更完整的安装、权限、保存时序和故障处理见 [MCDR 安装指南](docs/MCDR.md)。迁移 Prime Backup 历史时，Windows 用户从同一发布下载 `anvil-prime-import-windows-x64.zip`，Linux 和 macOS 用户下载 `import_prime_backup.py` 搭配对应平台的主程序。用法见[整库导入指南](docs/PRIME_IMPORT.md)。
 
