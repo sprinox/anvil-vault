@@ -1,0 +1,1630 @@
+{
+  "date": "2026-12-04",
+  "av_revision": "476d18d",
+  "guardian_revisions": {
+    "26.3": "d5822ca2a1",
+    "26.1.2": "9f011f2be3",
+    "1.21.4": "3a3c6263f5",
+    "1.21.1": "d47305d7cf"
+  },
+  "settings": {
+    "snapshots": [
+      3826,
+      3838
+    ],
+    "size_interval_bytes": [
+      8192,
+      16777216
+    ],
+    "outer_codec": "zstd",
+    "outer_level": 16,
+    "recipe_workers": 1,
+    "bytes": "Frame.bytes.len() including parent key when present",
+    "timings": "one in-memory encode and decode per arm per case, wall clock microseconds",
+    "source_manifest": "SHA-256 over sorted UTF-8 rows: target_revision<TAB>relative_path<TAB>parent_sha256_or_dash<TAB>target_sha256<LF>"
+  },
+  "inventory": {
+    "changed": 312,
+    "identical": 10773,
+    "deleted": 0,
+    "added": 89,
+    "size_excluded": 11
+  },
+  "census_by_kind": {
+    "entities": {
+      "active": 13232,
+      "added_slot": 965,
+      "changed_shared": 2479,
+      "exact_bytes": 243905,
+      "exact_changed_match": 14,
+      "exact_changed_match_bytes": 9755,
+      "exact_level6": 305,
+      "exact_same_live_coords": 180,
+      "exact_same_live_coords_bytes": 156019,
+      "exact_same_physical": 290,
+      "exact_same_physical_bytes": 233557,
+      "exact_stale": 305,
+      "gap_bytes": 6142888,
+      "identical_live_payload": 9788,
+      "identical_moved": 1737,
+      "moved": 4163,
+      "recipe_exact": 1736,
+      "recipe_exact6": 1736,
+      "recipe_samples": 1736,
+      "recipe_type2": 1736,
+      "removed_slot": 675,
+      "shared": 12267,
+      "unique_exact6": 882,
+      "unique_samples": 882,
+      "valid_pair": 111
+    },
+    "poi": {
+      "active": 1665,
+      "changed_shared": 204,
+      "exact_bytes": 1156,
+      "exact_level6": 10,
+      "exact_same_physical": 6,
+      "exact_same_physical_bytes": 677,
+      "exact_stale": 10,
+      "gap_bytes": 905378,
+      "moved": 945,
+      "recipe_exact": 849,
+      "recipe_exact6": 849,
+      "recipe_samples": 849,
+      "recipe_type2": 849,
+      "shared": 1654,
+      "unique_exact6": 163,
+      "unique_samples": 163,
+      "valid_pair": 64,
+      "identical_live_payload": 1450,
+      "identical_moved": 756,
+      "added_slot": 11
+    },
+    "region": {
+      "active": 121925,
+      "changed_shared": 41509,
+      "exact_bytes": 6784646,
+      "exact_changed_match": 5,
+      "exact_changed_match_bytes": 34239,
+      "exact_level6": 713,
+      "exact_same_live_coords": 713,
+      "exact_same_live_coords_bytes": 6784646,
+      "exact_same_physical": 708,
+      "exact_same_physical_bytes": 6750407,
+      "exact_stale": 713,
+      "gap_bytes": 35548731,
+      "identical_live_payload": 74066,
+      "moved": 41197,
+      "palette_identical": 848874,
+      "palette_samples": 41509,
+      "parsed_chunk": 41509,
+      "recipe_exact": 2016,
+      "recipe_exact6": 2016,
+      "recipe_samples": 2016,
+      "recipe_type2": 2016,
+      "sections": 882688,
+      "shared": 115575,
+      "unique_exact6": 1050,
+      "unique_samples": 1050,
+      "valid_pair": 126,
+      "canonical_new_only": 824,
+      "common_order_changed": 1130,
+      "common_packed_bytes": 2796192,
+      "membership_changed": 32864,
+      "packed_changed": 36023,
+      "packed_changed_bytes": 77697280,
+      "permutation_blocks_changed": 12521,
+      "permutation_no_block_changed": 824,
+      "permutation_raw_indices_changed": 781322,
+      "permutation_validated": 950,
+      "pure_packed_bytes": 1999072,
+      "pure_packed_changed": 950,
+      "pure_permutation": 950,
+      "time_only": 24029,
+      "added_slot": 6350
+    }
+  },
+  "census_total": {
+    "active": 136822,
+    "added_slot": 7326,
+    "changed_shared": 44192,
+    "exact_bytes": 7029707,
+    "exact_changed_match": 19,
+    "exact_changed_match_bytes": 43994,
+    "exact_level6": 1028,
+    "exact_same_live_coords": 893,
+    "exact_same_live_coords_bytes": 6940665,
+    "exact_same_physical": 1004,
+    "exact_same_physical_bytes": 6984641,
+    "exact_stale": 1028,
+    "gap_bytes": 42596997,
+    "identical_live_payload": 85304,
+    "identical_moved": 2493,
+    "moved": 46305,
+    "recipe_exact": 4601,
+    "recipe_exact6": 4601,
+    "recipe_samples": 4601,
+    "recipe_type2": 4601,
+    "removed_slot": 675,
+    "shared": 129496,
+    "unique_exact6": 2095,
+    "unique_samples": 2095,
+    "valid_pair": 301,
+    "palette_identical": 848874,
+    "palette_samples": 41509,
+    "parsed_chunk": 41509,
+    "sections": 882688,
+    "canonical_new_only": 824,
+    "common_order_changed": 1130,
+    "common_packed_bytes": 2796192,
+    "membership_changed": 32864,
+    "packed_changed": 36023,
+    "packed_changed_bytes": 77697280,
+    "permutation_blocks_changed": 12521,
+    "permutation_no_block_changed": 824,
+    "permutation_raw_indices_changed": 781322,
+    "permutation_validated": 950,
+    "pure_packed_bytes": 1999072,
+    "pure_packed_changed": 950,
+    "pure_permutation": 950,
+    "time_only": 24029
+  },
+  "palette_version_pairs": [
+    {
+      "parent": 3955,
+      "target": 4790,
+      "changed_chunks": 8124,
+      "pure_palette_permutations": 207,
+      "equal_4096_blocks": 180
+    },
+    {
+      "parent": 4189,
+      "target": 4790,
+      "changed_chunks": 4782,
+      "pure_palette_permutations": 650,
+      "equal_4096_blocks": 644
+    },
+    {
+      "parent": 4790,
+      "target": 4790,
+      "changed_chunks": 28603,
+      "pure_palette_permutations": 93,
+      "equal_4096_blocks": 0
+    }
+  ],
+  "paired_delta": {
+    "arms": [
+      "production",
+      "parent_aware_stale_and_entity_position"
+    ],
+    "input_digest": "f947dca54ad370353802bc793ce01821ee89c9b5ac0d5c2be62a7925d39ff99d",
+    "total": {
+      "files": 301,
+      "frame_bytes": [
+        51417159,
+        49752598
+      ],
+      "saved_bytes": 1664561,
+      "smaller": 98,
+      "equal": 203,
+      "larger": 0,
+      "max_increase_bytes": 0,
+      "encode_us": [
+        78134815,
+        79014640
+      ],
+      "decode_us": [
+        31502556,
+        31815130
+      ]
+    },
+    "by_kind": {
+      "entities": {
+        "files": 111,
+        "frame_bytes": [
+          1209751,
+          1101834
+        ],
+        "saved_bytes": 107917,
+        "smaller": 53,
+        "equal": 58,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          784797,
+          772626
+        ],
+        "decode_us": [
+          228460,
+          242076
+        ]
+      },
+      "poi": {
+        "files": 64,
+        "frame_bytes": [
+          33806,
+          33806
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 64,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          44432,
+          46470
+        ],
+        "decode_us": [
+          13723,
+          13887
+        ]
+      },
+      "region": {
+        "files": 126,
+        "frame_bytes": [
+          50173602,
+          48616958
+        ],
+        "saved_bytes": 1556644,
+        "smaller": 45,
+        "equal": 81,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          77305586,
+          78195544
+        ],
+        "decode_us": [
+          31260373,
+          31559167
+        ]
+      }
+    },
+    "by_target_snapshot": {
+      "3827": {
+        "files": 23,
+        "frame_bytes": [
+          1195517,
+          1107645
+        ],
+        "saved_bytes": 87872,
+        "smaller": 10,
+        "equal": 13,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4465680,
+          4576035
+        ],
+        "decode_us": [
+          2631087,
+          2672457
+        ]
+      },
+      "3828": {
+        "files": 17,
+        "frame_bytes": [
+          450450,
+          362212
+        ],
+        "saved_bytes": 88238,
+        "smaller": 8,
+        "equal": 9,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          1436267,
+          1487975
+        ],
+        "decode_us": [
+          1142364,
+          1161337
+        ]
+      },
+      "3829": {
+        "files": 22,
+        "frame_bytes": [
+          1541058,
+          1319371
+        ],
+        "saved_bytes": 221687,
+        "smaller": 8,
+        "equal": 14,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4321678,
+          4299400
+        ],
+        "decode_us": [
+          2790007,
+          2802163
+        ]
+      },
+      "3830": {
+        "files": 28,
+        "frame_bytes": [
+          184252,
+          177948
+        ],
+        "saved_bytes": 6304,
+        "smaller": 7,
+        "equal": 21,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          3177763,
+          3190574
+        ],
+        "decode_us": [
+          2561668,
+          2530448
+        ]
+      },
+      "3831": {
+        "files": 46,
+        "frame_bytes": [
+          6127999,
+          5805968
+        ],
+        "saved_bytes": 322031,
+        "smaller": 16,
+        "equal": 30,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          11192980,
+          11346035
+        ],
+        "decode_us": [
+          5077258,
+          5133708
+        ]
+      },
+      "3832": {
+        "files": 20,
+        "frame_bytes": [
+          34465410,
+          33896087
+        ],
+        "saved_bytes": 569323,
+        "smaller": 17,
+        "equal": 3,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          35345171,
+          35831528
+        ],
+        "decode_us": [
+          6543468,
+          6689069
+        ]
+      },
+      "3833": {
+        "files": 45,
+        "frame_bytes": [
+          527692,
+          484825
+        ],
+        "saved_bytes": 42867,
+        "smaller": 6,
+        "equal": 39,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4969204,
+          4994491
+        ],
+        "decode_us": [
+          3935941,
+          3941528
+        ]
+      },
+      "3834": {
+        "files": 32,
+        "frame_bytes": [
+          5891423,
+          5666798
+        ],
+        "saved_bytes": 224625,
+        "smaller": 8,
+        "equal": 24,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          7979314,
+          8029900
+        ],
+        "decode_us": [
+          2859391,
+          2893237
+        ]
+      },
+      "3835": {
+        "files": 39,
+        "frame_bytes": [
+          752380,
+          698711
+        ],
+        "saved_bytes": 53669,
+        "smaller": 7,
+        "equal": 32,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          3847898,
+          3850088
+        ],
+        "decode_us": [
+          2843994,
+          2861203
+        ]
+      },
+      "3836": {
+        "files": 5,
+        "frame_bytes": [
+          144403,
+          119909
+        ],
+        "saved_bytes": 24494,
+        "smaller": 5,
+        "equal": 0,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          122348,
+          127275
+        ],
+        "decode_us": [
+          63671,
+          68182
+        ]
+      },
+      "3837": {
+        "files": 10,
+        "frame_bytes": [
+          104792,
+          81341
+        ],
+        "saved_bytes": 23451,
+        "smaller": 6,
+        "equal": 4,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          219016,
+          220812
+        ],
+        "decode_us": [
+          152640,
+          156285
+        ]
+      },
+      "3838": {
+        "files": 14,
+        "frame_bytes": [
+          31783,
+          31783
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 14,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          1057496,
+          1060527
+        ],
+        "decode_us": [
+          901067,
+          905513
+        ]
+      }
+    }
+  },
+  "independent_entities": {
+    "arms": [
+      "production",
+      "entity_position"
+    ],
+    "input_digest": "7be5d3a73aa923b4dca1b643f45c6ada31abec2e0972a355c4bebb591d6e5cb3",
+    "total": {
+      "files": 188,
+      "frame_bytes": [
+        58116089,
+        57174443
+      ],
+      "saved_bytes": 941646,
+      "smaller": 143,
+      "equal": 43,
+      "larger": 2,
+      "max_increase_bytes": 3497,
+      "encode_us": [
+        10383440,
+        10253085
+      ],
+      "decode_us": [
+        351325,
+        610462
+      ]
+    },
+    "by_target_snapshot": {
+      "3826": {
+        "files": 169,
+        "frame_bytes": [
+          57942087,
+          57011945
+        ],
+        "saved_bytes": 930142,
+        "smaller": 133,
+        "equal": 34,
+        "larger": 2,
+        "max_increase_bytes": 3497,
+        "encode_us": [
+          10222505,
+          10090270
+        ],
+        "decode_us": [
+          327788,
+          585111
+        ]
+      },
+      "3831": {
+        "files": 6,
+        "frame_bytes": [
+          34107,
+          32281
+        ],
+        "saved_bytes": 1826,
+        "smaller": 4,
+        "equal": 2,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          29701,
+          29350
+        ],
+        "decode_us": [
+          4328,
+          4486
+        ]
+      },
+      "3832": {
+        "files": 7,
+        "frame_bytes": [
+          64706,
+          61973
+        ],
+        "saved_bytes": 2733,
+        "smaller": 4,
+        "equal": 3,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          75576,
+          76388
+        ],
+        "decode_us": [
+          10344,
+          10860
+        ]
+      },
+      "3834": {
+        "files": 6,
+        "frame_bytes": [
+          75189,
+          68244
+        ],
+        "saved_bytes": 6945,
+        "smaller": 2,
+        "equal": 4,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          55658,
+          57077
+        ],
+        "decode_us": [
+          8865,
+          10005
+        ]
+      }
+    }
+  },
+  "terrain_palette": {
+    "arms": [
+      "production",
+      "exact_array_remap_and_temporal_copy"
+    ],
+    "input_digest": "aa7fba9c51f513352ad1a7896202d7a6cc9697e44ec0ad458aa90970346785ff",
+    "total": {
+      "files": 126,
+      "frame_bytes": [
+        50173602,
+        50033066
+      ],
+      "saved_bytes": 140536,
+      "smaller": 25,
+      "equal": 101,
+      "larger": 0,
+      "max_increase_bytes": 0,
+      "encode_us": [
+        77305586,
+        77875529
+      ],
+      "decode_us": [
+        31260373,
+        31184338
+      ]
+    },
+    "by_target_snapshot": {
+      "3827": {
+        "files": 8,
+        "frame_bytes": [
+          1013448,
+          1011304
+        ],
+        "saved_bytes": 2144,
+        "smaller": 3,
+        "equal": 5,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4384274,
+          4785277
+        ],
+        "decode_us": [
+          2608975,
+          2617590
+        ]
+      },
+      "3828": {
+        "files": 6,
+        "frame_bytes": [
+          366981,
+          366958
+        ],
+        "saved_bytes": 23,
+        "smaller": 1,
+        "equal": 5,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          1394840,
+          1462803
+        ],
+        "decode_us": [
+          1130219,
+          1129962
+        ]
+      },
+      "3829": {
+        "files": 7,
+        "frame_bytes": [
+          1447746,
+          1446872
+        ],
+        "saved_bytes": 874,
+        "smaller": 2,
+        "equal": 5,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4231507,
+          4337663
+        ],
+        "decode_us": [
+          2762150,
+          2736952
+        ]
+      },
+      "3830": {
+        "files": 9,
+        "frame_bytes": [
+          76935,
+          76865
+        ],
+        "saved_bytes": 70,
+        "smaller": 1,
+        "equal": 8,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          3098007,
+          3122670
+        ],
+        "decode_us": [
+          2539495,
+          2497678
+        ]
+      },
+      "3831": {
+        "files": 21,
+        "frame_bytes": [
+          5944609,
+          5832317
+        ],
+        "saved_bytes": 112292,
+        "smaller": 11,
+        "equal": 10,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          11073903,
+          11562471
+        ],
+        "decode_us": [
+          5041705,
+          5015041
+        ]
+      },
+      "3832": {
+        "files": 13,
+        "frame_bytes": [
+          34355408,
+          34351814
+        ],
+        "saved_bytes": 3594,
+        "smaller": 2,
+        "equal": 11,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          35271015,
+          34360362
+        ],
+        "decode_us": [
+          6532533,
+          6540433
+        ]
+      },
+      "3833": {
+        "files": 18,
+        "frame_bytes": [
+          382543,
+          382442
+        ],
+        "saved_bytes": 101,
+        "smaller": 1,
+        "equal": 17,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          4869796,
+          4996638
+        ],
+        "decode_us": [
+          3906894,
+          3895487
+        ]
+      },
+      "3834": {
+        "files": 16,
+        "frame_bytes": [
+          5855682,
+          5834244
+        ],
+        "saved_bytes": 21438,
+        "smaller": 4,
+        "equal": 12,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          7906426,
+          8121553
+        ],
+        "decode_us": [
+          2832535,
+          2838196
+        ]
+      },
+      "3835": {
+        "files": 16,
+        "frame_bytes": [
+          621907,
+          621907
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 16,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          3761422,
+          3811044
+        ],
+        "decode_us": [
+          2814957,
+          2819630
+        ]
+      },
+      "3836": {
+        "files": 1,
+        "frame_bytes": [
+          48714,
+          48714
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 1,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          90818,
+          101735
+        ],
+        "decode_us": [
+          55341,
+          55026
+        ]
+      },
+      "3837": {
+        "files": 5,
+        "frame_bytes": [
+          45684,
+          45684
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 5,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          189113,
+          183623
+        ],
+        "decode_us": [
+          143612,
+          142028
+        ]
+      },
+      "3838": {
+        "files": 6,
+        "frame_bytes": [
+          13945,
+          13945
+        ],
+        "saved_bytes": 0,
+        "smaller": 0,
+        "equal": 6,
+        "larger": 0,
+        "max_increase_bytes": 0,
+        "encode_us": [
+          1034465,
+          1029690
+        ],
+        "decode_us": [
+          891957,
+          896315
+        ]
+      }
+    }
+  },
+  "stratified_sample": {
+    "arms_independent": [
+      "production",
+      "entity_position",
+      "disable_stale"
+    ],
+    "arms_delta": [
+      "production",
+      "parent_aware_stale_and_entity_position",
+      "unconditional_terrain_stale_zero_placeholder"
+    ],
+    "frames": {
+      "independent": {
+        "0": {
+          "files": 34,
+          "bytes": 66490747,
+          "encode_us": 47802802,
+          "decode_us": 8452778
+        },
+        "1": {
+          "files": 34,
+          "bytes": 66409007,
+          "encode_us": 47714731,
+          "decode_us": 8472166
+        },
+        "2": {
+          "files": 34,
+          "bytes": 70779141,
+          "encode_us": 47702980,
+          "decode_us": 7529483
+        }
+      },
+      "delta": {
+        "0": {
+          "files": 34,
+          "bytes": 299294,
+          "encode_us": 2307282,
+          "decode_us": 1813111
+        },
+        "1": {
+          "files": 34,
+          "bytes": 257003,
+          "encode_us": 2265435,
+          "decode_us": 1806031
+        },
+        "2": {
+          "files": 34,
+          "bytes": 8338831,
+          "encode_us": 4045656,
+          "decode_us": 2717396
+        }
+      }
+    }
+  },
+  "full_mca_roundtrips": 1308,
+  "individual_frame_bytes": {
+    "delta": {
+      "columns": ["target", "path", "baseline", "parent_aware"],
+      "rows": [
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 180, 180],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 132263, 121313],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 14071, 13504],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-2.0.mca", 7555, 7555],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-2.1.mca", 7062, 7062],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 175, 175],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 12868, 10876],
+        [3827, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 3330, 2786],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 261, 261],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 2516, 2516],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 276, 276],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-2.0.mca", 297, 297],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-2.1.mca", 279, 279],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 511, 511],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.0.1.mca", 425, 425],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 43329, 26287],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 525562, 506016],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 119433, 106231],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 88152, 88152],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 34419, 34419],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 16080, 9852],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 150644, 141776],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 35829, 26896],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 212, 212],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 62098, 56309],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 3184, 2619],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 512, 223],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 14030, 13620],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 1581, 1048],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 526, 526],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 532, 532],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 162, 162],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 467, 467],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.0.1.mca", 165, 165],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 9519, 9519],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 182364, 140304],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 998, 998],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 6857, 6857],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 148066, 114652],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 19177, 13999],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 10093, 10093],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 44628, 39677],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-1.2.mca", 11610, 11113],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-2.1.mca", 14189, 13656],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-2.2.mca", 4593, 3975],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 1071, 1071],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 4229, 4229],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 253, 253],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 568, 568],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 415, 415],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-1.2.mca", 390, 390],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-2.1.mca", 441, 441],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-2.2.mca", 409, 409],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 225, 225],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.0.1.mca", 198, 198],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 9725, 9725],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 560261, 491230],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.2.mca", 294335, 236648],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 358415, 294695],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-2.2.mca", 210882, 186232],
+        [3829, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2309, 2309],
+        [3829, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 11819, 11819],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 873, 282],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 64084, 61528],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 13813, 13117],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-1.2.mca", 4253, 3626],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-2.0.mca", 769, 769],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-2.1.mca", 7028, 6409],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-2.2.mca", 6535, 6535],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 594, 243],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 6477, 5613],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 503, 503],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 268, 268],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 605, 605],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 231, 231],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-1.2.mca", 180, 180],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-2.0.mca", 159, 159],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-2.1.mca", 223, 223],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-2.2.mca", 287, 287],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 236, 236],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.0.1.mca", 199, 199],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 844, 844],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 17493, 17493],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 6604, 6604],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.2.mca", 8152, 8152],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 1669, 1669],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 17396, 17396],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.2.mca", 22260, 22260],
+        [3830, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 427, 427],
+        [3830, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2090, 2090],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 807, 230],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 60909, 54943],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 1858, 1298],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 572, 283],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.-5.mca", 3099, 3099],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.-6.mca", 10062, 10062],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 6691, 6691],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 195, 195],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.1.-5.mca", 5253, 5253],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 3790, 3790],
+        [3831, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 264, 264],
+        [3831, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 684, 684],
+        [3831, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 163, 163],
+        [3831, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 229, 229],
+        [3831, "world/dimensions/minecraft/overworld/poi/r.1.-5.mca", 500, 500],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 761, 761],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 61476, 52957],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 60143, 45411],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 1437, 1437],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 5186, 5186],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 783, 783],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-4.mca", 1456, 1456],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-5.mca", 1151336, 1147730],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 2717621, 2709001],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 15753, 15753],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 24937, 14983],
+        [3831, "world/dimensions/minecraft/overworld/region/r.1.-5.mca", 116393, 116393],
+        [3831, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 87857, 87857],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.-1.-1.mca", 17184, 13679],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.-1.-2.mca", 694, 694],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.-1.0.mca", 34342, 21427],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.0.-1.mca", 13671, 13671],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 483, 483],
+        [3831, "world/dimensions/minecraft/the_nether/entities/r.0.0.mca", 13767, 10819],
+        [3831, "world/dimensions/minecraft/the_nether/poi/r.-1.-1.mca", 605, 605],
+        [3831, "world/dimensions/minecraft/the_nether/poi/r.-1.0.mca", 1450, 1450],
+        [3831, "world/dimensions/minecraft/the_nether/poi/r.0.-1.mca", 363, 363],
+        [3831, "world/dimensions/minecraft/the_nether/poi/r.0.0.mca", 5755, 5755],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 477774, 409353],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 7462, 7462],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 393881, 354257],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 496845, 396953],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 38738, 38738],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 281748, 239845],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.1.-1.mca", 681, 681],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.1.-2.mca", 2341, 2341],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.-1.-7.mca", 2475, 1884],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.-1.-8.mca", 47129, 35658],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.0.-6.mca", 3973, 3657],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.0.-7.mca", 10097, 9807],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.0.-8.mca", 22233, 21476],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 23149, 22695],
+        [3832, "world/dimensions/minecraft/overworld/poi/r.0.-8.mca", 946, 946],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-6.mca", 1751, 1751],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-7.mca", 932465, 906084],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-8.mca", 4132798, 4094675],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-2.-7.mca", 4430, 4430],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-2.-8.mca", 29849, 19635],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 2291403, 2257738],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-7.mca", 3778550, 3719772],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-8.mca", 5566354, 5505391],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 3060074, 2982211],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-7.mca", 6369961, 6200040],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-8.mca", 4764926, 4722980],
+        [3832, "world/dimensions/minecraft/overworld/region/r.2.-5.mca", 21336, 18478],
+        [3832, "world/dimensions/minecraft/overworld/region/r.2.-6.mca", 3401511, 3366779],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 180, 180],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 84230, 77201],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 2806, 2806],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 197, 197],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.-5.mca", 215, 215],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.-6.mca", 1474, 1474],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.-7.mca", 212, 212],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 8806, 8313],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 1453, 670],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.1.-5.mca", 16577, 15580],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 8606, 8606],
+        [3833, "world/dimensions/minecraft/overworld/entities/r.1.-7.mca", 706, 706],
+        [3833, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 264, 264],
+        [3833, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 426, 426],
+        [3833, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 163, 163],
+        [3833, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 228, 228],
+        [3833, "world/dimensions/minecraft/overworld/poi/r.0.1.mca", 168, 168],
+        [3833, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 90508, 64864],
+        [3833, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 838, 838],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-5.mca", 1530, 1530],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 29723, 29723],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-7.mca", 26635, 26635],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2016, 2016],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 499, 499],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-5.mca", 41351, 33430],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 107481, 107481],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-7.mca", 24744, 24744],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.-1.-1.mca", 4128, 4128],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.-1.-2.mca", 195, 195],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.-1.0.mca", 5331, 5331],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.0.-1.mca", 3543, 3543],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 427, 427],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.0.0.mca", 2246, 2246],
+        [3833, "world/dimensions/minecraft/the_nether/poi/r.-1.-1.mca", 265, 265],
+        [3833, "world/dimensions/minecraft/the_nether/poi/r.-1.0.mca", 503, 503],
+        [3833, "world/dimensions/minecraft/the_nether/poi/r.0.-1.mca", 175, 175],
+        [3833, "world/dimensions/minecraft/the_nether/poi/r.0.0.mca", 1625, 1625],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 6357, 6357],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 1123, 1123],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 3655, 3655],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 10277, 10277],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 29481, 29481],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 3332, 3332],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.1.-2.mca", 872, 872],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.1.-5.mca", 2121, 2121],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 684, 684],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 15414, 15414],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 232, 232],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 193, 193],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 699, 699],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 193, 193],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 5917, 5917],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.-3.mca", 1156, 1156],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 8535, 8535],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 468, 468],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 1776, 1776],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 273, 273],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 272, 272],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.-1.-1.mca", 3972, 3972],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.-1.-2.mca", 6064, 5517],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.-1.0.mca", 2542, 2542],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.0.-1.mca", 989, 446],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 1830, 1238],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.0.0.mca", 398, 398],
+        [3834, "world/dimensions/minecraft/the_nether/poi/r.-1.-1.mca", 275, 275],
+        [3834, "world/dimensions/minecraft/the_nether/poi/r.-1.0.mca", 492, 492],
+        [3834, "world/dimensions/minecraft/the_nether/poi/r.0.-1.mca", 160, 160],
+        [3834, "world/dimensions/minecraft/the_nether/poi/r.0.0.mca", 1604, 1604],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 53323, 53323],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 302695, 278494],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-3.mca", 3515301, 3385547],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 12088, 12088],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-2.-3.mca", 34663, 33960],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 2844, 2844],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 756710, 741925],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-3.mca", 1156514, 1103014],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 3147, 3147],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 168, 168],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 89904, 83382],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 2011, 1313],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 217, 217],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 10337, 6869],
+        [3835, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 1289, 664],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 265, 265],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 427, 427],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 218, 218],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.-2.1.mca", 201, 201],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 239, 239],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 800, 800],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 88315, 53489],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 602, 602],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 415, 415],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 8792, 2199],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 360, 360],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.-1.-1.mca", 5080, 5080],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.-1.-2.mca", 1775, 1775],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.-1.-3.mca", 3539, 3539],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.-1.0.mca", 4704, 4704],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.0.-1.mca", 2155, 2155],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 1362, 1362],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.0.-3.mca", 925, 925],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.0.0.mca", 3131, 3131],
+        [3835, "world/dimensions/minecraft/the_nether/poi/r.-1.-1.mca", 272, 272],
+        [3835, "world/dimensions/minecraft/the_nether/poi/r.-1.0.mca", 488, 488],
+        [3835, "world/dimensions/minecraft/the_nether/poi/r.0.-1.mca", 160, 160],
+        [3835, "world/dimensions/minecraft/the_nether/poi/r.0.0.mca", 1606, 1606],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 6835, 6835],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 54642, 54642],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-3.mca", 9371, 9371],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-4.mca", 450, 450],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 4762, 4762],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 4591, 4591],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 234118, 234118],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-3.mca", 203852, 202915],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-4.mca", 1265, 1265],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 2737, 2737],
+        [3836, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 808, 228],
+        [3836, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 88315, 82255],
+        [3836, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 538, 248],
+        [3836, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 6028, 5431],
+        [3836, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 48714, 31747],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 804, 225],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 51859, 51046],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 1157, 595],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 523, 237],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 4765, 4093],
+        [3837, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 44010, 23471],
+        [3837, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 580, 580],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 245, 245],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 438, 438],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 411, 411],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 182, 182],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 14410, 14410],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 200, 200],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 187, 187],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 1940, 1940],
+        [3838, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 266, 266],
+        [3838, "world/dimensions/minecraft/overworld/poi/r.-1.0.mca", 411, 411],
+        [3838, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 242, 242],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 615, 615],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 9723, 9723],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 394, 394],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 598, 598],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2336, 2336],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 279, 279]
+      ]
+    },
+    "initial_entity": {
+      "columns": ["target", "path", "baseline", "entity_position"],
+      "rows": [
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.-1.mca", 695616, 686079],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.-2.mca", 476960, 455643],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.-3.mca", 44535, 36631],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 697796, 681478],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 141330, 130703],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.2.mca", 39568, 38838],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.3.mca", 482800, 474688],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.4.mca", 23702, 23447],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-1.5.mca", 10937, 10346],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-10.1.mca", 11465, 9857],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-10.2.mca", 5877, 5353],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-10.3.mca", 1761, 1062],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-11.1.mca", 124667, 112398],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-11.2.mca", 72243, 68608],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-11.3.mca", 11218, 10068],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-12.1.mca", 9412, 8808],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-12.2.mca", 8208, 7632],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.-1.mca", 123827, 115984],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.-2.mca", 235183, 230889],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.-3.mca", 70326, 59917],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.0.mca", 131802, 122507],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.1.mca", 113451, 104275],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.2.mca", 184105, 180423],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.3.mca", 56970, 49401],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.4.mca", 33837, 30245],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.5.mca", 11728, 11728],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-2.6.mca", 7415, 7415],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.-1.mca", 811993, 791245],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.-2.mca", 37970, 33957],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.-3.mca", 28472, 25927],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.-4.mca", 2011, 1731],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.0.mca", 99458, 92168],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.1.mca", 50909, 48245],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.2.mca", 23581, 23305],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.3.mca", 51107, 44098],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.4.mca", 26121, 20500],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.5.mca", 5893, 5893],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-3.6.mca", 13360, 13360],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.-1.mca", 75233, 63995],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.-2.mca", 84604, 76862],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.-3.mca", 37615, 36009],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.-4.mca", 2555, 2288],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.0.mca", 8771, 7878],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.1.mca", 50013, 49402],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.2.mca", 45599, 44196],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.3.mca", 159898, 150984],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.4.mca", 16496, 15751],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.5.mca", 6400, 6400],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-4.6.mca", 3174, 3174],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.-1.mca", 1672, 1108],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.-2.mca", 1618, 1618],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.1.mca", 14029, 13377],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.2.mca", 26340, 25758],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.3.mca", 14210, 12189],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.-5.4.mca", 5167, 4487],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 62216, 56995],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-2.mca", 118982, 95568],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-3.mca", 85330, 78533],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-4.mca", 4887, 4887],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-5.mca", 5637, 4279],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.-6.mca", 4847, 4073],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 232037, 219988],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.1.mca", 183286, 174471],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.2.mca", 91364, 91364],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.3.mca", 35190, 31975],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.4.mca", 11784, 11784],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.0.5.mca", 29524, 25742],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-1.mca", 24126, 22788],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-2.mca", 67464, 62405],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-3.mca", 34074, 31023],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-4.mca", 4435, 4435],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-5.mca", 146867, 136114],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 28713, 24417],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.0.mca", 109103, 101359],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.1.mca", 229432, 224990],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.2.mca", 25987, 25476],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.3.mca", 105973, 96455],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.4.mca", 5257, 5257],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.1.5.mca", 14567, 13874],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.-5.mca", 4511, 3658],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.0.mca", 43257, 39891],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.1.mca", 2744, 2466],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.2.mca", 10445, 9827],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.3.mca", 9215, 8461],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.2.4.mca", 3202, 3202],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.3.2.mca", 13136, 13136],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.3.3.mca", 24312, 24312],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.3.4.mca", 45544, 42867],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.3.5.mca", 19467, 18838],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.3.6.mca", 33660, 28718],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.4.3.mca", 15462, 15462],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.4.4.mca", 16047, 14953],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.4.5.mca", 711171, 693524],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.4.6.mca", 29725, 26435],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.5.3.mca", 5364, 4597],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.5.4.mca", 30391, 28866],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.5.5.mca", 48155, 45821],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.5.6.mca", 16262, 13325],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.6.-3.mca", 4524, 3846],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.6.-4.mca", 41000, 38270],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.6.4.mca", 9288, 8708],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.6.5.mca", 3228, 2602],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.7.-3.mca", 2418, 1689],
+        [3826, "world/dimensions/minecraft/overworld/entities/r.7.-4.mca", 42203, 41619],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-1.mca", 33350, 31844],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-2.mca", 1581, 1581],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-3.mca", 59337, 59337],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-4.mca", 43463, 42003],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-5.mca", 33919, 33919],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-6.mca", 17413, 17413],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.-7.mca", 3871, 3391],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-1.0.mca", 39277, 37276],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-2.-4.mca", 23992, 19519],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-2.-7.mca", 17394, 14667],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-2.2.mca", 4389, 3872],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-3.1.mca", 3424, 2958],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-3.2.mca", 18975, 18975],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-4.-5.mca", 1317, 879],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-4.0.mca", 16288, 13095],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-4.1.mca", 8848, 6811],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-4.2.mca", 1887, 1454],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.-3.mca", 10076, 7968],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.-4.mca", 15680, 15680],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.-5.mca", 4745, 4745],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.-6.mca", 16813, 16158],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.-7.mca", 10803, 8247],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.-5.0.mca", 2318, 2318],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-1.mca", 70409, 67919],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-2.mca", 1115, 1115],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-3.mca", 154912, 158409],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-4.mca", 32674, 31413],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-5.mca", 19126, 19005],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-6.mca", 26933, 27683],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.-7.mca", 25364, 21586],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.0.mca", 66129, 65352],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.0.2.mca", 19159, 19159],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.-3.mca", 6431, 6431],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.-4.mca", 45749, 45369],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.-5.mca", 30871, 24045],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.-6.mca", 14864, 14405],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.1.mca", 23463, 23463],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.1.2.mca", 475, 475],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.2.-4.mca", 12996, 11909],
+        [3826, "world/dimensions/minecraft/the_end/entities/r.2.-5.mca", 660, 660],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-1.-1.mca", 5472883, 5422687],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-1.-2.mca", 4255070, 4224029],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-1.0.mca", 2791384, 2764393],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-1.1.mca", 26007, 21866],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-1.2.mca", 653, 653],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-2.-1.mca", 11352602, 11139665],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-2.-2.mca", 11085663, 11010834],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-2.0.mca", 2037229, 2032583],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-2.1.mca", 49198, 43877],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-2.2.mca", 587, 587],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-3.-1.mca", 5081369, 5065435],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-3.-2.mca", 5215139, 5181845],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-3.-3.mca", 1340, 769],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-3.0.mca", 813910, 810148],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-3.1.mca", 653, 653],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-4.-1.mca", 587, 587],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.-4.0.mca", 1386, 816],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.0.-1.mca", 72729, 65099],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 1508, 950],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.0.0.mca", 240968, 234537],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.0.1.mca", 93789, 88424],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.0.2.mca", 2420, 1851],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.1.-1.mca", 12084, 8946],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.1.0.mca", 9760, 9200],
+        [3826, "world/dimensions/minecraft/the_nether/entities/r.1.1.mca", 5858, 5330],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.-5.mca", 2237, 2237],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.-6.mca", 4622, 4622],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.-7.mca", 3191, 2893],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.-1.-8.mca", 3521, 3160],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.-7.mca", 15077, 14791],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.0.-8.mca", 5459, 4578],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.-1.-9.mca", 6289, 5591],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.0.-9.mca", 2756, 2175],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.1.-7.mca", 18383, 17522],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.1.-8.mca", 11852, 11259],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.2.-6.mca", 8896, 8896],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.2.-7.mca", 12890, 12890],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.2.-8.mca", 3640, 3640],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-2.-19.mca", 1084, 1084],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-2.-20.mca", 1544, 1544],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-3.-19.mca", 2208, 2208],
+        [3834, "world/dimensions/minecraft/overworld/entities/r.-3.-20.mca", 23766, 23766],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.-1.-3.mca", 39738, 33357],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.0.-3.mca", 6849, 6285]
+      ]
+    },
+    "terrain_palette": {
+      "columns": ["target", "path", "baseline", "palette_predictor"],
+      "rows": [
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 43329, 43329],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 525562, 525562],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 119433, 118611],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 88152, 87027],
+        [3827, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 34419, 34222],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 16080, 16080],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 150644, 150644],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 35829, 35829],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 9519, 9519],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 182364, 182364],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 998, 998],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 6857, 6857],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 148066, 148066],
+        [3828, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 19177, 19154],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 9725, 9725],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 560261, 560196],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.2.mca", 294335, 294335],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 358415, 358415],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-2.2.mca", 210882, 210882],
+        [3829, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2309, 2309],
+        [3829, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 11819, 11010],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 844, 844],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 17493, 17493],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 6604, 6604],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.2.mca", 8152, 8152],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 1669, 1669],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 17396, 17326],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-2.2.mca", 22260, 22260],
+        [3830, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 427, 427],
+        [3830, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2090, 2090],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 761, 761],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 61476, 61476],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 60143, 60143],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-2.0.mca", 1437, 1437],
+        [3831, "world/dimensions/minecraft/overworld/region/r.-2.1.mca", 5186, 5186],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 783, 783],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-4.mca", 1456, 1360],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-5.mca", 1151336, 1150810],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 2717621, 2715195],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 15753, 15753],
+        [3831, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 24937, 24937],
+        [3831, "world/dimensions/minecraft/overworld/region/r.1.-5.mca", 116393, 115191],
+        [3831, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 87857, 87729],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 477774, 447345],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 7462, 7462],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 393881, 361476],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 496845, 469537],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 38738, 37472],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 281748, 265564],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.1.-1.mca", 681, 681],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.1.-2.mca", 2341, 2019],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-6.mca", 1751, 1751],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-7.mca", 932465, 932465],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-1.-8.mca", 4132798, 4132798],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-2.-7.mca", 4430, 4430],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-2.-8.mca", 29849, 29849],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 2291403, 2291403],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-7.mca", 3778550, 3778550],
+        [3832, "world/dimensions/minecraft/overworld/region/r.0.-8.mca", 5566354, 5566354],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 3060074, 3059876],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-7.mca", 6369961, 6369961],
+        [3832, "world/dimensions/minecraft/overworld/region/r.1.-8.mca", 4764926, 4764926],
+        [3832, "world/dimensions/minecraft/overworld/region/r.2.-5.mca", 21336, 21336],
+        [3832, "world/dimensions/minecraft/overworld/region/r.2.-6.mca", 3401511, 3398115],
+        [3833, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 90508, 90508],
+        [3833, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 838, 838],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-5.mca", 1530, 1530],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-6.mca", 29723, 29723],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.-7.mca", 26635, 26635],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2016, 2016],
+        [3833, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 499, 499],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-5.mca", 41351, 41351],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-6.mca", 107481, 107481],
+        [3833, "world/dimensions/minecraft/overworld/region/r.1.-7.mca", 24744, 24744],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 6357, 6357],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 1123, 1022],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 3655, 3655],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 10277, 10277],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 29481, 29481],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 3332, 3332],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.1.-2.mca", 872, 872],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.1.-5.mca", 2121, 2121],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 5917, 5917],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.-3.mca", 1156, 1156],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 8535, 8535],
+        [3834, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 468, 468],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 1776, 1776],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 273, 273],
+        [3834, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 272, 272],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 53323, 40431],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 302695, 295021],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.-3.mca", 3515301, 3515301],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 12088, 11303],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-2.-3.mca", 34663, 34663],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 2844, 2844],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 756710, 756623],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.-3.mca", 1156514, 1156514],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 3147, 3147],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 800, 800],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 88315, 88315],
+        [3835, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 602, 602],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 415, 415],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 8792, 8792],
+        [3835, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 360, 360],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 6835, 6835],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-2.mca", 54642, 54642],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-3.mca", 9371, 9371],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.-4.mca", 450, 450],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 4762, 4762],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-1.mca", 4591, 4591],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-2.mca", 234118, 234118],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-3.mca", 203852, 203852],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.-4.mca", 1265, 1265],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.0.0.mca", 2737, 2737],
+        [3836, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 48714, 48714],
+        [3837, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 44010, 44010],
+        [3837, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 580, 580],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 245, 245],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 438, 438],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 411, 411],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 615, 615],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 9723, 9723],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 394, 394],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 598, 598],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.0.mca", 2336, 2336],
+        [3838, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 279, 279]
+      ]
+    },
+    "stratified": {
+      "columns": ["target", "path", "initial_baseline", "initial_entity", "initial_no_stale", "delta_baseline", "delta_parent_aware", "delta_unconditional"],
+      "rows": [
+        [3827, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 142821, 133389, 142821, 14071, 13504, 14071],
+        [3827, "world/dimensions/minecraft/overworld/poi/r.-2.1.mca", 902, 902, 902, 279, 279, 279],
+        [3827, "world/dimensions/minecraft/overworld/region/r.0.-1.mca", 7068150, 7068150, 8213525, 16080, 9852, 3200746],
+        [3828, "world/dimensions/minecraft/overworld/entities/r.0.-1.mca", 62215, 57046, 62215, 512, 223, 512],
+        [3828, "world/dimensions/minecraft/overworld/poi/r.-1.-1.mca", 5137, 5137, 5137, 526, 526, 526],
+        [3828, "world/dimensions/minecraft/overworld/region/r.-1.1.mca", 7091530, 7091530, 7364472, 998, 998, 404859],
+        [3829, "world/dimensions/minecraft/overworld/entities/r.-1.1.mca", 139279, 134412, 139279, 44628, 39677, 44628],
+        [3829, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 988, 988, 988, 415, 415, 415],
+        [3829, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 6718368, 6718368, 7121770, 9725, 9725, 573054],
+        [3830, "world/dimensions/minecraft/overworld/entities/r.-2.1.mca", 118221, 110542, 118221, 7028, 6409, 7028],
+        [3830, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 980, 980, 980, 231, 231, 231],
+        [3830, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 6309328, 6309328, 6768277, 844, 844, 847916],
+        [3831, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 29264, 26117, 29264, 3790, 3790, 3790],
+        [3831, "world/dimensions/minecraft/the_nether/poi/r.0.0.mca", 22633, 22633, 22633, 5755, 5755, 5755],
+        [3831, "world/dimensions/minecraft/the_nether/region/r.1.-1.mca", 2794792, 2794792, 2911108, 681, 681, 133997],
+        [3832, "world/dimensions/minecraft/overworld/entities/r.1.-6.mca", 40837, 40396, 40837, 23149, 22695, 23149],
+        [3832, "world/dimensions/minecraft/overworld/poi/r.0.-8.mca", 995, 995, 995, 946, 946, 946],
+        [3832, "world/dimensions/minecraft/overworld/region/r.-2.-8.mca", 19394, 19394, 29651, 29849, 19635, 20009],
+        [3833, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 1658, 1126, 1658, 427, 427, 427],
+        [3833, "world/dimensions/minecraft/the_nether/poi/r.-1.-1.mca", 1137, 1137, 1137, 265, 265, 265],
+        [3833, "world/dimensions/minecraft/the_nether/region/r.-1.-1.mca", 5193149, 5193149, 5400383, 6357, 6357, 239081],
+        [3834, "world/dimensions/minecraft/the_nether/entities/r.0.-2.mca", 2217, 1640, 2217, 1830, 1238, 1830],
+        [3834, "world/dimensions/minecraft/the_nether/poi/r.-1.0.mca", 3819, 3819, 3819, 492, 492, 492],
+        [3834, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 4817364, 4817364, 5039151, 12088, 12088, 308099],
+        [3835, "world/dimensions/minecraft/overworld/poi/r.-1.1.mca", 988, 988, 988, 218, 218, 218],
+        [3835, "world/dimensions/minecraft/the_nether/entities/r.-1.-3.mca", 55592, 46242, 55592, 3539, 3539, 3539],
+        [3835, "world/dimensions/minecraft/the_nether/region/r.-1.0.mca", 4808453, 4808453, 5035424, 4762, 4762, 307139],
+        [3836, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 230907, 218715, 230907, 6028, 5431, 6028],
+        [3836, "world/dimensions/minecraft/overworld/region/r.-1.0.mca", 6775764, 6775764, 7160204, 48714, 31747, 576985],
+        [3837, "world/dimensions/minecraft/overworld/entities/r.-1.0.mca", 717600, 701659, 717600, 51859, 51046, 51859],
+        [3837, "world/dimensions/minecraft/overworld/region/r.0.1.mca", 6762080, 6762080, 7137810, 411, 411, 704053],
+        [3838, "world/dimensions/minecraft/overworld/entities/r.0.0.mca", 232513, 220100, 232513, 1940, 1940, 1940],
+        [3838, "world/dimensions/minecraft/overworld/poi/r.0.0.mca", 1652, 1652, 1652, 242, 242, 242],
+        [3838, "world/dimensions/minecraft/overworld/region/r.-1.-1.mca", 6320020, 6320020, 6785011, 615, 615, 854723]
+      ]
+    }
+  }
+}
