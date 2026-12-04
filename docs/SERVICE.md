@@ -2,7 +2,7 @@
 
 使用 MCDReforged 管理游戏时，可安装 [MCDR 前端插件](MCDR.md)，通过聊天或控制台操作此协议。
 
-一个世界由一个 Java 管理器协调。Rust 不发暂停、写入或重载指令；Java 不拿文件锁。管理器必须控制所有写世界的线程、模组和子进程；无法确保它们在窗口内不写时，请停服备份。回滚由独立于游戏 JVM 的启动器执行，关闭自动重启策略，不要在即将退出的插件中等待回滚。
+同一组世界由一个 Java 管理器协调。Rust 不发暂停、写入或重载指令；Java 不拿文件锁。管理器必须控制所有写世界的线程、模组和子进程；无法确保它们在窗口内不写时，请停服备份。回滚由独立于游戏 JVM 的启动器执行，关闭自动重启策略，不要在即将退出的插件中等待回滚。
 
 ## 启停与通信
 
@@ -12,6 +12,19 @@ anvil-vault start REPO WORLD
 anvil-vault ctl REPO world-info
 anvil-vault ctl REPO health
 ```
+
+多世界部署可重复传入 `--world`。同样的参数也适用于离线 `backup` 和前台 `serve`。
+
+```text
+anvil-vault start REPO server/world --world server/world_nether --world server/world_the_end
+anvil-vault ctl REPO world-roots INSTANCE
+```
+
+`world-roots` 的 AVP2 操作为 `roots`、状态为 `info`，结果是 JSON 路径数组，主世界在首位。实例持久保存整组路径，`ensure-running` 恢复同一绑定。各根目录以末级名称区分，忽略大小写判重。多世界快照的根目录直接包含各世界的子目录，普通 `restore` 会导出这一层。单世界快照的根仍然是世界内容。一次创建发布一个快照号，文件追踪和 MCA 路径提示按世界隔离。
+
+多世界回滚先核对目标根目录的成员，再严格备份整组。暂存模式先生成所有暂存目录，记录切换意图，随后逐个改名。就地模式在第一次修改前记录整组意图。多个目录之间的文件系统切换并非原子操作。中断后保持 JVM 停止，逐一核对所有世界，再解除栅栏。暂存模式主世界的旧目录和暂存目录后缀为 `实例-请求号`，其他世界在各自父目录下再追加 `.world-1`、`.world-2` 等，顺序见 `world-roots`。
+
+回滚成功后，后端在发出完成回执前用目标清单重建 MCA 差分提示。例如从 #3 回滚至 #2，#4 保存回滚前内容，#5 从 #2 对应路径的对象选择差分。相同内容仍可直接去重，首次出现的路径或已达到差分链上限的对象可写成完整帧。人工解除未完成的切换时会清空提示，下一次备份从人工确认的世界状态开始。
 
 `start` 等待就绪才返回 PID；诊断在 `REPO/service.log`。由系统服务管理时直接运行前台 `serve [REPO] WORLD`。`REPO` 省略时取当前工作目录下的 `anvil-vault-repo`。**回滚默认启用**；只做备份的部署请显式加 `--no-rollback`（旧脚本如果依靠省略开关来禁用，现在必须修改）。`--allow-rollback` 仍可显式传入，二者不能同时使用。世界、仓库必须是互不包含的本地目录，不得由其他服务管理同一世界。Java 和 `ctl` 通过本地 Unix Domain Socket `REPO/service.sock` 向常驻 Rust 服务发送命令。Java 示例使用 JDK 17 的 `SocketChannel`，启动和离线恢复使用本地 CLI。`service-v2.db` 持久保存任务、依赖和释放状态。
 

@@ -98,6 +98,19 @@ pub fn control(
     changes: &super::Changes,
 ) -> Result<()> {
     match args {
+        ["world-roots", inst] => {
+            instance(q, inst)?;
+            let mut roots = vec![std::path::PathBuf::from(setting(q, "world")?)];
+            roots.extend(super::worlds::bound_extras(q)?);
+            emit(
+                out,
+                inst,
+                "-",
+                "roots",
+                "info",
+                &serde_json::to_string(&roots)?,
+            )
+        }
         ["world-info"] | ["world-info", _, "rollback"] => {
             let op = if let [_, inst, "rollback"] = args {
                 instance(q, inst)?;

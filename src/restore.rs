@@ -89,7 +89,7 @@ fn directory(
     kind: u8,
     page: &[u8],
     workers: usize,
-    source: Option<&crate::backup::OfflineSource>,
+    source: Option<(&crate::backup::OfflineSource, &str)>,
 ) -> Result<()> {
     // 每层只保留一个有界清单页。不要在系统栈上嵌套数据库解码、文件 I/O 和目录回调。
     let mut stack = vec![DirectoryPage::new(kind, page, 0, 0)?];
@@ -112,13 +112,13 @@ fn directory(
                 {
                     let dest = path.join(name);
                     // 新保护快照发布的 hints 只筛选候选；实读字节必须匹配目标清单的对象键。
-                    if let Some(source) = source {
+                    if let Some((source, prefix)) = source {
                         let rel = dest.strip_prefix(root)?;
                         let matches: bool = db
                             .prepare_cached(
-                                "SELECT EXISTS(SELECT 1 FROM hints WHERE path=? AND root=?)",
+                                "SELECT EXISTS(SELECT 1 FROM hints WHERE path=(?1 || ?2) AND root=?3)",
                             )?
-                            .query_row(rusqlite::params![rel.to_str(), key], |r| r.get(0))?;
+                            .query_row(rusqlite::params![prefix, rel.to_str(), key], |r| r.get(0))?;
                         if matches
                             && let Some(raw) = source.matching_region(rel, job.raw_len(), &key)
                         {
@@ -237,6 +237,18 @@ pub(crate) fn restore_with_source(
     durable: bool,
     source: Option<&crate::backup::OfflineSource>,
 ) -> Result<()> {
+    let root = store::snapshot(db, id)?;
+    restore_root(db, repo, root, out, durable, source.map(|s| (s, "")))
+}
+
+pub(crate) fn restore_root(
+    db: &mut Connection,
+    repo: &Path,
+    root: Key,
+    out: &Path,
+    durable: bool,
+    source: Option<(&crate::backup::OfflineSource, &str)>,
+) -> Result<()> {
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -252,7 +264,6 @@ pub(crate) fn restore_with_source(
         sync_directory(&parent)?;
     }
     let tx = db.transaction()?;
-    let root: Key = store::snapshot(&tx, id)?;
     let (kind, page) = store::load(&tx, &root)?;
     let tmp = tempfile::Builder::new()
         .prefix(".anvil-restore-")
@@ -279,6 +290,27 @@ pub(crate) fn restore_with_source(
     if durable {
         sync_directory(&parent).context("restore was published; final parent sync failed")?;
     }
+    Ok(())
+}
+
+/// 保护备份会更新 hints。整个切换成功后，下一次编码必须从已还原的清单选择基底。
+pub(crate) fn reset_mca_parent(db: &mut Connection, target: i64) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM hints", [])?;
+    for (path, key) in inplace::manifest(&tx, store::snapshot(&tx, target)?)? {
+        if let Some(key) = key
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("mca"))
+        {
+            tx.prepare_cached("INSERT INTO hints VALUES(?,?)")?
+                .execute(rusqlite::params![
+                    path.to_str().context("invalid MCA path")?,
+                    key
+                ])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 

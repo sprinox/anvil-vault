@@ -43,7 +43,12 @@ fn stamp(m: &Metadata) -> Result<i64> {
     };
     Ok(ns.try_into()?)
 }
-fn scan_live(db: &Connection, root: &Path, warnings: &mut live::Warnings) -> Result<u64> {
+fn scan_live(
+    db: &Connection,
+    root: &Path,
+    warnings: &mut live::Warnings,
+    root_depth: usize,
+) -> Result<u64> {
     let mut size = 0u64;
     let mut rel = std::path::PathBuf::new();
     let mut dirs: Vec<(i64, fs::ReadDir)> = Vec::new();
@@ -99,7 +104,7 @@ fn scan_live(db: &Connection, root: &Path, warnings: &mut live::Warnings) -> Res
             Err(e) => return Err(e),
         };
         if m.is_dir() {
-            tree::check_dir_depth(dirs.len())?;
+            tree::check_dir_depth(root_depth + dirs.len())?;
         }
         insert.execute(params![
             parent,
@@ -155,9 +160,9 @@ pub(crate) fn blocks(
                     db.execute("DELETE FROM prior", [])?;
                     let prev: Option<Key> = db
                         .prepare_cached(
-                            "SELECT root FROM hints JOIN objects ON key=root WHERE path=?",
+                            "SELECT root FROM hints JOIN objects ON key=root WHERE path=?1 || ?2",
                         )?
-                        .query_row([rel], |r| r.get(0))
+                        .query_row([pending.hint_prefix, rel], |r| r.get(0))
                         .optional()?;
                     if let Some(old) = prev {
                         tree::hint_blocks(db, old, 0, &mut 0)?;
@@ -269,6 +274,7 @@ const EXTRA_FRAMES: usize = 2;
 const SMALL_FRAME_BYTES: usize = 2 << 20;
 
 pub(crate) struct RegionQueue<'s, 'env> {
+    hint_prefix: &'s str,
     scope: &'s std::thread::Scope<'s, 'env>,
     cfg: Options,
     parents: Option<&'s store::RegionParents>,
@@ -298,6 +304,7 @@ impl<'s, 'env> RegionQueue<'s, 'env> {
     ) -> Self {
         let (sender, completions) = std::sync::mpsc::channel();
         Self {
+            hint_prefix: "",
             sender,
             completions,
             scope,
@@ -691,7 +698,7 @@ pub(crate) fn region_bytes(
         crate::metrics::add(&crate::metrics::FALLBACK_BYTES, size);
         return blocks(db, raw.as_slice(), path, rel, size, pending);
     }
-    let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=? AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([rel], |r| r.get(0)).optional()?;
+    let prior: Option<Key> = db.prepare_cached("SELECT root FROM hints JOIN objects ON key=root JOIN frames USING(id) WHERE path=(?1 || ?2) AND kind=0 AND codec BETWEEN 9 AND 14")?.query_row([pending.hint_prefix, rel], |r| r.get(0)).optional()?;
     let base = prior
         .map(|k| store::DecodeJob::read_for_extension(db, k).map(|job| job.map(|j| (k, j))))
         .transpose()?
@@ -718,9 +725,10 @@ type WarningSink<'a> = dyn Fn(&str) -> Result<()> + 'a;
 pub struct Tracking<'a> {
     pub io: Option<&'a LiveIo>,
     pub parents: Option<&'a mut store::RegionParents>,
-    pub tracker: Option<&'a mut crate::tracking::Tracker>,
+    pub trackers: &'a mut [crate::tracking::Tracker],
     pub request: Option<&'a str>,
     pub live_world: bool,
+    pub extra_worlds: &'a [std::path::PathBuf],
     pub on_source_warning: Option<&'a WarningSink<'a>>,
 }
 
@@ -763,118 +771,168 @@ fn tracked_inner(
 ) -> Result<i64> {
     let Tracking {
         io,
-        mut tracker,
+        trackers,
         mut parents,
         request,
         live_world,
         on_source_warning,
+        extra_worlds,
     } = tracking;
-    ensure!(metadata(src)?.is_dir(), "source must be a directory");
-    // 固定离线源根，而不是稍后重新解析 canonicalize 得到的字符串。
-    let offline = (!live_world)
-        .then(|| offline::Source::new(src))
-        .transpose()?;
-    let src = src.canonicalize()?;
     let repo = repo.canonicalize()?;
-    ensure!(
-        !repo.starts_with(&src) && !src.starts_with(&repo),
-        "source and repository must be disjoint"
-    );
     crate::volume::discard_unpublished(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(t) = tracker.as_deref_mut() {
-        t.begin(&tx, &src, cfg)?;
+    let grouped = !extra_worlds.is_empty();
+    let mut worlds: Vec<_> = std::iter::once(src)
+        .chain(extra_worlds.iter().map(|p| p.as_path()))
+        .enumerate()
+        .collect();
+    if grouped {
+        worlds.sort_by(|a, b| {
+            a.1.file_name()
+                .and_then(|n| n.to_str())
+                .cmp(&b.1.file_name().and_then(|n| n.to_str()))
+        });
+        tx.execute_batch("CREATE TEMP TABLE group_hints(path TEXT PRIMARY KEY, root BLOB NOT NULL) WITHOUT ROWID")?;
     }
-    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB); CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB);CREATE UNIQUE INDEX temp.by_name ON scan(parent,name);")?;
-    let mut warnings = live::Warnings::default();
-    let bytes = {
-        let _t = crate::metrics::time(&crate::metrics::SCAN_US);
-        if let Some(source) = &offline {
-            source.scan(&tx)?
-        } else {
-            scan_live(&tx, &src, &mut warnings)?
+    tx.execute_batch("CREATE TEMP TABLE prior(pos INTEGER PRIMARY KEY,key BLOB)")?;
+    let mut captured = Vec::new();
+    let mut directory = Builder::new(DIR, cfg);
+    let scratch_stats = LiveIo::default();
+    let io = io.unwrap_or(&scratch_stats);
+    let mut root = [0; 32];
+    let mut total_bytes = 0u64;
+    let mut verify_workers = 1;
+    for (i, (world_index, src)) in worlds.into_iter().enumerate() {
+        let mut tracker = trackers.get_mut(world_index);
+        ensure!(metadata(src)?.is_dir(), "source must be a directory");
+        let offline = (!live_world)
+            .then(|| offline::Source::new(src))
+            .transpose()?;
+        let canonical = src.canonicalize()?;
+        if grouped {
+            ensure!(canonical == src, "world path replaced: {}", src.display());
         }
-    };
-    #[cfg(test)]
-    if let Some(hook) = offline::AFTER_SCAN.take() {
-        hook(&src);
-    }
-    let fitted = cfg.fit(bytes);
-    let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
-    let mut budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
-    let auto_regions = cfg.memory_mib.is_none() && whole_regions_enabled(fitted);
-    let first_regions = auto_regions
-        && !tx.query_one("SELECT EXISTS(SELECT 1 FROM snapshots)", [], |r| {
-            r.get::<_, bool>(0)
-        })?;
-    if first_regions {
-        // 候选只用于估算并发。实际编码仍逐个检查 MCA 布局，损坏或伪装的文件照常备份。
-        let candidates: usize = tx.query_one(
+        let src = canonical;
+        ensure!(
+            !repo.starts_with(&src) && !src.starts_with(&repo),
+            "source and repository must be disjoint"
+        );
+        let name = src.file_name().and_then(|s| s.to_str());
+        let prefix = if grouped {
+            let name = name.context("world needs a name")?;
+            tree::valid_name(name)?;
+            format!("{name}{}", std::path::MAIN_SEPARATOR)
+        } else {
+            String::new()
+        };
+        if let Some(t) = tracker.as_deref_mut() {
+            t.begin(&tx, &src, cfg)?;
+        }
+        tx.execute_batch("CREATE TEMP TABLE scan(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,rel TEXT,dir INTEGER,size INTEGER,mtime INTEGER,node BLOB,version BLOB,content BLOB, UNIQUE(parent,name));")?;
+        let mut warnings = live::Warnings::default();
+        let bytes = {
+            let _t = crate::metrics::time(&crate::metrics::SCAN_US);
+            if let Some(source) = &offline {
+                source.scan(&tx, usize::from(grouped))?
+            } else {
+                scan_live(&tx, &src, &mut warnings, usize::from(grouped))?
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = offline::AFTER_SCAN.take() {
+            hook(&src);
+        }
+        let fitted = cfg.fit(bytes);
+        let persistent_regions = parents.is_some() && whole_regions_enabled(fitted);
+        let mut budget = crate::resources::WorkerBudget::for_backup(cfg, bytes, persistent_regions);
+        let auto_regions = cfg.memory_mib.is_none() && whole_regions_enabled(fitted);
+        let first_regions = auto_regions
+            && !tx.query_one("SELECT EXISTS(SELECT 1 FROM snapshots)", [], |r| {
+                r.get::<_, bool>(0)
+            })?;
+        if first_regions {
+            // 候选只用于估算并发。实际编码仍逐个检查 MCA 布局，损坏或伪装的文件照常备份。
+            let candidates: usize = tx.query_one(
             "SELECT count(*) FROM (SELECT 1 FROM scan WHERE dir=0 AND size BETWEEN 8192 AND ?1 AND lower(substr(name,-4))='.mca' LIMIT ?2)",
             (crate::region::MAX_REGION, budget.cores), |r| r.get(0),
         )?;
-        if candidates > 1
-            && let Some(free) = crate::resources::available_mib()
-        {
-            budget.tune_region_budget(fitted.encoder_slots_mib().1, candidates, free);
+            if candidates > 1
+                && let Some(free) = crate::resources::available_mib()
+            {
+                budget.tune_region_budget(fitted.encoder_slots_mib().1, candidates, free);
+            }
         }
-    }
-    if let Some(cache) = parents.as_deref_mut() {
-        cache.resize(budget.cache_bytes);
-    }
-    let cfg = budget.encoding_options(fitted);
-    if crate::metrics::enabled() {
-        eprintln!(
-            "backup_memory_mib={} mca_cache_limit_mib={} region_workers={}",
-            budget.memory_mib.unwrap_or(0),
-            budget.cache_bytes >> 20,
-            cfg.region_workers
-        );
-    }
-    let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
-    let scratch_stats = LiveIo::default();
-    let io = io.unwrap_or(&scratch_stats);
-    let online = if live_world {
-        Some(live::Reader {
-            io,
-            db: &tx,
-            repo: &repo,
-            cfg,
-            policy: live::Policy::load(&repo)?,
-            source: OfflineSource::new(&src)?,
-            warnings: std::cell::RefCell::new(&mut warnings),
-        })
-    } else {
-        None
-    };
-    std::thread::scope(|scope| {
-        let mut pending = RegionQueue::new(scope, cfg, parents, None);
-        if auto_regions
-            && !first_regions
-            && cfg.region_workers < budget.cores.min(crate::resources::AUTO_REGION_SLOTS)
-        {
-            pending.burst_budget = Some(budget);
+        if let Some(cache) = parents.as_deref_mut() {
+            cache.resize(budget.cache_bytes);
         }
-        write_files(
-            &tx,
-            &src,
-            &mut pending,
-            online.as_ref(),
-            offline.as_ref(),
-            &mut tracker,
-        )
-    })?;
-    if live_world {
-        tx.execute("DELETE FROM scan WHERE dir=0 AND node IS NULL", [])?;
+        verify_workers = verify_workers.max(budget.verify_workers().min(16));
+        let cfg = budget.encoding_options(fitted);
+        if crate::metrics::enabled() {
+            eprintln!(
+                "backup_memory_mib={} mca_cache_limit_mib={} region_workers={}",
+                budget.memory_mib.unwrap_or(0),
+                budget.cache_bytes >> 20,
+                cfg.region_workers
+            );
+        }
+        let parents = parents.as_deref().filter(|_| budget.cache_bytes > 0);
+        let online = if live_world {
+            Some(live::Reader {
+                io,
+                db: &tx,
+                repo: &repo,
+                cfg,
+                policy: live::Policy::load(&repo)?,
+                source: OfflineSource::new(&src)?,
+                warnings: std::cell::RefCell::new(&mut warnings),
+            })
+        } else {
+            None
+        };
+        std::thread::scope(|scope| {
+            let mut pending = RegionQueue::new(scope, cfg, parents, None);
+            pending.hint_prefix = &prefix;
+            if auto_regions
+                && !first_regions
+                && cfg.region_workers < budget.cores.min(crate::resources::AUTO_REGION_SLOTS)
+            {
+                pending.burst_budget = Some(budget);
+            }
+            write_files(
+                &tx,
+                &src,
+                &mut pending,
+                online.as_ref(),
+                offline.as_ref(),
+                &mut tracker,
+            )
+        })?;
+        if live_world {
+            tx.execute("DELETE FROM scan WHERE dir=0 AND node IS NULL", [])?;
+        }
+        build_directories(&tx, cfg)?;
+        root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
+        if grouped {
+            directory.push(&tx, name, root)?;
+        }
+        total_bytes = total_bytes.checked_add(bytes).context("source too large")?;
+        drop(online);
+        if grouped {
+            tx.execute("INSERT INTO group_hints SELECT ?1 || rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'", [&prefix])?;
+            // 保留逐文件见证和目录索引，全部世界捕获完毕后再一起复核并发布。
+            tx.execute_batch(&format!("ALTER TABLE scan RENAME TO scan_{i}"))?;
+        }
+        captured.push((world_index, src, offline, warnings));
     }
-    build_directories(&tx, cfg)?;
-    let root = tx.query_one("SELECT node FROM scan WHERE parent=0", [], |r| r.get(0))?;
+    if grouped {
+        root = directory.finish(&tx)?;
+    }
     if cfg.strict {
         crate::maintenance::strict_root(
             &tx,
             root,
-            (bytes / 8).min(64 << 20) as usize,
-            budget.verify_workers().min(16),
+            (total_bytes / 8).min(64 << 20) as usize,
+            verify_workers,
         )?;
     }
     let created = std::time::SystemTime::now()
@@ -884,38 +942,50 @@ fn tracked_inner(
     if let Some(req) = request {
         store::receipt(&tx, req, &id.to_string())?;
     }
-    tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE prior;")?;
+    if grouped {
+        tx.execute_batch("DELETE FROM hints; INSERT INTO hints SELECT * FROM group_hints; DROP TABLE group_hints; DROP TABLE prior")?;
+    } else {
+        tx.execute_batch("CREATE TEMP TABLE next_hint(path TEXT PRIMARY KEY,root BLOB NOT NULL) WITHOUT ROWID; INSERT INTO next_hint SELECT rel,node FROM scan WHERE dir=0 AND lower(substr(name,-4))='.mca'; DELETE FROM hints WHERE path NOT IN (SELECT path FROM next_hint); INSERT INTO hints SELECT path,root FROM next_hint WHERE true ON CONFLICT(path) DO UPDATE SET root=excluded.root WHERE root<>excluded.root; DROP TABLE next_hint; DROP TABLE prior;")?;
+    }
     let _t = crate::metrics::time(&crate::metrics::COMMIT_US);
-    drop(online);
     crate::volume::commit_checked(tx, |tx| {
         let check = crate::metrics::time(&crate::metrics::SOURCE_RECHECK_US);
-        if let Some(source) = &offline {
-            source.validate(tx)?;
-        }
-        if let Some(t) = tracker.as_deref_mut()
-            && let Err(e) = t.validate(&src)
-        {
-            warnings.add(
-                &src,
-                format!("增量依据已变化，保留捕获结果并清空缓存（{e:#}）"),
-            );
-            t.reset();
-        }
-        if live_world {
-            live::validate(tx, &src, io, &mut warnings)?;
-        }
-        if let Some(message) = warnings.message() {
-            if let Some(record) = on_source_warning {
-                record(&message).context(LiveCaptureFailure)?;
-            } else {
-                eprintln!("{message}");
+        for (i, (world_index, src, offline, mut warnings)) in captured.into_iter().enumerate() {
+            if grouped {
+                tx.execute_batch(&format!("ALTER TABLE scan_{i} RENAME TO scan"))?;
+                ensure!(
+                    src.canonicalize()? == src && metadata(&src)?.is_dir(),
+                    "world root replaced"
+                );
             }
+            if let Some(source) = &offline {
+                source.validate(tx)?;
+            }
+            if let Some(t) = trackers.get_mut(world_index)
+                && let Err(e) = t.validate(&src)
+            {
+                warnings.add(
+                    &src,
+                    format!("增量依据已变化，保留捕获结果并清空缓存（{e:#}）"),
+                );
+                t.reset();
+            }
+            if live_world {
+                live::validate(tx, &src, io, &mut warnings)?;
+            }
+            if let Some(message) = warnings.message() {
+                if let Some(record) = on_source_warning {
+                    record(&message).context(LiveCaptureFailure)?;
+                } else {
+                    eprintln!("{message}");
+                }
+            }
+            tx.execute_batch("DROP TABLE scan")?;
         }
         drop(check);
-        tx.execute_batch("DROP TABLE scan")?;
         Ok(())
     })?;
-    if let Some(t) = tracker {
+    for t in trackers {
         t.committed(id, root);
     }
     Ok(id)

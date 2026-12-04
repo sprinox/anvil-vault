@@ -81,7 +81,7 @@ impl Source {
         (file.read(&mut [0]).ok()? == 0 && crate::store::digest(tree::DATA, &raw) == *key)
             .then_some(raw)
     }
-    pub fn scan(&self, db: &Connection) -> Result<u64> {
+    pub fn scan(&self, db: &Connection, root_depth: usize) -> Result<u64> {
         const INSERT: &str =
             "INSERT INTO scan(parent,name,rel,dir,size,version) VALUES(?,?,?,?,?,?)";
         let mut insert = db.prepare_cached(INSERT)?;
@@ -116,7 +116,7 @@ impl Source {
                 let child = dir.open_dir_nofollow(name)?;
                 let token = dir_token(&child)?;
                 insert.execute(params![*id, name, rel.to_str(), true, 0, token])?;
-                tree::check_dir_depth(dirs.len())?;
+                tree::check_dir_depth(root_depth + dirs.len())?;
                 let entries = child.entries()?;
                 dirs.push((db.last_insert_rowid(), child, entries, token));
             } else {

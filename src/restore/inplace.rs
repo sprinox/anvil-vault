@@ -17,8 +17,7 @@ use std::{
 
 // 键为空表示目录。BTreeMap 的路径顺序让父目录在子项之前出现。
 type Manifest = BTreeMap<PathBuf, Option<Key>>;
-fn manifest(db: &Connection, id: i64) -> Result<Manifest> {
-    let root = store::snapshot(db, id)?;
+pub(super) fn manifest(db: &Connection, root: Key) -> Result<Manifest> {
     let (kind, page) = store::load(db, &root)?;
     let mut stack = vec![(PathBuf::new(), DirectoryPage::new(kind, &page, 0, 0)?)];
     let mut entries = Manifest::new();
@@ -117,8 +116,8 @@ fn put_file(db: &Connection, dir: &Dir, name: &OsStr, key: Key, workers: usize) 
 pub(crate) fn apply(
     db: &mut Connection,
     world: &Path,
-    protection: i64,
-    target: i64,
+    protection: Key,
+    target: Key,
     fresh: bool,
     workers: usize,
     intent: impl FnOnce() -> Result<()>,
@@ -193,6 +192,8 @@ fn changes_types_prunes_extras_and_preserves_hard_link_peers() -> Result<()> {
     fs::hard_link(world.join("hard"), tmp.path().join("peer"))?;
     let guard = backup::run(&mut db, &repo, &world, cfg)?;
     let world = world.canonicalize()?;
+    let guard = store::snapshot(&db, guard)?;
+    let target = store::snapshot(&db, target)?;
     apply(&mut db, &world, guard, target, true, 1, || Ok(()))?;
     assert_eq!(fs::read(tmp.path().join("peer"))?, b"before");
     assert_eq!(fs::read(world.join("hard"))?, b"target");

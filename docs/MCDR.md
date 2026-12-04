@@ -20,7 +20,20 @@ Anvil Vault 插件让玩家和控制台使用 `make`、`list`、`back` 管理同
 }
 ```
 
-插件首次绑定时，从 MCDR 的 `working_directory` 查找 `server.properties`，读取 `level-name`，缺省取 `world`。启动脚本另行指定世界、使用多个存档或属性值含 Java 转义时，可在插件配置中用 `world` 指定实际要备份的目录。`world` 相对于游戏工作目录，也可填绝对路径。
+插件首次绑定时，从 MCDR 的 `working_directory` 查找 `server.properties`，读取 `level-name`，缺省取 `world`。启动脚本另行指定世界或属性值含 Java 转义时，可在插件配置中用 `world` 指定实际要备份的目录。`world` 相对于游戏工作目录，也可填绝对路径。
+
+Bukkit 等服务端使用多个独立目录时，在**首次绑定前**填写主世界和额外的目录。路径相对于同一个 `working_directory`，也支持绝对路径。
+
+```json
+{
+  "world": "world",
+  "extra_worlds": ["world_nether", "world_the_end"]
+}
+```
+
+只填写独立世界。主世界下的 `DIM-1`、`DIM1` 本来就在备份范围内。各目录必须存在，末级名称须唯一，目录之间以及目录与仓库之间不能嵌套。插件每次 `make` 对全组执行一次保存握手，收到一个快照号。`back` 停服后对全组创建一份保护快照，再还原所选版本。请确保游戏和插件在这次保存握手中覆盖所有已配置世界。
+
+服务实例绑定固定的一组目录。重载会核对已绑定的多世界配置。已有单世界实例要改成多世界时，请保留原仓库，在插件配置指定新的 `repository`、清空 `instance` 并填写整组目录。在原仓库执行 `restore` 仍可导出原有快照。
 
 自动创建的仓库默认允许回滚。要禁用回滚，可先用 CLI 执行 `init REPO` 和 `start REPO WORLD --no-rollback`。接入已经绑定过服务的仓库，请保留原 `instance`，或核对世界后填入 `ctl REPO world-info` 输出的 32 位实例号。之后插件按原世界和回滚策略启动后端。已绑定的仓库缺失时会报错，请先检查路径及磁盘挂载。
 

@@ -102,6 +102,7 @@ def connect_or_log(rt):
     try:
         connect(rt)
     except (TransportError, OSError, ValueError, KeyError) as exc:
+        rt.peer.instance = ''
         rt.server.logger.warning(f'后端启动或连接失败：{exc}')
 
 

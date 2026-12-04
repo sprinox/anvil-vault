@@ -9,6 +9,8 @@ Anvil Vault 给 Minecraft Java 世界做增量备份。它会复用没有变化�
 3. 仓库要放在另一块盘时，在首次加载前给 `config/anvil_vault/config.json` 写入 `{"repository": "D:/mc-backups"}`。`repository` 和 `executable` 也可以填相对路径，都从这个配置文件所在目录算起。
 4. 游戏内用 `!!vault make 更新模组前` 创建带备注的备份，完成提示会列出耗时、文件数、还原后的大小和本次分卷新增量。用 `!!vault list` 翻页浏览历史，用 `!!vault database validate` 检查整个仓库。点击列表中的编号可填入详情命令，点击 `[>]` 或 `[x]` 可填入回滚或删除命令；按回车后才会发送。只有具备管理权限的玩家才会看到回滚和删除按钮；这两项操作仍需确认。
 
+Bukkit 等服务端把维度分在不同目录时，首次绑定前可在插件配置添加 `"extra_worlds": ["world_nether", "world_the_end"]`。一次 `make` 保存整组，一次 `back` 还原整组。
+
 更完整的安装、权限、保存时序和故障处理见 [MCDR 安装指南](docs/MCDR.md)。迁移 Prime Backup 历史时，Windows 用户从同一发布下载 `anvil-prime-import-windows-x64.zip`，Linux 和 macOS 用户下载 `import_prime_backup.py` 搭配对应平台的主程序。用法见[整库导入指南](docs/PRIME_IMPORT.md)。
 
 ## 实测表现

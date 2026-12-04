@@ -62,6 +62,7 @@ def run(root, exe, package, *, allow_rollback):
     plugin.mkdir(parents=True)
     if allow_rollback:
         # 从空目录出发，让打包后的插件创建仓库、绑定实例并完成后续回滚。
+        (game / 'world_nether').mkdir()
         repo = plugin / 'anvil-vault-repo'
         shutil.copy2(exe, plugin / ('anvil-vault.exe' if os.name == 'nt' else 'anvil-vault'))
         service = nullcontext(None)
@@ -71,6 +72,8 @@ def run(root, exe, package, *, allow_rollback):
     with service as daemon:
         try:
             settings = {'countdown_seconds': 1, 'save_timeout_seconds': 10}
+            if allow_rollback:
+                settings['extra_worlds'] = ['world_nether']
             if daemon is not None:
                 assert b'ready' in daemon.stdout.readline()
                 inst = ctl('world-info').split('\t')[1]
@@ -158,13 +161,15 @@ def run(root, exe, package, *, allow_rollback):
                 expect('删除 目标 [#1]')
                 send('!!vault abort')
                 expect('已取消')
+                extra = game / 'world_nether' / 'example.dat'
+                extra.write_bytes(b'after snapshot')
                 data.write_bytes(b'before rollback')
                 send('!!vault back')
                 expect('回滚 目标 [#1]')
                 send('!!vault confirm')
                 expect('已回滚到 #1，回滚前的世界保存在 #2')
                 terminal()
-                assert data.read_bytes() == b'original'
+                assert data.read_bytes() == b'original' and extra.parent.is_dir() and not extra.exists()
                 assert 'rollback-protection' in ctl('world-snapshot', inst, '2')
                 send('!!vault list --all')
                 expect('共 2 份备份')

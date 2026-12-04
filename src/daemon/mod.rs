@@ -1,6 +1,7 @@
 mod ipc;
 mod peer;
 mod queue;
+pub(crate) mod worlds;
 use crate::{backup, codec::Options, maintenance, repo_log, restore, store, tracking::Tracker};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension};
@@ -180,7 +181,8 @@ struct Service {
     world: PathBuf,
     instance: String,
     allow_rollback: bool,
-    tracker: Tracker,
+    extra_worlds: Vec<PathBuf>,
+    trackers: Vec<Tracker>,
     parents: store::RegionParents,
 }
 impl Service {
@@ -201,13 +203,13 @@ impl Service {
             let (cache_bytes, cache_hits) = self.parents.resident_stats();
             return Ok(format!(
                 "tracking={} notifications={} batches={} cached_files={} last_read_bytes={} last_reused_bytes={} last_reused_files={} mca_cache_bytes={cache_bytes} mca_cache_hits={cache_hits} {}",
-                self.tracker.mode(),
-                self.tracker.listening(),
-                self.tracker.batches,
-                self.tracker.live(),
-                self.tracker.read_bytes,
-                self.tracker.reused_bytes,
-                self.tracker.reused_files,
+                self.trackers[0].mode(),
+                self.trackers.iter().all(Tracker::listening),
+                self.trackers.iter().map(|t| t.batches).sum::<u64>(),
+                self.trackers.iter().map(Tracker::live).sum::<usize>(),
+                self.trackers.iter().map(|t| t.read_bytes).sum::<u64>(),
+                self.trackers.iter().map(|t| t.reused_bytes).sum::<u64>(),
+                self.trackers.iter().map(|t| t.reused_files).sum::<u64>(),
                 self.last_io
             ));
         }
@@ -222,7 +224,7 @@ impl Service {
             );
         let _lock = store::job_lock(&self.repo, writes)?;
         if op == "rebuild-index" {
-            self.tracker.reset();
+            self.trackers.iter_mut().for_each(Tracker::reset);
             self.parents = store::RegionParents::for_service();
             crate::volume::rebuild(&self.repo)?;
             return Ok("rebuilt and verified".into());
@@ -247,7 +249,7 @@ impl Service {
             let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
             cfg.strict = op.ends_with("strict");
             if op.contains("full") {
-                self.tracker.reset();
+                self.trackers.iter_mut().for_each(Tracker::reset);
             }
             let pack_bytes = |db: &Connection| {
                 db.query_one("SELECT coalesce(sum(bytes),0) FROM packs", [], |r| {
@@ -263,7 +265,8 @@ impl Service {
                 cfg,
                 backup::Tracking {
                     io: Some(&self.last_io),
-                    tracker: Some(&mut self.tracker),
+                    trackers: &mut self.trackers,
+                    extra_worlds: &self.extra_worlds,
                     parents: Some(&mut self.parents),
                     request: Some(&request),
                     live_world: true,
@@ -301,7 +304,7 @@ impl Service {
             }
             if result.is_err() {
                 self.parents = store::RegionParents::for_service();
-                self.tracker.reset();
+                self.trackers.iter_mut().for_each(Tracker::reset);
             }
             return finish_mutation(&db, &self.repo, &request, result, warning);
         }
@@ -371,7 +374,7 @@ impl Service {
                     .map(|v| queue::number(v))
                     .transpose()?
                     .unwrap_or(lo);
-                self.tracker.reset();
+                self.trackers.iter_mut().for_each(Tracker::reset);
                 let result = maintenance::delete_request(&mut db, lo, hi, Some(&request));
                 finish_mutation(&db, &self.repo, &request, result, warning)
             }
@@ -389,13 +392,16 @@ impl Service {
             ["rollback", n] => {
                 // 入队后可能以另一策略重新启动；执行前仍须核对本次启动的策略。
                 ensure!(self.allow_rollback, ROLLBACK_DISABLED);
-                self.tracker.reset();
+                self.trackers.iter_mut().for_each(Tracker::reset);
                 ensure!(
                     self.world.canonicalize()? == self.world,
                     "world path replaced"
                 );
                 let target = queue::number(n)?;
-                store::snapshot(&db, target)?;
+                let worlds = std::iter::once(&self.world)
+                    .chain(&self.extra_worlds)
+                    .collect::<Vec<_>>();
+                let targets = worlds::roots(&db, target, &worlds)?;
                 let guard_key = format!("{request}:protection");
                 let mut cfg = Options::parse(&fs::read_to_string(self.repo.join("vault.conf"))?)?;
                 let (protection, fresh) = if let Some(existing) = read_receipt(&db, &guard_key)? {
@@ -418,6 +424,7 @@ impl Service {
                         cfg,
                         backup::Tracking {
                             request: Some(&guard_key),
+                            extra_worlds: &self.extra_worlds,
                             ..Default::default()
                         },
                         store::SnapshotMetadata::new(
@@ -438,52 +445,22 @@ impl Service {
                 );
                 #[cfg(test)]
                 tests::checkpoint("after-protection");
-                let stage = self.output("stage", id);
-                let old = self.output("old", id);
-                self.tracker = Tracker::default();
-                let result = (|| -> Result<()> {
-                    if cfg.rollback_in_place {
-                        return restore::inplace::apply(
-                            &mut db,
-                            &self.world,
-                            protection,
-                            target,
-                            fresh,
-                            crate::resources::WorkerBudget::restore_workers(&self.repo),
-                            || peer::intent(q, id),
-                        );
-                    }
-                    let source = if fresh {
-                        backup::OfflineSource::new(&self.world).ok()
-                    } else {
-                        None
-                    };
-                    restore::restore_with_source(
-                        &mut db,
-                        &self.repo,
-                        target,
-                        &stage,
-                        true,
-                        source.as_ref(),
-                    )?;
-                    drop(source);
-                    backup::absent(&old)?;
-                    ensure!(
-                        self.world.canonicalize()? == self.world && stage.canonicalize()? == stage,
-                        "world or staged directory replaced"
-                    );
-                    let parent = self.world.parent().context("world parent")?;
-                    // Do not guess which name survived an interruption. Both trees are retained.
-                    peer::intent(q, id)?;
-                    restore::rename_new(&self.world, &old)?;
-                    restore::sync_directory(parent)?;
-                    #[cfg(test)]
-                    tests::checkpoint("between-renames");
-                    restore::rename_new(&stage, &self.world)?;
-                    restore::sync_directory(parent)
-                })();
-                self.tracker = Tracker::open(&self.world);
+                let guards = worlds::roots(&db, protection, &worlds)?;
+                self.trackers.clear();
+                let result = worlds::switch(
+                    &mut db,
+                    &self.repo,
+                    &worlds,
+                    &targets,
+                    &guards,
+                    &format!("{}-{id}", self.instance),
+                    fresh,
+                    cfg.rollback_in_place,
+                    || peer::intent(q, id),
+                );
+                self.trackers = worlds.iter().map(|path| Tracker::open(path)).collect();
                 result.with_context(|| receipt.clone())?;
+                restore::reset_mca_parent(&mut db, target)?;
                 Ok(receipt)
             }
             _ => bail!("invalid persisted operation"),
@@ -498,11 +475,15 @@ fn resolve_locked(repo: &Path, id: &str) -> Result<()> {
         "no matching switch intent"
     );
     let world = PathBuf::from(setting(&db, "world")?);
-    ensure!(
-        world.is_dir() && world.canonicalize()? == world,
-        "restore the desired real world directory first"
-    );
-    restore::sync_directory(world.parent().context("world parent")?)?;
+    for path in std::iter::once(world).chain(worlds::bound_extras(&db)?) {
+        ensure!(
+            path.is_dir() && path.canonicalize()? == path,
+            "restore every configured world directory first"
+        );
+        restore::sync_directory(path.parent().context("world parent")?)?;
+    }
+    let _lock = store::job_lock(repo, true)?;
+    store::open(repo)?.execute("DELETE FROM hints", [])?;
     let tx = db.transaction()?;
     ensure!(tx.execute("UPDATE jobs SET state='uncertain',result=result || '; operator selected world; verify before retry' WHERE req=?", [id])? == 1, "missing rollback job");
     peer::clear(&tx, id)?;
@@ -711,13 +692,7 @@ pub fn command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
         };
     }
     if cmd == "start" {
-        ensure!(
-            matches!(
-                text.as_slice(),
-                [_] | [_, "--no-rollback" | "--allow-rollback"]
-            ),
-            "invalid start arguments"
-        );
+        worlds::arguments(&text)?;
         print!("{}", start(&repo, args)?);
         return Ok(());
     }
@@ -729,7 +704,7 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
     let _owner = singleton(&repo)?;
     let resume = matches!(text, [_, "--resume"]);
     let mut q = queue::open(&repo, !resume)?;
-    let (world, allow_rollback) = match text {
+    let (world, extra_worlds, allow_rollback) = match text {
         [inst, "--resume"] => {
             peer::instance(&q, inst)?;
             // 旧服务只记录了世界路径。无法还原其启动开关时，从只备份模式启动。
@@ -743,42 +718,33 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
                 None | Some("0") => false,
                 _ => bail!("invalid saved rollback policy"),
             };
-            (PathBuf::from(setting(&q, "world")?), allow)
+            (
+                PathBuf::from(setting(&q, "world")?),
+                worlds::bound_extras(&q)?,
+                allow,
+            )
         }
-        [world] | [world, "--allow-rollback"] => (PathBuf::from(world), true),
-        [world, "--no-rollback"] => (PathBuf::from(world), false),
-        _ => bail!("invalid serve arguments"),
+        _ => worlds::arguments(text)?,
     };
     if let Some(id) = peer::fence(&q)? {
         bail!(
             "interrupted rollback {id}; keep server stopped, recover the selected world, then ctl resolve-rollback {id}"
         );
     }
-    let world = world.canonicalize()?;
-    ensure!(
-        world.is_dir()
-            && world.parent().is_some()
-            && !world.starts_with(&repo)
-            && !repo.starts_with(&world),
-        "invalid world or overlapping repository"
-    );
-    q.execute(
-        "INSERT OR IGNORE INTO settings VALUES('world',?)",
-        [world.to_str().context("non-UTF8 world")?],
-    )?;
-    ensure!(
-        Path::new(&setting(&q, "world")?) == world,
-        "queue bound to a different world"
-    );
+    let (world, extra_worlds) = worlds::bind(&mut q, &repo, world, extra_worlds)?;
     let instance = setting(&q, "instance")?;
     reconcile(&q, &repo, &instance)?;
     q.execute("INSERT OR REPLACE INTO settings VALUES('accepting',CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE op='stop' AND state='queued') THEN '0' ELSE '1' END)",[])?;
     let mut s = Service {
         last_io: backup::LiveIo::default(),
-        tracker: Tracker::open(&world),
+        trackers: std::iter::once(&world)
+            .chain(&extra_worlds)
+            .map(|p| Tracker::open(p))
+            .collect(),
         parents: store::RegionParents::for_service(),
         repo,
         world,
+        extra_worlds,
         instance,
         allow_rollback,
     };
@@ -793,7 +759,9 @@ fn serve(repo: &Path, text: &[&str]) -> Result<()> {
     std::io::stdout().flush()?;
     loop {
         let seen = changes.generation();
-        s.tracker.poll();
+        for t in &mut s.trackers {
+            t.poll();
+        }
         if let Some((id, op)) = queue::claim(&mut q, &changes)? {
             let started = std::time::Instant::now();
             let verb = op.split(' ').next().unwrap_or(&op);

@@ -12,14 +12,71 @@ fn crash_child() -> Result<()> {
         return Ok(());
     };
     let dir = PathBuf::from(dir);
-    command(
-        "serve",
-        &dir.join("repo"),
-        &[
-            dir.join("world").into_os_string(),
-            "--allow-rollback".into(),
-        ],
-    )
+    let mut args = vec![
+        dir.join("world").into_os_string(),
+        "--allow-rollback".into(),
+    ];
+    if dir.join("nether").exists() {
+        args.extend(["--world".into(), dir.join("nether").into_os_string()]);
+    }
+    command("serve", &dir.join("repo"), &args)
+}
+
+#[test]
+fn interrupted_group_switch_keeps_worlds_fenced() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let repo = root.join("repo");
+    store::init(&repo)?;
+    let world = root.join("world");
+    let extra = root.join("nether");
+    for dir in [&world, &extra] {
+        fs::create_dir(dir)?;
+        fs::write(dir.join("level.dat"), b"original")?;
+    }
+    backup::tracked(
+        &mut store::open(&repo)?,
+        &repo,
+        &world,
+        Options::default(),
+        backup::Tracking {
+            extra_worlds: std::slice::from_ref(&extra),
+            ..Default::default()
+        },
+        store::SnapshotMetadata::manual(),
+    )?;
+    for dir in [&world, &extra] {
+        fs::write(dir.join("level.dat"), b"current")?;
+    }
+    let q = queue::open(&repo, true)?;
+    q.execute(
+        "INSERT INTO jobs(req,op,state) VALUES('job','rollback 1','queued')",
+        [],
+    )?;
+    q.execute("INSERT INTO world_jobs(req) VALUES('job')", [])?;
+    let proc = Command::new(std::env::current_exe()?)
+        .args(["--exact", "daemon::tests::crash_child"])
+        .env("ANVIL_UNIT_CHILD", &root)
+        .env("ANVIL_UNIT_KILL_POINT", "after-world-switch")
+        .output()?;
+    assert_eq!(proc.status.code(), Some(86));
+    assert_eq!(fs::read(world.join("level.dat"))?, b"original");
+    assert_eq!(fs::read(extra.join("level.dat"))?, b"current");
+    assert_eq!(peer::fence(&q)?.as_deref(), Some("job"));
+    assert!(
+        command(
+            "serve",
+            &repo,
+            &[setting(&q, "instance")?.into(), "--resume".into()]
+        )
+        .is_err()
+    );
+    let guard = root.join("guard");
+    restore::run(&mut store::open(&repo)?, &repo, 2, &guard)?;
+    for name in ["world", "nether"] {
+        assert_eq!(fs::read(guard.join(name).join("level.dat"))?, b"current");
+    }
+    Ok(())
 }
 
 #[test]

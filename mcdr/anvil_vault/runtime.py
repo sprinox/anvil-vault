@@ -15,7 +15,7 @@ from .setup import backend_path
 
 DEFAULTS = {
     'allow_imported_rollback': False, 'prefix': '!!vault', 'repository': 'anvil-vault-repo',
-    'instance': '', 'executable': '', 'world': '',
+    'instance': '', 'executable': '', 'world': '', 'extra_worlds': [],
     'verify_on_backup': False,
     'save_off_regex': ['(?:System chat: )?Automatic saving is now disabled', '(?:System chat: )?Saving is already turned off'],
     'saved_regex': ['Saved the game', 'Saved the world', 'System chat: Saved the game'],

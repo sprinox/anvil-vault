@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use std::{env, ffi::OsString, fs, path::Path};
 const USAGE: &str = "REPO defaults to ./anvil-vault-repo (current working directory); use --repo PATH in place of [REPO] to select it explicitly.
 anvil-vault init [REPO]
-anvil-vault backup [REPO] SOURCE [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]
+anvil-vault backup [REPO] SOURCE [--world PATH]... [--memory-mib N] [--strict] [--type manual|automatic] [--note TEXT]
 anvil-vault list [REPO]
 anvil-vault snapshot-info [REPO] ID
 anvil-vault restore [REPO] ID NEW_FOLDER [--durable]
@@ -28,9 +28,9 @@ anvil-vault space [REPO]
 anvil-vault compact [REPO]
 anvil-vault rebuild-index [REPO]
 anvil-vault repair-mirror [REPO]
-anvil-vault start|serve [REPO] WORLD [--no-rollback | --allow-rollback] (rollback enabled by default)
+anvil-vault start|serve [REPO] WORLD [--world PATH]... [--no-rollback | --allow-rollback] (rollback enabled by default)
 anvil-vault ctl [REPO] submit ID OP [ARGS] [--after ID] | status ID | wait ID [MS] | cancel ID | jobs | health | stop | ensure-running INSTANCE | resolve-rollback ID
-anvil-vault ctl [REPO] world-info [INSTANCE rollback] | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-page INSTANCE PAGE normal|all [sizes] | world-snapshot INSTANCE ID [sizes] | world-backup-report INSTANCE REQUEST | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID";
+anvil-vault ctl [REPO] world-info [INSTANCE rollback] | world-roots INSTANCE | world-submit INSTANCE ID saved BACKUP_MODE [automatic|manual NOTE_HEX] | world-submit INSTANCE ID stopped rollback SNAPSHOT | world-wait INSTANCE ID MS | world-release INSTANCE ID | world-list INSTANCE CURSOR LIMIT | world-page INSTANCE PAGE normal|all [sizes] | world-snapshot INSTANCE ID [sizes] | world-backup-report INSTANCE REQUEST | world-admin-submit INSTANCE ID OP [ARGS] | world-admin-wait INSTANCE ID MS | world-warning INSTANCE ID";
 
 /// 只看选项之前的位置参数，不探测目录，也不把 --note 等选项的值误认成仓库。
 fn split_repo<'a>(cmd: &str, args: &'a [OsString]) -> Result<(&'a Path, &'a [OsString])> {
@@ -214,9 +214,13 @@ fn run_command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
             cfg.strict = false;
             let mut kind = store::SnapshotKind::Manual;
             let mut note = "";
+            let mut extras = Vec::new();
             let mut flags = args[1..].iter();
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
+                    Some("--world") => extras.push(std::path::PathBuf::from(
+                        flags.next().context("--world needs a directory")?,
+                    )),
                     Some("--strict") => cfg.strict = true,
                     Some("--memory-mib") => {
                         cfg.memory_mib = Some(codec::Options::memory_limit(
@@ -243,12 +247,20 @@ fn run_command(cmd: &str, repo: &Path, args: &[OsString]) -> Result<()> {
                     _ => bail!(USAGE),
                 }
             }
+            let (world, extras) = if extras.is_empty() {
+                (std::path::PathBuf::from(&args[0]), extras)
+            } else {
+                daemon::worlds::validate(repo, (&args[0]).into(), extras)?
+            };
             let id = backup::tracked(
                 &mut db,
                 repo,
-                Path::new(&args[0]),
+                &world,
                 cfg,
-                backup::Tracking::default(),
+                backup::Tracking {
+                    extra_worlds: &extras,
+                    ..Default::default()
+                },
                 store::SnapshotMetadata::new(kind, note)?,
             )?;
             repo_log::record(repo, "INFO", format_args!("op=backup snapshot={id}"));

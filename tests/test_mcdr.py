@@ -114,6 +114,23 @@ class LifecycleTests(unittest.TestCase):
             connect(rt)
         rt.peer.run.assert_called_once_with('ctl', str(repo), 'ensure-running', 'a' * 32)
 
+    def test_pinned_group_refuses_missing_or_changed_binding(self):
+        folder = Path(self.tmp.name)
+        self.game.get_mcdr_config.return_value = {'working_directory': str(folder)}
+        for name in ('world', 'nether', 'other'):
+            (folder / name).mkdir()
+        exe = folder / 'backend'
+        exe.touch()
+        cfg = dict(DEFAULTS, executable='backend', instance='a' * 32, extra_worlds=['other'])
+        rt = Runtime(self.game, cfg)
+        roots = json.dumps([str(folder / 'world'), str(folder / 'nether')])
+        rt.peer.message = Mock(side_effect=[('info', '-'), ('info', roots)] * 2)
+        anvil_vault.connect_or_log(rt)
+        self.assertFalse(rt.peer.instance)
+        rt.cfg['extra_worlds'] = ['nether']
+        connect(rt)
+        self.assertEqual(rt.peer.instance, cfg['instance'])
+
     def ack(self, cmd):
         text = {'save-off': 'Automatic saving is now disabled', 'save-all flush': 'Saved the game',
                 'save-on': 'Automatic saving is now enabled'}[cmd]
