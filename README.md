@@ -69,3 +69,7 @@ Bukkit 等服务端把维度分在不同目录时，首次绑定前可在插件�
 ## 鸣谢
 
 本项目大幅度参考了 [TISUnion/PrimeBackup](https://github.com/TISUnion/PrimeBackup)。
+
+## 许可证
+
+Anvil Vault 的原创代码采用 [0BSD 许可证](LICENSE)，可自由使用、修改、商用和再分发。第三方依赖和随包分发的工具遵循各自的许可证。
